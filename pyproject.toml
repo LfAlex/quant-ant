@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quant"
+version = "0.1.0"
+description = "A股量化研究与复盘工具（个人自用）"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0",
+    "pandas>=2.2,<4.0",
+    "pyarrow>=16",
+    "duckdb>=1.0",
+    "polars>=1.0",
+    "akshare==1.19.1",
+    "baostock>=0.8",
+    "rqalpha==6.4.1",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "apscheduler>=3.10,<4",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "loguru>=0.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "pyright>=1.1.380",
+    # pre-commit>=4 需要 git>=2.31（ls-files --deduplicate）；本机 WSL Ubuntu 20.04 为 git 2.25
+    "pre-commit>=3.7,<4",
+]
+
+[tool.setuptools.packages.find]
+include = ["quant*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pyright]
+include = ["quant"]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# 环境与本地数据
+.env
+data/
+logs/
+*.log
+
+# 前端
+web/node_modules/
+web/dist/
+
+# IDE
+.idea/
+.vscode/
