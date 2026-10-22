@@ -4,10 +4,12 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done（2026-10-22）
 
-- [ ] git 仓库初始化，首次提交含骨架与 .gitignore（忽略 data/、.env）
-- [ ] `python -c "import quant"` 成功；pytest 空跑通过（至少 1 个占位测试）
-- [ ] ruff check 与 pyright 零报错；pre-commit 安装后可触发
-- [ ] .env.example 列全 PG DSN、数据目录、webhook 配置项；Settings 可加载并校验缺失项
-- [ ] 依赖清单与详细设计 §4 一致（akshare pin 版本、rqalpha==6.4.1、pandas<4.0 等），requirements 锁小版本
+- [x] git 仓库初始化，首次提交含骨架与 .gitignore（忽略 data/、.env）
+- [x] `python -c "import quant"` 成功；pytest 空跑通过（至少 1 个占位测试）
+- [x] ruff check 与 pyright 零报错；pre-commit 安装后可触发
+- [x] .env.example 列全 PG DSN、数据目录、webhook 配置项；Settings 可加载并校验缺失项
+- [x] 依赖清单与详细设计 §4 一致（akshare pin 版本、rqalpha==6.4.1、pandas<4.0 等），requirements 锁小版本
+
+**执行备注**：本机 WSL Ubuntu 20.04 git 为 2.25.1（无 `ls-files --deduplicate`），pre-commit 钉在 `>=3.7,<4`（≥4 需 git≥2.31）。venv 实体建于 ext4 `/root/venvs/quant-ant`，仓库内 `.venv` 为软链（drvfs 上装依赖超时 10 分钟+，ext4 秒级）。
