@@ -52,6 +52,8 @@ pluggy==1.7.0
 polars==2.0.0
 polars-runtime-32==2.0.0
 pre-commit==3.7.1
+psycopg==3.3.6
+psycopg-binary==3.3.6
 py-mini-racer==0.6.0
 pyarrow==26.0.0
 pycparser==3.11

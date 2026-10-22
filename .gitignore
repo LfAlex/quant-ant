@@ -8,9 +8,9 @@ __pycache__/
 dist/
 build/
 
-# 环境与本地数据
+# 环境与本地数据（仅仓库根 data/，勿忽略 quant/data/ 源码）
 .env
-data/
+/data/
 logs/
 *.log
 
