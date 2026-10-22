@@ -1,0 +1,61 @@
+{
+  "schema_version": 2,
+  "diagram_type": "workflow",
+  "meta": {
+    "title": "日终主链路",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      { "id": "happy-path", "label": "日终主流程", "focus": ["trigger", "ingest", "factor", "strategy", "signal", "hit", "deliver"], "note": "收盘后从数据接入到榜单落库的主路径。" },
+      { "id": "recovery", "label": "异常与对账", "focus": ["trigger", "ingest", "verify", "audit", "retry"], "note": "双源校验失败与重试路径。" }
+    ]
+  },
+  "lanes": [
+    { "id": "sched", "label": "调度" },
+    { "id": "data", "label": "数据接入" },
+    { "id": "compute", "label": "因子与策略" },
+    { "id": "output", "label": "产出与校验" },
+    { "id": "excpt", "label": "异常与重试", "variant": "exception" }
+  ],
+  "phases": [
+    { "id": "trigger", "label": "触发", "fromCol": 0, "toCol": 0 },
+    { "id": "ingest", "label": "接入+对账", "fromCol": 1, "toCol": 2, "variant": "emphasis" },
+    { "id": "compute", "label": "因子+选股", "fromCol": 3, "toCol": 3, "variant": "emphasis" },
+    { "id": "output", "label": "榜单+回填", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "groups": [
+    { "id": "data_group", "label": "数据可信", "lane": "data", "fromCol": 1, "toCol": 2, "variant": "emphasis" },
+    { "id": "compute_group", "label": "研究闭环", "lane": "compute", "fromCol": 3, "toCol": 4, "variant": "emphasis" },
+    { "id": "output_group", "label": "产出", "lane": "output", "fromCol": 4, "toCol": 5, "variant": "dashed" }
+  ],
+  "mainPath": ["trigger", "ingest", "verify", "factor", "strategy", "signal", "hit", "deliver"],
+  "nodes": [
+    { "id": "trigger", "lane": "sched", "col": 0, "type": "backend", "label": "15:40 触发", "sublabel": "APScheduler", "width": 130 },
+    { "id": "ingest", "lane": "data", "col": 1, "type": "backend", "label": "双源拉取", "sublabel": "AkShare→baostock", "width": 130 },
+    { "id": "verify", "lane": "data", "col": 2, "type": "database", "label": "交叉校验", "sublabel": "交易日历对账", "width": 130 },
+    { "id": "factor", "lane": "compute", "col": 3, "type": "backend", "label": "增量因子", "sublabel": "FactorEngine", "width": 130 },
+    { "id": "strategy", "lane": "compute", "col": 4, "type": "backend", "label": "打分选股", "sublabel": "ConfigurableStrategy", "width": 130 },
+    { "id": "signal", "lane": "output", "col": 4, "type": "database", "label": "写榜单", "sublabel": "strategy_signal", "width": 130 },
+    { "id": "hit", "lane": "output", "col": 5, "type": "backend", "label": "事后胜率", "sublabel": "回填历史命中", "width": 130 },
+    { "id": "deliver", "lane": "sched", "col": 5, "type": "frontend", "label": "前端可见", "sublabel": "榜单+归因", "width": 130 },
+    { "id": "audit", "lane": "excpt", "col": 2, "type": "security", "label": "审核队列", "sublabel": "差异超阈值", "width": 130 },
+    { "id": "retry", "lane": "excpt", "col": 1, "type": "messagebus", "label": "重试/告警", "sublabel": "断点续传", "width": 130 }
+  ],
+  "edges": [
+    { "id": "e-trigger-ingest", "from": "trigger", "to": "ingest", "variant": "emphasis" },
+    { "id": "e-ingest-verify", "from": "ingest", "to": "verify", "label": "落库对账", "variant": "emphasis" },
+    { "id": "e-verify-factor", "from": "verify", "to": "factor", "label": "通过", "variant": "emphasis" },
+    { "id": "e-factor-strategy", "from": "factor", "to": "strategy", "variant": "emphasis" },
+    { "id": "e-strategy-signal", "from": "strategy", "to": "signal", "variant": "emphasis" },
+    { "id": "e-signal-hit", "from": "signal", "to": "hit", "label": "回填", "variant": "dashed" },
+    { "id": "e-hit-deliver", "from": "hit", "to": "deliver", "variant": "dashed" },
+    { "id": "e-verify-audit", "from": "verify", "to": "audit", "label": "差异超阈值", "variant": "security", "role": "error" },
+    { "id": "e-audit-retry", "from": "audit", "to": "retry", "variant": "dashed", "role": "branch" },
+    { "id": "e-retry-ingest", "from": "retry", "to": "ingest", "label": "补拉", "variant": "dashed", "role": "return" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "数据可信", "items": ["双源拉取 + 交叉校验，差异进审核队列", "交易日历对账补缺", "复权事件修正检测触发增量重算"] },
+    { "dot": "emerald", "title": "研究闭环", "items": ["增量因子重算（只算受影响日期）", "策略 JSON → 截面打分 → TopN", "版本血缘锁定，任意历史日可重跑"] },
+    { "dot": "rose", "title": "产出", "items": ["榜单落 strategy_signal", "事后胜率回填历史命中", "前端榜单 + 归因标签"] }
+  ]
+}

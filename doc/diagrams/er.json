@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "数据库 ER 图",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      { "id": "core-entities", "label": "标的与数据", "focus": ["stock", "corporate_event", "financial_report", "daily_valuation", "delisting_info", "sw_industry_map"], "note": "标的相关的核心实体。" },
+      { "id": "research", "label": "研究链路", "focus": ["strategy_config", "strategy_signal", "backtest_run", "experiment_log", "manual_override_log"], "note": "策略与信号的研究链路。" },
+      { "id": "ops", "label": "独立实体", "focus": ["market_rule", "factor_registry"], "note": "市场规则与因子注册（无外键）。" }
+    ]
+  },
+  "components": [
+    { "id": "corporate_event", "type": "database", "label": "corporate_event", "sublabel": "除权除息事件", "pos": [40, 80], "size": [140, 62] },
+    { "id": "financial_report", "type": "database", "label": "financial_report", "sublabel": "财务 PIT", "pos": [40, 200], "size": [140, 62] },
+    { "id": "daily_valuation", "type": "database", "label": "daily_valuation", "sublabel": "逐日 pe/pb", "pos": [40, 320], "size": [140, 62] },
+    { "id": "delisting_info", "type": "database", "label": "delisting_info", "sublabel": "退市信息", "pos": [40, 440], "size": [130, 62] },
+    { "id": "sw_industry_map", "type": "database", "label": "sw_industry_map", "sublabel": "申万行业历史", "pos": [40, 560], "size": [140, 62] },
+    { "id": "market_rule", "type": "database", "label": "market_rule", "sublabel": "市场规则(独立)", "pos": [40, 680], "size": [140, 62] },
+    { "id": "stock", "type": "database", "label": "stock", "sublabel": "标的元数据", "pos": [300, 320], "size": [130, 62] },
+    { "id": "strategy_signal", "type": "database", "label": "strategy_signal", "sublabel": "日终信号榜单", "pos": [520, 120], "size": [140, 62] },
+    { "id": "backtest_run", "type": "database", "label": "backtest_run", "sublabel": "回测任务", "pos": [520, 240], "size": [140, 62] },
+    { "id": "experiment_log", "type": "database", "label": "experiment_log", "sublabel": "试验登记", "pos": [520, 360], "size": [140, 62] },
+    { "id": "manual_override_log", "type": "database", "label": "manual_override_log", "sublabel": "人工干预", "pos": [520, 480], "size": [150, 62] },
+    { "id": "factor_registry", "type": "database", "label": "factor_registry", "sublabel": "因子注册表(独立)", "pos": [520, 600], "size": [160, 62] },
+    { "id": "strategy_config", "type": "database", "label": "strategy_config", "sublabel": "策略配置+血缘", "pos": [800, 300], "size": [150, 62] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "PostgreSQL", "wraps": ["corporate_event", "financial_report", "daily_valuation", "delisting_info", "sw_industry_map", "market_rule", "stock", "strategy_signal", "backtest_run", "experiment_log", "manual_override_log", "factor_registry", "strategy_config"] }
+  ],
+  "connections": [
+    { "id": "ce-stock", "from": "corporate_event", "to": "stock", "label": "N:1", "variant": "emphasis", "labelAt": [195, 150] },
+    { "id": "fr-stock", "from": "financial_report", "to": "stock", "label": "N:1", "variant": "emphasis", "labelAt": [195, 255] },
+    { "id": "dv-stock", "from": "daily_valuation", "to": "stock", "label": "N:1", "labelAt": [195, 340] },
+    { "id": "di-stock", "from": "delisting_info", "to": "stock", "label": "1:1", "variant": "security", "labelAt": [195, 400] },
+    { "id": "sim-stock", "from": "sw_industry_map", "to": "stock", "label": "N:1", "variant": "dashed", "labelAt": [195, 430] },
+    { "id": "ss-sc", "from": "strategy_signal", "to": "strategy_config", "label": "N:1", "variant": "emphasis", "labelAt": [700, 150] },
+    { "id": "br-sc", "from": "backtest_run", "to": "strategy_config", "label": "N:1", "variant": "dashed", "labelAt": [700, 235] },
+    { "id": "el-sc", "from": "experiment_log", "to": "strategy_config", "label": "N:1", "variant": "dashed", "labelAt": [700, 320] },
+    { "id": "mol-sc", "from": "manual_override_log", "to": "strategy_config", "label": "N:1", "variant": "dashed", "labelAt": [700, 405] }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "标的与数据", "items": ["stock 是核心实体，事件/财务/估值/退市/行业都引用它", "financial_report 带 avail_date 提供 PIT 视图", "corporate_event 是复权引擎原料"] },
+    { "dot": "emerald", "title": "研究链路", "items": ["strategy_config 存 JSON+版本血缘", "strategy_signal/backtest_run/experiment_log/manual_override_log 都 N:1 指向它", "factor_registry 独立（策略按因子名引用，因子值存 Parquet）"] },
+    { "dot": "rose", "title": "独立实体", "items": ["delisting_info 1:1 关联 stock", "market_rule 独立（SH/SZ/BJ 涨跌停/费率）", "因子值、日线、IC 结果在 Parquet（不在 PG）"] }
+  ]
+}

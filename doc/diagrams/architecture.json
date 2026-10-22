@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "量化系统架构",
+    "locale": "zh-CN",
+    "quality_profile": "showcase",
+    "views": [
+      { "id": "daily-path", "label": "日终主链路", "focus": ["pipeline", "strategy", "factor", "query", "parquet"], "note": "从调度触发到榜单落库的日频主路径。" },
+      { "id": "research-path", "label": "研究路径", "focus": ["strategy", "factor", "backtest", "query"], "note": "因子计算与回测。" },
+      { "id": "data-path", "label": "数据接入", "focus": ["akshare", "baostock", "ingestion", "parquet"], "note": "双源数据接入。" }
+    ]
+  },
+  "components": [
+    { "id": "web", "type": "frontend", "label": "React Web", "sublabel": "AntD + ECharts", "pos": [40, 280], "size": [120, 62] },
+    { "id": "api", "type": "backend", "label": "FastAPI", "sublabel": "127.0.0.1:8000", "pos": [210, 280], "size": [130, 62] },
+    { "id": "strategy", "type": "backend", "label": "策略层", "sublabel": "ConfigurableStrategy", "pos": [410, 280], "size": [130, 62] },
+    { "id": "factor", "type": "backend", "label": "因子引擎", "sublabel": "FactorEngine 自研", "pos": [620, 280], "size": [130, 62] },
+    { "id": "query", "type": "backend", "label": "Query适配器", "sublabel": "读入口 + 复权引擎", "pos": [830, 280], "size": [140, 62] },
+    { "id": "pipeline", "type": "backend", "label": "调度进程", "sublabel": "APScheduler 15:40", "pos": [410, 80], "size": [130, 62] },
+    { "id": "pg", "type": "database", "label": "PostgreSQL", "sublabel": "元数据/财务/信号", "pos": [830, 80], "size": [140, 62] },
+    { "id": "parquet", "type": "database", "label": "Parquet+DuckDB", "sublabel": "日线/因子/IC", "pos": [1080, 280], "size": [150, 62] },
+    { "id": "backtest", "type": "backend", "label": "回测引擎", "sublabel": "自研撮合 · rqalpha对照", "pos": [620, 500], "size": [150, 62] },
+    { "id": "ingestion", "type": "backend", "label": "Ingestion", "sublabel": "双源冗余", "pos": [1080, 500], "size": [130, 62] },
+    { "id": "akshare", "type": "external", "label": "AkShare", "sublabel": "主源", "pos": [950, 680], "size": [120, 62] },
+    { "id": "baostock", "type": "external", "label": "baostock", "sublabel": "补源", "pos": [1150, 680], "size": [120, 62] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "WSL2 单机", "wraps": ["web", "api", "strategy", "factor", "query", "pipeline", "pg", "parquet", "backtest", "ingestion"] }
+  ],
+  "connections": [
+    { "id": "web-api", "from": "web", "to": "api", "label": "JSON API", "variant": "emphasis" },
+    { "id": "api-strategy", "from": "api", "to": "strategy", "label": "读榜/配置" },
+    { "id": "pipeline-strategy", "from": "pipeline", "to": "strategy", "label": "日终触发", "variant": "emphasis", "fromSide": "bottom", "toSide": "top", "labelDy": 24 },
+    { "id": "strategy-factor", "from": "strategy", "to": "factor", "label": "因子打分", "variant": "emphasis" },
+    { "id": "strategy-backtest", "from": "strategy", "to": "backtest", "label": "回测", "fromSide": "bottom", "toSide": "top" },
+    { "id": "factor-query", "from": "factor", "to": "query", "label": "取行情/财务" },
+    { "id": "query-parquet", "from": "query", "to": "parquet", "label": "读原始价", "variant": "emphasis" },
+    { "id": "query-pg", "from": "query", "to": "pg", "label": "SQL", "fromSide": "top", "toSide": "bottom" },
+    { "id": "akshare-ingestion", "from": "akshare", "to": "ingestion", "label": "主源", "fromSide": "top", "toSide": "bottom" },
+    { "id": "baostock-ingestion", "from": "baostock", "to": "ingestion", "label": "补源", "variant": "dashed", "fromSide": "top", "toSide": "bottom" },
+    { "id": "ingestion-parquet", "from": "ingestion", "to": "parquet", "label": "写原始价", "variant": "dashed", "fromSide": "top", "toSide": "bottom" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "数据", "items": ["AkShare 主 + baostock 补，双源交叉校验", "只存原始价，复权由 Query 适配器运行时计算", "PG 存小表，Parquet+DuckDB 存日线/因子/IC"] },
+    { "dot": "emerald", "title": "研究", "items": ["函数式因子注册 + 预处理 + IC 诊断", "自研事件循环撮合（deal 可配置 T1_open/current_bar）", "rqalpha 仅做规则语义对照"] },
+    { "dot": "rose", "title": "闭环", "items": ["APScheduler 日终 15:40 触发主链路", "FastAPI 仅 127.0.0.1 无鉴权", "榜单 → 事后胜率 → 复盘归因"] }
+  ]
+}
