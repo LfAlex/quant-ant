@@ -52,6 +52,68 @@ Tracer-bullet 任务票：每张是一个端到端可验证的垂直切片、定
 | 25 | [FastAPI 全端点](25-fastapi.md) | 14, 23 |
 | 26 | [前端五页面（M3 验收）](26-web-ui.md) | 25 |
 
+## M4 真实数据闭环（用户要求，立即执行）
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 27 | [财务 PIT 真实抓取](27-real-financials-ingestion.md) | 07 |
+| 28 | [估值与行业真实抓取](28-real-valuation-industry-ingestion.md) | 27 |
+| 29 | [除权除息事件真实抓取](29-real-events-ingestion.md) | 27 |
+| 30 | [资金流与另类数据接入流水线](30-alt-data-pipeline.md) | 27, 28, 29 |
+| 31 | [因子注册 bootstrap](31-factor-bootstrap.md) | 30 |
+| 32 | [指数成分快照 + M2 CLI](32-index-members-m2-cli.md) | 31 |
+| 33 | [血缘/experiment_log/新鲜度](33-lineage-experiment-freshness.md) | 31 |
+
+## P2 策略厚度 + 复盘成型
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 34 | [概念板块 + 龙头/机构抱团](34-concept-leader-institution.md) | 33 |
+| 35 | [涨停情绪 + 技术形态](35-limit-emotion-technical-patterns.md) | 34 |
+| 36 | [次日确认规则层](36-next-day-confirm.md) | 35 |
+| 37 | [自动降权](37-auto-downweight.md) | 34 |
+| 38 | [复盘模板 + 市场页](38-replay-templates-market-page.md) | 35 |
+| 39 | [周报/月报 PDF](39-report-pdf.md) | 38 |
+| 40 | [组合优化 A/B](40-portfolio-optimizer.md) | 34 |
+| 41 | [LLM 解释](41-llm-explainer.md) | 36 |
+
+## P3 模拟盘
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 42 | [TradeGateway + PaperGateway](42-trade-gateway-paper.md) | 41 |
+| 43 | [OMS + PreTradeRisk](43-oms-pretrade-risk.md) | 42 |
+| 44 | [TCA](44-tca.md) | 43 |
+
+## P4 日内/实时
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 45 | [分钟线存储](45-minute-store.md) | 44 |
+| 46 | [日内策略 + 盘中确认](46-intraday-confirm-executor.md) | 45 |
+| 47 | [L2 回放](47-l2-replay.md) | 46 |
+
+## P5 实盘
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 48 | [LiveGateway + 最小验证通道](48-live-gateway-min-validation.md) | 44 |
+| 49 | [合规红线 + Kill Switch](49-compliance-killswitch-audit.md) | 48 |
+| 50 | [报备材料 + P5 演练](50-p5-report-drill.md) | 49 |
+
+## 数据质量补账（真实数据闭环之后）
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 51 | [因子历史厚度与当日宽度审计](51-factor-coverage-audit.md) | 31, 33 |
+| 52 | [资产负债表落库 + 硬过滤整列缺失失败关闭](52-balance-sheet-ingestion-filter-failclosed.md) | 27, 18, 51 |
+| 53 | [出厂配置阈值可满足性体检](53-config-threshold-feasibility.md) | 18, 31, 51 |
+| 54 | [量价因子停牌日伪值（rolling min_periods）](54-phantom-factor-values-on-suspended-days.md) | 11, 12, 51 |
+| 55 | [锚点相关性 0.9313 归因](55-anchor-correlation-attribution.md) | 19, 32, 51 |
+| 56 | [换手率双源单位不一致污染派生流通市值](56-turnover-rate-unit-mismatch.md) | 03, 04, 53 |
+| 57 | [榜单落库不可重入——重算后旧行不清](57-signal-publish-ghost-rows.md) | 18, 33, 56 |
+| 58 | [除权除息事件双源合并与新鲜度门禁](58-corporate-event-dual-source-merge.md) | 05, 08, 29, 55 |
+
 ## 里程碑验收映射
 
 | 里程碑 | 验收票 |
@@ -60,6 +122,11 @@ Tracer-bullet 任务票：每张是一个端到端可验证的垂直切片、定
 | M1 因子可算+可重放 | 14, 15 |
 | M2 回测可信 | 21 |
 | M3 闭环演示 | 26 |
+| M4 真实数据闭环 | 27–33 |
+| P2 策略厚度 | 34–41 |
+| P3 模拟盘 | 42–44 |
+| P4 日内 | 45–47 |
+| P5 实盘 | 48–50 |
 
 ## 并行轨道（06 之后）
 
@@ -67,4 +134,4 @@ Tracer-bullet 任务票：每张是一个端到端可验证的垂直切片、定
 
 ## 范围边界
 
-仅覆盖 M0–M3（MVP）。P2 及以后有决策门（Gate-P2~P5），未过门不拆票，见 `../量化系统迭代需求-v1.md`。
+M0–M3 为 v5 原始 MVP；M4 补齐真实数据链路；P2–P5 按 `../量化系统迭代需求-v2.md` 执行，其中 P3–P5 以仿真/回放验收，真实券商与实时数据接入为显式外部依赖。
