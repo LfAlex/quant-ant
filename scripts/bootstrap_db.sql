@@ -41,9 +41,53 @@ CREATE TABLE IF NOT EXISTS corporate_event (
   alloc_price     numeric(14,6),           -- 配股价
   alloc_ratio     numeric(14,6),           -- 配股比例
   announce_date date,
-  source        varchar(16),              -- akshare/baostock
+  source        varchar(16),              -- 生效值取自哪个源（票 58：按优先级定，不按写入顺序）
   UNIQUE (symbol, ex_date, event_type)
 );
+
+-- 票 58：逐源事件台账。同一个 (symbol, ex_date, event_type) 每个源留一行，
+-- 双源分歧从这里查得出来，而不是被 upsert 覆盖成「最后写它的是谁」。
+CREATE TABLE IF NOT EXISTS corporate_event_source (
+  symbol          varchar(16) REFERENCES stock(symbol),
+  ex_date         date NOT NULL,
+  event_type      varchar(16) NOT NULL,
+  source          varchar(16) NOT NULL,    -- akshare/baostock
+  cash_per_share  numeric(14,6) DEFAULT 0,
+  share_ratio     numeric(14,6) DEFAULT 0,
+  alloc_price     numeric(14,6),
+  alloc_ratio     numeric(14,6),
+  announce_date date,
+  observed_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (symbol, ex_date, event_type, source)
+);
+
+CREATE INDEX IF NOT EXISTS corporate_event_source_symbol_idx
+  ON corporate_event_source (symbol, ex_date);
+
+-- 票 58：人工裁决台账。供应商分红表会整笔漏掉同日多方案中的一笔
+-- （实测 603259.SH 2025-05-21 年度分红 0.98169 + 特别分红 0.35，akshare/baostock 都只给一笔），
+-- 自动源抓不回来的值只能由裁决落库，且优先级压过观测、重抓不得翻案。
+-- ex_date/event_type 非空 = 事件级裁决（该 key 的生效值）；两者为空 = 标的级裁决（确认无事件）。
+CREATE TABLE IF NOT EXISTS corporate_event_ruling (
+  id             bigserial PRIMARY KEY,
+  symbol         varchar(16) NOT NULL REFERENCES stock(symbol),
+  ex_date        date,
+  event_type     varchar(16),
+  action         varchar(24) NOT NULL,     -- effective_value/confirm_no_events
+  cash_per_share numeric(14,6),
+  share_ratio    numeric(14,6),
+  reason         text NOT NULL,
+  evidence       text,                     -- 第三独立源出处（公告/巨潮/交易所）
+  decided_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS corporate_event_ruling_event_key
+  ON corporate_event_ruling (symbol, ex_date, event_type)
+  WHERE ex_date IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS corporate_event_ruling_symbol_key
+  ON corporate_event_ruling (symbol)
+  WHERE ex_date IS NULL;
 
 CREATE TABLE IF NOT EXISTS financial_report (
   id            bigserial PRIMARY KEY,
@@ -59,8 +103,12 @@ CREATE TABLE IF NOT EXISTS financial_report (
   yoy_profit    numeric(12,6),
   is_audited    boolean,
   source        varchar(16),
+  balance_source    varchar(24),           -- 资产负债表来源（与利润表 source 分开记）
+  balance_fetched_at timestamptz,          -- 资产负债表抓取时间
   UNIQUE (symbol, report_period, announce_date)
 );
+ALTER TABLE financial_report ADD COLUMN IF NOT EXISTS balance_source varchar(24);
+ALTER TABLE financial_report ADD COLUMN IF NOT EXISTS balance_fetched_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS daily_valuation (
   symbol      varchar(16) REFERENCES stock(symbol),
@@ -87,11 +135,80 @@ CREATE TABLE IF NOT EXISTS board_snapshot (              -- 东财行业/概念�
   PRIMARY KEY (snap_date, board_type, board_name, symbol)
 );
 
+CREATE TABLE IF NOT EXISTS concept_member (             -- 概念板块成分（P2 龙头扩散）
+  snap_date      date NOT NULL,
+  concept_name   varchar(64) NOT NULL,
+  symbol         varchar(16) NOT NULL,
+  source         varchar(16),
+  PRIMARY KEY (snap_date, concept_name, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_concept_member_symbol ON concept_member (symbol);
+
+CREATE TABLE IF NOT EXISTS fund_flow (                  -- 主力资金流（东财口径，近 100 日）
+  trade_date       date NOT NULL,
+  symbol           varchar(16) NOT NULL,
+  main_net_amount  numeric(20,2),          -- 主力净流入额（元）
+  source           varchar(16),
+  PRIMARY KEY (trade_date, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_fund_flow_symbol ON fund_flow (symbol);
+
 CREATE TABLE IF NOT EXISTS delisting_info (
   symbol       varchar(16) PRIMARY KEY REFERENCES stock(symbol),
   delist_date  date NOT NULL,
   last_price   numeric(14,6),
   is_rehab     boolean NOT NULL DEFAULT false
+);
+
+CREATE TABLE IF NOT EXISTS margin_trading_detail (
+  trade_date    date NOT NULL,
+  symbol        varchar(16) NOT NULL,
+  margin_buy    numeric(20,2),             -- 融资买入额
+  margin_repay  numeric(20,2),             -- 融资偿还额
+  margin_bal    numeric(20,2),             -- 融资余额
+  short_sell    numeric(20,2),             -- 融券卖出量
+  short_repay   numeric(20,2),             -- 融券偿还量
+  short_bal     numeric(20,2),             -- 融券余额
+  source        varchar(16),
+  PRIMARY KEY (trade_date, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS top_traders (
+  trade_date    date NOT NULL,
+  symbol        varchar(16) NOT NULL,
+  reason        varchar(64),               -- 上榜原因
+  seat_name     varchar(128) NOT NULL,     -- 席位名称
+  buy_amount    numeric(20,2),             -- 买入额
+  sell_amount   numeric(20,2),             -- 卖出额
+  net_amount    numeric(20,2),             -- 净买额
+  source        varchar(16),
+  PRIMARY KEY (trade_date, symbol, seat_name)
+);
+
+CREATE TABLE IF NOT EXISTS limit_pool (
+  trade_date    date NOT NULL,
+  symbol        varchar(16) NOT NULL,
+  pool_type     varchar(8) NOT NULL,       -- zt(涨停)/zb(炸板)
+  first_time    time,                      -- 首次涨停时间
+  last_time     time,                      -- 最后涨停时间
+  open_count    integer DEFAULT 0,         -- 开板次数（炸板次数）
+  seal_amount   numeric(20,2),             -- 封单金额
+  seal_rate     numeric(10,6),             -- 封单率 = 封单额/流通市值
+  consec_boards integer DEFAULT 1,         -- 连板高度
+  turnover_rate numeric(10,6),             -- 换手率
+  amount        numeric(20,2),             -- 成交额
+  circ_mv       numeric(20,2),             -- 流通市值
+  source        varchar(16),
+  PRIMARY KEY (trade_date, symbol, pool_type)
+);
+
+CREATE TABLE IF NOT EXISTS stock_status (
+  symbol        varchar(16) NOT NULL,
+  trade_date    date NOT NULL,
+  tradestatus   smallint,                  -- 1=正常交易, 0=停牌
+  is_st         smallint,                  -- 1=ST, 0=非ST
+  source        varchar(16),               -- baostock/akshare
+  PRIMARY KEY (symbol, trade_date)
 );
 
 CREATE TABLE IF NOT EXISTS factor_registry (
@@ -104,6 +221,37 @@ CREATE TABLE IF NOT EXISTS factor_registry (
   version      integer NOT NULL DEFAULT 1,
   status       varchar(16) NOT NULL DEFAULT 'active',  -- active/review/retired
   created_at   timestamptz DEFAULT now()
+);
+
+ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS pinned boolean NOT NULL DEFAULT false;
+ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS pin_reason text;
+-- 因子定义元数据（definition/unit/source/coverage_class…）落库，便于运维不导 Python 也能查上限归因
+ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}';
+
+CREATE TABLE IF NOT EXISTS factor_lineage (
+  lineage_id        serial PRIMARY KEY,
+  factor_name       varchar(64) NOT NULL,
+  factor_version    integer NOT NULL,
+  data_snapshot_date date NOT NULL,
+  preprocess_params jsonb NOT NULL DEFAULT '{}',
+  compute_params    jsonb NOT NULL DEFAULT '{}',
+  input_hash        varchar(64) NOT NULL DEFAULT '',
+  output_hash       varchar(64) NOT NULL DEFAULT '',
+  created_at        timestamptz DEFAULT now(),
+  UNIQUE (factor_name, data_snapshot_date)
+);
+
+CREATE TABLE IF NOT EXISTS data_correction_log (
+  correction_id      serial PRIMARY KEY,
+  factor_name        varchar(64) NOT NULL,
+  correction_date    date NOT NULL,
+  affected_start_date date NOT NULL,
+  affected_end_date  date NOT NULL,
+  correction_type    varchar(32) NOT NULL,  -- data_change/adjust_event/recalculation
+  old_version        integer NOT NULL,
+  new_version        integer NOT NULL,
+  reason             text,
+  created_at         timestamptz DEFAULT now()
 );
 
 CREATE TABLE IF NOT EXISTS strategy_config (
@@ -125,10 +273,25 @@ CREATE TABLE IF NOT EXISTS strategy_signal (
   score        numeric(12,6),
   weight       numeric(12,6),
   reason_codes jsonb,                     -- 入选原因标签（涨停/龙虎榜/情绪…）
+  factor_contributions jsonb,             -- 各因子对该票的贡献（w·norm(f)）
   confirm_rules jsonb,                    -- 次日确认条件（P2）
+  entry_date           date,              -- T+1 可买日（一字板顺延后的实际成本日）
+  entry_price          numeric(14,6),     -- 可买日开盘价（原始价）
+  entry_deferred_days  integer,           -- 相对 T+1 的顺延交易日数
+  hit_summary          jsonb,             -- 各持有窗事后结果（详细设计 §12）
+  hit_updated_at       timestamptz,       -- 最近回填时间
   created_at   timestamptz DEFAULT now(),
   UNIQUE (strategy_id, trade_date, symbol)
 );
+
+-- 旧库补列（票 18 引入）
+ALTER TABLE strategy_signal ADD COLUMN IF NOT EXISTS factor_contributions jsonb;
+-- 旧库补列（票 22 引入：事后胜率扩展字段）
+ALTER TABLE strategy_signal ADD COLUMN IF NOT EXISTS entry_date date;
+ALTER TABLE strategy_signal ADD COLUMN IF NOT EXISTS entry_price numeric(14,6);
+ALTER TABLE strategy_signal ADD COLUMN IF NOT EXISTS entry_deferred_days integer;
+ALTER TABLE strategy_signal ADD COLUMN IF NOT EXISTS hit_summary jsonb;
+ALTER TABLE strategy_signal ADD COLUMN IF NOT EXISTS hit_updated_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS backtest_run (
   run_id       serial PRIMARY KEY,
@@ -140,13 +303,50 @@ CREATE TABLE IF NOT EXISTS backtest_run (
   created_at   timestamptz DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS pipeline_run (
+  run_id              bigserial PRIMARY KEY,
+  trade_date          date NOT NULL,
+  data_snapshot_date  date NOT NULL,
+  mode                varchar(16) NOT NULL DEFAULT 'manual',  -- manual/scheduled
+  status              varchar(16) NOT NULL,                   -- running/done/degraded/failed
+  steps               jsonb NOT NULL DEFAULT '[]'::jsonb,     -- 8 步逐步结果
+  error               text,
+  started_at          timestamptz NOT NULL DEFAULT now(),
+  finished_at         timestamptz,
+  UNIQUE (trade_date, data_snapshot_date)
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_run_trade_date ON pipeline_run (trade_date);
+
 CREATE TABLE IF NOT EXISTS experiment_log (
   id           bigserial PRIMARY KEY,
-  exp_type     varchar(32) NOT NULL,      -- factor_try/param_sweep/weight_change...
+  exp_type     varchar(32) NOT NULL,      -- pipeline_run/backtest_run/factor_try/param_sweep...
+  run_key      varchar(128),              -- 幂等键：流水线/回测重跑不重复登记
   payload      jsonb NOT NULL,
   metrics      jsonb,
   created_at   timestamptz DEFAULT now()
 );
+ALTER TABLE experiment_log ADD COLUMN IF NOT EXISTS run_key varchar(128);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_experiment_log_run_key ON experiment_log (run_key);
+
+CREATE TABLE IF NOT EXISTS factor_lifecycle_log (
+  id           bigserial PRIMARY KEY,
+  factor_name  varchar(64) NOT NULL,
+  as_of        date NOT NULL,
+  from_status  varchar(16) NOT NULL,
+  to_status    varchar(16) NOT NULL,
+  action       varchar(16) NOT NULL,      -- hold/review/retire/skip/pin/unpin/downweight/remove
+  strategy_id  integer REFERENCES strategy_config(strategy_id),
+  old_weight   numeric(10,6),
+  new_weight   numeric(10,6),
+  metrics      jsonb NOT NULL DEFAULT '{}'::jsonb,
+  reason       text,
+  pinned       boolean NOT NULL DEFAULT false,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_factor_lifecycle_factor
+  ON factor_lifecycle_log (factor_name, as_of DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_factor_lifecycle_event
+  ON factor_lifecycle_log (factor_name, as_of, action, COALESCE(strategy_id, 0));
 
 CREATE TABLE IF NOT EXISTS manual_override_log (
   id           bigserial PRIMARY KEY,
@@ -157,6 +357,21 @@ CREATE TABLE IF NOT EXISTS manual_override_log (
   reason_code  varchar(16) NOT NULL,
   created_at   timestamptz DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS next_day_confirm (
+  trade_date        date NOT NULL,        -- 信号日 T
+  strategy_id       integer NOT NULL REFERENCES strategy_config(strategy_id),
+  symbol            varchar(16) NOT NULL,
+  candidate_reason  jsonb NOT NULL DEFAULT '[]'::jsonb,  -- 入选原因标签
+  conditions        jsonb NOT NULL DEFAULT '{}'::jsonb,  -- 次日确认阈值（来自历史统计）
+  stats             jsonb NOT NULL DEFAULT '{}'::jsonb,  -- 条件历史胜率与样本量 n
+  realized          jsonb,                               -- T+1 收盘回填：gap/量比/收益/是否通过
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  updated_at        timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (trade_date, strategy_id, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_next_day_confirm_strategy
+  ON next_day_confirm (strategy_id, trade_date);
 
 -- 市场规则种子：三市场一等公民，撮合与费用统一读此表（北交所不特判）
 INSERT INTO market_rule (market, limit_ratio, board_ratio, commission_rate, min_commission,
@@ -173,5 +388,84 @@ ON CONFLICT (market) DO UPDATE SET
   stamp_tax_rate     = EXCLUDED.stamp_tax_rate,
   transfer_fee_rate  = EXCLUDED.transfer_fee_rate,
   first_day_no_limit = EXCLUDED.first_day_no_limit;
+
+-- 交易 OMS（票 43）：订单当前状态 + 全量状态迁移审计（含被拒绝的非法迁移）
+CREATE TABLE IF NOT EXISTS trading_order (
+  order_id           varchar(64) PRIMARY KEY,
+  symbol             varchar(16) NOT NULL,
+  side               varchar(8) NOT NULL CHECK (side IN ('buy', 'sell')),
+  quantity           integer NOT NULL CHECK (quantity > 0),
+  price              numeric(18,4),
+  state              varchar(16) NOT NULL CHECK (
+    state IN ('PendingNew', 'New', 'PartiallyFilled', 'Filled', 'Rejected', 'Canceled')
+  ),
+  filled_quantity    integer NOT NULL DEFAULT 0 CHECK (filled_quantity >= 0),
+  avg_price          numeric(18,6),
+  reject_reason      text,
+  timeout_alerted_at timestamptz,
+  created_at         timestamptz NOT NULL,
+  updated_at         timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trading_order_state
+  ON trading_order (state, updated_at);
+
+CREATE TABLE IF NOT EXISTS trading_order_transition (
+  id           bigserial PRIMARY KEY,
+  order_id     varchar(64) NOT NULL REFERENCES trading_order(order_id) ON DELETE CASCADE,
+  from_state   varchar(16),
+  to_state     varchar(16) NOT NULL,
+  accepted     boolean NOT NULL,
+  reason       text,
+  occurred_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_trading_order_transition_order
+  ON trading_order_transition (order_id, id);
+
+-- 交易成本分析（票 44）：每笔订单一条，缺失字段保持 NULL，不补零
+CREATE TABLE IF NOT EXISTS tca_record (
+  id                 bigserial PRIMARY KEY,
+  order_id           varchar(64) NOT NULL,
+  trade_date         date NOT NULL,
+  strategy_id        integer REFERENCES strategy_config(strategy_id),
+  symbol             varchar(16) NOT NULL,
+  side               varchar(8) NOT NULL CHECK (side IN ('buy', 'sell')),
+  source             varchar(16) NOT NULL CHECK (source IN ('paper', 'live', 'replay')),
+  benchmark_kind     varchar(24) NOT NULL,
+  planned_price      numeric(18,6) NOT NULL CHECK (planned_price > 0),
+  avg_fill_price     numeric(18,6),
+  order_quantity     integer NOT NULL CHECK (order_quantity > 0),
+  filled_quantity    integer NOT NULL DEFAULT 0 CHECK (filled_quantity >= 0),
+  slippage           numeric(14,10),      -- 正数 = 不利成本（买贵/卖便宜）
+  latency_ms         numeric(14,3),
+  participation_rate numeric(14,10),      -- filled_quantity / 市场成交量
+  market_state       varchar(24),
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  updated_at         timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tca_record_order
+  ON tca_record (order_id, source);
+CREATE INDEX IF NOT EXISTS idx_tca_record_date_source
+  ON tca_record (trade_date, source);
+
+-- 盘中确认审计（票 46）：每个标的每日每模式一条最终判定，含输入快照与规则检查
+CREATE TABLE IF NOT EXISTS confirm_event (
+  event_id     bigserial PRIMARY KEY,
+  signal_date  date NOT NULL,              -- T 日（条件表来源）
+  trade_date   date NOT NULL,              -- T+1 观察日
+  strategy_id  integer NOT NULL REFERENCES strategy_config(strategy_id),
+  symbol       varchar(16) NOT NULL,
+  mode         varchar(8) NOT NULL CHECK (mode IN ('replay', 'live')),
+  decision     varchar(16) NOT NULL CHECK (decision IN ('confirmed', 'abandoned')),
+  rule         varchar(32) NOT NULL,       -- 触发判定的规则
+  observed_at  timestamptz NOT NULL,
+  snapshot     jsonb NOT NULL DEFAULT '{}'::jsonb,  -- 判定时点的盘中累计指标
+  checks       jsonb NOT NULL DEFAULT '{}'::jsonb,  -- 每条规则 observed/threshold/passed
+  reason       text,
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  updated_at   timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (trade_date, strategy_id, symbol, mode)
+);
+CREATE INDEX IF NOT EXISTS idx_confirm_event_signal
+  ON confirm_event (signal_date, strategy_id);
 
 COMMIT;
