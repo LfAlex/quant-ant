@@ -37,9 +37,29 @@ ADJUDICATED_SOURCE = "ruling"
 SOURCE_PRIORITY: tuple[str, ...] = (ADJUDICATED_SOURCE, "akshare", "baostock")
 # 新鲜度只按供应商源判定：裁决行的除息日必然是历史某天，算进「源落后多少」只会误报。
 VENDOR_SOURCES: tuple[str, ...] = ("akshare", "baostock")
-# 裁决动作：给出该 key 的生效值 / 确认该标的根本没有这类事件（覆盖率门禁用）
+# 裁决动作：给出该 key 的生效值 / 确认该标的根本没有这类事件（覆盖率门禁用）/
+# 声明该标的落在所有源的覆盖范围之外（已知盲区，不等于「这家公司从不分红」）
 RULING_EFFECTIVE_VALUE = "effective_value"
 RULING_NO_EVENTS = "confirm_no_events"
+RULING_SOURCE_NOT_COVERED = "source_not_covered"
+# 标的级裁决（不带 ex_date/event_type）的两种动作
+SYMBOL_LEVEL_RULINGS: tuple[str, ...] = (RULING_NO_EVENTS, RULING_SOURCE_NOT_COVERED)
+# 抓取尝试状态（票 59）：**返回 0 条也是一次有信息量的尝试**，不落库就和没抓过长得一样
+ATTEMPT_OK = "ok"
+ATTEMPT_EMPTY = "empty"
+ATTEMPT_FAILED = "failed"
+ATTEMPT_BANNED = "banned"
+ATTEMPT_NOT_COVERED = "not_covered"
+ATTEMPT_STATUSES: tuple[str, ...] = (
+    ATTEMPT_OK,
+    ATTEMPT_EMPTY,
+    ATTEMPT_FAILED,
+    ATTEMPT_BANNED,
+    ATTEMPT_NOT_COVERED,
+)
+# 「这个源对这个标的是不是给了个确定答复」：ok/empty 是确定答复；
+# failed/banned 是没答上来（原因在案）；not_covered 是源声明范围外——三者在门禁里分列。
+CONFIRMING_STATUSES: frozenset[str] = frozenset({ATTEMPT_OK, ATTEMPT_EMPTY})
 # 同一笔分红两家源按「每 10 股 X 元」各自四舍五入，每股口径的噪声在 1e-4 量级；
 # 大于它才是分歧，小于它算取整差。
 AMOUNT_TOLERANCE = 1e-4
@@ -434,7 +454,7 @@ class EventRuling:
         if self.action == RULING_EFFECTIVE_VALUE:
             if self.ex_date is None or not self.event_type:
                 raise ValueError("事件级裁决必须给 ex_date 与 event_type")
-        elif self.action == RULING_NO_EVENTS:
+        elif self.action in SYMBOL_LEVEL_RULINGS:
             if self.ex_date is not None or self.event_type:
                 raise ValueError("标的级裁决不得给 ex_date/event_type")
         else:
@@ -533,12 +553,289 @@ def load_rulings(conn: Connection, symbols: Sequence[str]) -> dict[EventKey, Eve
 
 def no_event_symbols(conn: Connection) -> set[str]:
     """已裁决「确认无事件」的标的（票 58 验收 3：不接受「没数据当没事件」，但接受显式裁决）。"""
+    return symbol_rulings(conn, RULING_NO_EVENTS)
+
+
+def not_covered_symbols(conn: Connection) -> set[str]:
+    """已裁决「源不覆盖该标的」的已知盲区（不许把「接口不返回」写成「这家公司从不分红」）。"""
+    return symbol_rulings(conn, RULING_SOURCE_NOT_COVERED)
+
+
+def symbol_rulings(conn: Connection, action: str) -> set[str]:
+    if action not in SYMBOL_LEVEL_RULINGS:
+        raise ValueError(f"{action} 不是标的级裁决动作")
     with conn.cursor() as cur:
         cur.execute(
             "SELECT symbol FROM corporate_event_ruling WHERE ex_date IS NULL AND action = %s",
-            (RULING_NO_EVENTS,),
+            (action,),
         )
         return {str(row[0]) for row in cur.fetchall()}
+
+
+# ---- 抓取尝试台账（票 59）----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EventAttempt:
+    """一次 标的 × 源 的抓取尝试。**返回 0 条也要落这一行**。
+
+    票 58 只在有事件时写台账，于是「两源都抓过、都返回空」与「压根没抓过」在库里长得一样；
+    全市场 5,250 只零事件标的因此被门禁报成 5,250 只待裁决——门禁在规模下失效而不是变严。
+    """
+
+    symbol: str
+    source: str
+    status: str
+    start_date: date
+    end_date: date
+    event_rows: int = 0
+    duration_ms: int | None = None
+    error: str | None = None
+    batch: str | None = None
+    code_version: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in ATTEMPT_STATUSES:
+            raise ValueError(f"未知尝试状态：{self.status}")
+        if self.start_date > self.end_date:
+            raise ValueError(f"{self.symbol} 抓取区间倒挂：{self.start_date} > {self.end_date}")
+
+
+def record_attempts(conn: Connection, attempts: Sequence[EventAttempt]) -> int:
+    """尝试逐条 append：同一标的同一源跑过几次就留几行，判定覆盖时取最新一行。
+
+    覆盖判定要的是「最后一次尝试是什么结果」，历史行是审计线索（哪一轮被封禁、哪一轮改了口径），
+    所以不 upsert。
+    """
+    if not attempts:
+        return 0
+    rows = [
+        (
+            attempt.symbol,
+            attempt.source,
+            attempt.status,
+            int(attempt.event_rows),
+            attempt.start_date,
+            attempt.end_date,
+            attempt.duration_ms,
+            attempt.error,
+            attempt.batch,
+            attempt.code_version,
+        )
+        for attempt in attempts
+    ]
+    with conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO corporate_event_attempt (
+                symbol, source, status, event_rows, start_date, end_date,
+                duration_ms, error, batch, code_version, attempted_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+            """,
+            rows,
+        )
+    return len(rows)
+
+
+@dataclass(frozen=True)
+class AttemptView:
+    """某标的某源的最新一次尝试（覆盖判定读的就是这个形状）。"""
+
+    symbol: str
+    source: str
+    status: str
+    event_rows: int
+    start_date: date
+    end_date: date
+    error: str | None
+    attempted_at: Any
+
+
+def _attempt_sql(symbols: list[str] | None) -> tuple[str, list[Any]]:
+    # `id DESC` 不是装饰：一批 executemany 里的多行共用同一个 `now()`（事务时间），
+    # 只按 attempted_at 排会让「最新一次尝试」在同刻并列时随机取一条——覆盖判定就变成不可复现的。
+    order = " ORDER BY symbol, source, attempted_at DESC, id DESC"
+    base = """
+        SELECT DISTINCT ON (symbol, source)
+               symbol, source, status, event_rows, start_date, end_date, error, attempted_at
+        FROM corporate_event_attempt
+    """
+    if symbols:
+        return base + " WHERE symbol = ANY(%s)" + order, [symbols]
+    return base + order, []
+
+
+def latest_attempts(
+    conn: Connection,
+    symbols: Sequence[str] | None = None,
+    *,
+    sources: Sequence[str] = VENDOR_SOURCES,
+) -> dict[str, dict[str, AttemptView]]:
+    """{标的: {源: 最新尝试}}。没抓过的源不会出现在内层字典里——「缺席」和「抓过但空」是两件事。"""
+    query, params = _attempt_sql(list(symbols) if symbols else None)
+    wanted = {str(source) for source in sources}
+    out: dict[str, dict[str, AttemptView]] = {}
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        for row in cur.fetchall():
+            source = str(row[1])
+            if source not in wanted:
+                continue
+            out.setdefault(str(row[0]), {})[source] = AttemptView(
+                symbol=str(row[0]),
+                source=source,
+                status=str(row[2]),
+                event_rows=int(row[3]),
+                start_date=row[4],
+                end_date=row[5],
+                error=str(row[6]) if row[6] is not None else None,
+                attempted_at=row[7],
+            )
+    return out
+
+
+COVERAGE_HAS_EVENTS = "has_events"
+COVERAGE_CONFIRMED_NONE = "confirmed_no_events"
+COVERAGE_SINGLE_SOURCE = "single_source_confirmed"
+COVERAGE_BLIND_SPOT = "source_not_covered"
+COVERAGE_RULED_NONE = "ruled_no_events"
+COVERAGE_UNCONFIRMED = "unconfirmed"
+COVERAGE_NEVER_ATTEMPTED = "never_attempted"
+# 待办 = 库里没有任何确定答复。`unconfirmed`（抓过但所有源都没答上来）也算待办：
+# 把它放过去等于让一次封禁把整批伪装成「已核查」。
+COVERAGE_PENDING = (COVERAGE_UNCONFIRMED, COVERAGE_NEVER_ATTEMPTED)
+
+
+@dataclass
+class CoverageAudit:
+    """宇宙按「事件覆盖到什么程度」分桶的结果（票 59 验收 1 的可核对形态）。"""
+
+    universe: int = 0
+    buckets: dict[str, list[str]] = field(default_factory=dict)
+    # symbol -> {"akshare": "ok", "baostock": "banned: 黑名单用户"}，缺席/降级原因在案
+    shapes: dict[str, dict[str, str]] = field(default_factory=dict)
+    # source -> 该源回答「这个标的不归我覆盖」的名单（北交所 × baostock 这类源侧盲区按源计数：
+    # 它们不降级判定，但把「只有一个源适用」的确认和「两个源都确认」分开写才不留盲区）
+    out_of_scope_by_source: dict[str, list[str]] = field(default_factory=dict)
+
+    def count(self, klass: str) -> int:
+        return len(self.buckets.get(klass, []))
+
+    @property
+    def pending(self) -> list[str]:
+        return sorted(item for klass in COVERAGE_PENDING for item in self.buckets.get(klass, []))
+
+    @property
+    def confirmed_zero(self) -> int:
+        """双源（或全部可用源）一致确认无事件的标的数：回答「零事件里有多少是真的没分红」。"""
+        return self.count(COVERAGE_CONFIRMED_NONE)
+
+    @property
+    def single_applicable_confirmed(self) -> int:
+        """「确认无事件」里只有一个源适用的那部分（其余源在案声明不覆盖）。
+
+        它和双源一致确认不是一回事：北交所只由 akshare 确认，baostock 从不覆盖该所，
+        所以这个「确认」只有一层证据——计数要单独给，别让它冒充双源。
+        """
+        return sum(
+            1
+            for symbol in self.buckets.get(COVERAGE_CONFIRMED_NONE, [])
+            if ATTEMPT_NOT_COVERED in self.shapes[symbol].values()
+        )
+
+    @property
+    def ok(self) -> bool:
+        return not self.pending
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "universe": self.universe,
+            "counts": {klass: len(items) for klass, items in sorted(self.buckets.items())},
+            "pending": len(self.pending),
+            "pending_sample": self.pending[:20],
+            "zero_event_confirmed": self.confirmed_zero,
+            "zero_event_confirmed_single_applicable": self.single_applicable_confirmed,
+            "single_source": self.count(COVERAGE_SINGLE_SOURCE),
+            "blind_spots": self.count(COVERAGE_BLIND_SPOT),
+            "out_of_scope_by_source": {
+                source: len(items) for source, items in sorted(self.out_of_scope_by_source.items())
+            },
+            "shapes": {symbol: self.shapes[symbol] for symbol in self.pending[:20]},
+        }
+
+
+def classify_coverage(
+    conn: Connection,
+    universe: Sequence[str],
+    *,
+    sources: Sequence[str] = VENDOR_SOURCES,
+) -> CoverageAudit:
+    """把宇宙分成：有事件 / 全源一致确认无事件 / 单源确认（缺席原因在案）/ 已知盲区 / 待办。
+
+    判据是**尝试台账**而不是生效表行数：`corporate_event` 行数为 0 既可能是「两源都查过都没有」，
+    也可能是「压根没查过」，只看它就把 5,250 只待办和 5,250 只清白混成一堆。
+    """
+    names = sorted({str(symbol) for symbol in universe})
+    audit = CoverageAudit(universe=len(names))
+    if not names:
+        return audit
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT symbol, count(*) FROM corporate_event WHERE symbol = ANY(%s) GROUP BY symbol",
+            (names,),
+        )
+        rows_by_symbol = {str(row[0]): int(row[1]) for row in cur.fetchall()}
+    attempts = latest_attempts(conn, names, sources=list(sources))
+    ruled_blind = not_covered_symbols(conn) & set(names)
+    ruled_none = no_event_symbols(conn) & set(names)
+    vendor = [str(source) for source in sources]
+
+    for symbol in names:
+        per_source = attempts.get(symbol, {})
+        status_by_source = {source: view.status for source, view in per_source.items()}
+        shape = {
+            source: (
+                f"{view.status}:{view.error}"
+                if view.error and view.status in (ATTEMPT_FAILED, ATTEMPT_BANNED)
+                else view.status
+            )
+            for source, view in sorted(per_source.items())
+        }
+        for source in vendor:
+            shape.setdefault(source, COVERAGE_NEVER_ATTEMPTED)
+        audit.shapes[symbol] = shape
+
+        confirming = [s for s in vendor if status_by_source.get(s) in CONFIRMING_STATUSES]
+        out_of_scope = [s for s in vendor if status_by_source.get(s) == ATTEMPT_NOT_COVERED]
+        for source in out_of_scope:
+            audit.out_of_scope_by_source.setdefault(source, []).append(symbol)
+        # 没给确定答复的源：抓过但失败/被封禁，或压根没抓过——它们让「确认无事件」降级为「单源确认」
+        unanswered = [s for s in vendor if s not in confirming and s not in out_of_scope]
+
+        if rows_by_symbol.get(symbol, 0) > 0:
+            klass = COVERAGE_HAS_EVENTS
+        elif symbol in ruled_blind or (out_of_scope and len(out_of_scope) == len(vendor)):
+            klass = COVERAGE_BLIND_SPOT
+        elif not confirming:
+            # 抓过但没有任何源给出确定答复（全失败/全封禁）——仍是待办，不许伪装成「已核查」
+            klass = COVERAGE_UNCONFIRMED if per_source else COVERAGE_NEVER_ATTEMPTED
+        elif unanswered:
+            klass = COVERAGE_SINGLE_SOURCE
+        else:
+            klass = COVERAGE_CONFIRMED_NONE
+        # 人工裁决是证据缺失时的兜底，不覆盖证据：库里已经查到「两源都空」的标的，
+        # 不需要再用裁决把它从待办里捞出来（裁决行与观测行在门禁里分列才看得出谁在补谁的洞）
+        if klass in COVERAGE_PENDING and symbol in ruled_none:
+            klass = COVERAGE_RULED_NONE
+        audit.buckets.setdefault(klass, []).append(symbol)
+    return audit
+
+
+def daily_universe(conn: Connection) -> list[str]:
+    """有日线的标的宇宙（`stock` ∩ 日线覆盖），门禁与回补都以它为分母。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT symbol FROM stock ORDER BY symbol")
+        return [str(row[0]) for row in cur.fetchall()]
 
 
 def store_events(
@@ -783,3 +1080,41 @@ def detect_event_changes(
     if out:
         logger.warning("检测到 {} 只股票事件变更：{}", len(out), list(out.keys()))
     return out
+
+
+# ---- 分歧影响分级（票 59 验收 5）----
+
+# 「≥ 前收盘 1%」这条线是票面给的判据：能造成 >1% qfq 断点的分歧才值得占用人去查第三源，
+# 剩下的留档可见。金额本身不可比——0.1 元对 3 元的票是 3.3% 的断点，对 100 元的票只有 0.1%。
+IMPACT_BLOCKING_RATIO = 0.01
+TIER_HIGH = "high"
+TIER_LOW = "low"
+
+
+def _field_factor(field: str, value: float, close: float | None) -> float | None:
+    """该字段取值对应的调整系数（与 `calculate_adjustment_factor` 同一套定义）。"""
+    if field == "cash_per_share":
+        if close is None or close <= 0:
+            return None
+        return 1.0 - value / close
+    if field == "share_ratio":
+        return 1.0 / (1.0 + value)
+    # 配股的 price/ratio 单看一个字段算不出系数（要两者同时）：返回 None 让调用方按高风险走
+    return None
+
+
+def conflict_impact(conflict: EventConflict, close_before_ex: float | None) -> float | None:
+    """分歧在两源之间造成的 qfq 断点比例；判不出来返回 None（不得当成 0）。"""
+    values = [float(value) for value in conflict.observed.values() if value is not None]
+    if len(values) < 2:
+        return None
+    factors = [_field_factor(conflict.field, value, close_before_ex) for value in values]
+    if any(factor is None or factor <= 0 for factor in factors):
+        return None
+    low, high = min(factors), max(factors)
+    return (high - low) / low
+
+
+def conflict_tier(impact: float | None, threshold: float = IMPACT_BLOCKING_RATIO) -> str:
+    """分级：`high` 必须第三源裁决，`low` 留档可见不阻塞。影响判不出来的按 high 走。"""
+    return TIER_LOW if impact is not None and impact < threshold else TIER_HIGH

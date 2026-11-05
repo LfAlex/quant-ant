@@ -4,7 +4,8 @@
 - 因子：全部 active 因子都有 `date=<trade_date>.parquet`。
 - 榜单：全部 active 策略在 strategy_signal 均有当日记录。
 - 幽灵值：量价类因子「当日有值但当日无 bar」的标的数为 0（票 54）。
-- 事件族：按源 `max(ex_date)` 落后交易日数、双源分歧数、零事件成分标的数（票 58）；
+- 事件族：按源 `max(ex_date)` 落后交易日数、双源分歧数（离线体检按 qfq 断点影响分级）、
+  零事件标的按抓取台账三分类（票 58/59）；
   「除息形态下跌日 vs 台账事件」只报告不卡（假阳性实测 4,917:70）。
   其中会卡人的三项由 `run_event_gate` 挂进日终主链路的 cross_check 步。
 - 未通过时通过 notify 接口告警；是否到收盘后 1 小时由 freshness_window_open 判定。
@@ -23,7 +24,25 @@ from psycopg.connection import Connection
 
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
-from quant.data.events import VENDOR_SOURCES, list_conflicts, no_event_symbols
+from quant.data.events import (
+    COVERAGE_BLIND_SPOT,
+    COVERAGE_CONFIRMED_NONE,
+    COVERAGE_HAS_EVENTS,
+    COVERAGE_NEVER_ATTEMPTED,
+    COVERAGE_RULED_NONE,
+    COVERAGE_SINGLE_SOURCE,
+    COVERAGE_UNCONFIRMED,
+    IMPACT_BLOCKING_RATIO,
+    TIER_HIGH,
+    TIER_LOW,
+    VENDOR_SOURCES,
+    EventConflict,
+    classify_coverage,
+    conflict_impact,
+    conflict_tier,
+    list_conflicts,
+)
+from quant.data.store import last_close_before
 from quant.factor.diagnostics import phantom_values
 from quant.factor.storage import factor_path
 
@@ -394,12 +413,18 @@ def check_event_conflicts(
     *,
     max_conflicts: int = DEFAULT_MAX_EVENT_CONFLICTS,
     symbols: Sequence[str] | None = None,
+    data_dir: Path | str | None = None,
+    impact_threshold: float = IMPACT_BLOCKING_RATIO,
 ) -> FreshnessCheck:
-    """双源分歧：从台账重算，待裁决项 >0 即失败（票 58 验收 2）。
+    """双源分歧：从台账重算，按**影响**分级后才决定卡不卡（票 58 验收 2 + 票 59 验收 5）。
 
-    分歧只能是待裁决项，不能是静默覆盖。已裁决（生效值来自
-    `corporate_event_ruling`）的分歧不再阻塞：显式结案的记录留在清单里可查，
-    但用「一直报错」表达「已经处理完」只会把下一个真问题淹掉。
+    分歧只能是待裁决项，不能是静默覆盖。已裁决（生效值来自 `corporate_event_ruling`）的分歧
+    不再阻塞：显式结案的记录留在清单里可查，但用「一直报错」表达「已经处理完」只会把下一个
+    真问题淹掉。
+
+    票 59 加的第二级：全市场跑完后分歧条数会到几百，逐条人肉裁决不现实。给了 `data_dir` 就按
+    「断点占前收盘的比例」分级，≥ 阈值的（能造成 >1% qfq 断点）继续卡并要求第三源，
+    不足阈值的报数不卡。**没给 `data_dir` 或读不到前收盘价就全部照卡**——判不出影响不等于影响小。
     """
     scoped = f"{len(symbols)} 只标的" if symbols else "全市场"
     all_conflicts = list_conflicts(
@@ -416,18 +441,35 @@ def check_event_conflicts(
             ok=True,
             detail=f"{scoped}双源分歧 0 条（台账与生效值同源可复现）{tail}",
         )
-    by_symbol = {item.symbol for item in conflicts}
+    root = Path(data_dir) if data_dir is not None else None
+    cache: dict[str, pd.DataFrame | None] = {}
+    graded: list[tuple[EventConflict, float | None]] = []
+    for item in conflicts:
+        close = last_close_before(root, item.symbol, item.ex_date, cache) if root else None
+        graded.append((item, conflict_impact(item, close) if root else None))
+    blocking = [pair for pair in graded if conflict_tier(pair[1], impact_threshold) == TIER_HIGH]
+    visible = [pair for pair in graded if conflict_tier(pair[1], impact_threshold) == TIER_LOW]
+    by_symbol = {item.symbol for item, _impact in blocking}
     listed = "；".join(
         f"{item.symbol} {item.ex_date.isoformat()} {item.event_type}.{item.field}="
         + "/".join(f"{src or '?'}={val}" for src, val in sorted(item.observed.items()))
-        for item in conflicts[:5]
+        + (f"（断点 {impact:.2%}）" if impact is not None else "（影响判不出来）")
+        for item, impact in blocking[:5]
+    )
+    graded_note = (
+        f"按影响分级（阈值 {impact_threshold:.0%} 前收盘）："
+        f"需第三源裁决 {len(blocking)} 条、留档不阻塞 {len(visible)} 条；"
+        if root is not None
+        else ""
     )
     return FreshnessCheck(
         name="events_conflicts",
-        ok=len(conflicts) <= max_conflicts,
+        ok=len(blocking) <= max_conflicts,
         detail=(
-            f"{len(conflicts)} 条分歧、涉及 {len(by_symbol)} 只标的（阈值 {max_conflicts}）："
-            f"{listed}{'…' if len(conflicts) > 5 else ''}"
+            f"{len(conflicts)} 条分歧、涉及 {len({item.symbol for item in conflicts})} 只标的；"
+            f"{graded_note}"
+            f"阻塞 {len(blocking)} 条涉及 {len(by_symbol)} 只（阈值 {max_conflicts}）："
+            f"{listed}{'…' if len(blocking) > 5 else ''}"
             "｜生效值按源优先级取值，与写入顺序无关，但分歧必须显式裁决"
         ),
     )
@@ -439,10 +481,12 @@ def check_event_symbol_coverage(
     *,
     max_zero: int = DEFAULT_MAX_ZERO_EVENT_SYMBOLS,
 ) -> FreshnessCheck:
-    """宇宙内 `corporate_event` 行数为 0 的标的逐个列出，要求显式裁决为「确认不分红」或「补抓」。
+    """按**抓取尝试台账**给宇宙分桶，只有「没确定答复」的标的才算未处理项（票 59 验收 1）。
 
-    落库了 `confirm_no_events` 裁决的标的照样单列（看得见），但不再算未处理项——
-    「没数据当没事件」和「查过官方披露确认没有这笔事件」必须能区分开。
+    票 58 的版本直接看 `corporate_event` 行数判零事件：在 362 只上是「4 只需要人工裁决」，
+    放到 5,250 只上就是「5,250 只需要人工裁决」——门禁在市场规模下失效而不是变严。
+    现在把零事件拆成：双源一致确认无事件 / 单源确认（另一源缺席原因在案）/ 人工裁决确认 /
+    已知盲区（源不覆盖，如北交所之于 baostock）/ 未抓或全失败（唯一待办）。
     """
     universe = [str(item) for item in dict.fromkeys(symbols)]
     if not universe:
@@ -454,27 +498,38 @@ def check_event_symbol_coverage(
                 "事件覆盖率无法判定（未验证不等于通过）"
             ),
         )
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT symbol, count(*) FROM corporate_event WHERE symbol = ANY(%s) GROUP BY symbol",
-            (universe,),
+    audit = classify_coverage(conn, universe)
+    has_events = audit.count(COVERAGE_HAS_EVENTS)
+    pending = audit.pending
+    coverage = has_events / len(universe)
+    confirmed = audit.count(COVERAGE_CONFIRMED_NONE)
+    # 「只有一个源适用」的确认要单列：北交所的 baostock 盲区若混进「双源一致」，
+    # 读门禁的人会以为零事件有两层证据，而实际只有一层。
+    single_applicable = audit.single_applicable_confirmed
+    confirmed_label = f"确认无事件 {confirmed}"
+    if single_applicable:
+        by_source = "、".join(
+            f"{source} 不覆盖 {len(items)} 只"
+            for source, items in sorted(audit.out_of_scope_by_source.items())
         )
-        counts = {str(row[0]): int(row[1]) for row in cur.fetchall()}
-    zero = [symbol for symbol in universe if counts.get(symbol, 0) == 0]
-    ruled = no_event_symbols(conn) if zero else set()
-    pending = [symbol for symbol in zero if symbol not in ruled]
-    coverage = (len(universe) - len(zero)) / len(universe)
-    detail = f"宇宙 {len(universe)} 只，有事件 {len(universe) - len(zero)} 只（{coverage:.1%}）"
-    if zero:
-        listed = "、".join(zero[:10]) + ("…" if len(zero) > 10 else "")
-        detail += (
-            f"；{len(zero)} 只标的 corporate_event 行数为 0：{listed}"
-            f"（其中 {len(set(zero) & ruled)} 只已裁决「确认无事件」）"
-        )
+        confirmed_label += f"（其中 {single_applicable} 只仅一个源适用：{by_source}）"
+    detail = (
+        f"宇宙 {len(universe)} 只，有事件 {has_events} 只（{coverage:.1%}）；"
+        f"零事件 {len(universe) - has_events} 只中："
+        f"{confirmed_label}、"
+        f"单源确认 {audit.count(COVERAGE_SINGLE_SOURCE)}、"
+        f"已裁决「确认无事件」{audit.count(COVERAGE_RULED_NONE)}、"
+        f"已知盲区 {audit.count(COVERAGE_BLIND_SPOT)}、"
+        f"无确定答复 {len(pending)}"
+    )
     if pending:
+        listed = "、".join(pending[:10]) + ("…" if len(pending) > 10 else "")
+        never = audit.count(COVERAGE_NEVER_ATTEMPTED)
+        unconfirmed = audit.count(COVERAGE_UNCONFIRMED)
         detail += (
-            f"；{len(pending)} 只未裁决（阈值 {max_zero}）："
-            "需逐个裁决为「确认不分红」或「补抓」，不接受「没数据当没事件」"
+            f"；{len(pending)} 只未裁决/未确认（阈值 {max_zero}）：从未抓取 {never} 只、"
+            f"抓过但所有源都没答上 {unconfirmed} 只，例 {listed}"
+            "——不接受「没数据当没事件」，需补抓或显式裁决为「确认不分红」"
         )
     return FreshnessCheck(
         name="events_coverage",
@@ -618,8 +673,14 @@ def check_events(
     max_conflicts: int = DEFAULT_MAX_EVENT_CONFLICTS,
     max_zero_events: int = DEFAULT_MAX_ZERO_EVENT_SYMBOLS,
     gap_lookback: int = DEFAULT_EVENT_GAP_LOOKBACK,
+    conflict_data_dir: Path | str | None = None,
 ) -> list[FreshnessCheck]:
-    """事件族门禁：按源新鲜度 + 双源分歧 + 零事件标的（都卡），除息形态缺口只报告。"""
+    """事件族门禁：按源新鲜度 + 双源分歧 + 零事件标的（都卡），除息形态缺口只报告。
+
+    `conflict_data_dir`：给出日线根目录后分歧按影响分级（票 59 验收 5）。它要逐标的读
+    parquet，只给离线体检（`scripts/check_freshness.py`）用；日链走 `run_event_gate`
+    不传，保持「全部走 SQL」，代价是分级不可用时全部照卡。
+    """
     symbols = (
         [str(item) for item in dict.fromkeys(universe)]
         if universe is not None
@@ -627,7 +688,7 @@ def check_events(
     )
     checks = [
         check_event_source_lag(conn, trade_date, max_lag_days=max_lag_days),
-        check_event_conflicts(conn),
+        check_event_conflicts(conn, data_dir=conflict_data_dir),
     ]
     if symbols:
         checks.append(check_event_symbol_coverage(conn, symbols, max_zero=max_zero_events))
@@ -838,6 +899,7 @@ def check_freshness(
             trade_date,
             universe=event_universe,
             max_lag_days=event_max_lag_days,
+            conflict_data_dir=data_dir,
         ),
     ]
     return FreshnessReport(

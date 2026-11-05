@@ -59,6 +59,15 @@ def main() -> int:
         help="事件覆盖率检查的标的范围；默认取最近一期 CSI300 成分",
     )
     parser.add_argument(
+        "--event-universe",
+        choices=["index", "market"],
+        default="index",
+        help=(
+            "事件覆盖门禁用哪份宇宙。market=stock 表全市场：票 59 要回答「全市场里有多少只是"
+            "真的没分红」，用成分股问这个问题会把几千只零事件标的排除在门禁之外"
+        ),
+    )
+    parser.add_argument(
         "--event-max-lag-days",
         type=int,
         default=20,
@@ -80,6 +89,12 @@ def main() -> int:
 
     with get_conn() as conn:
         trade_date = _resolve_trade_date(conn, args.date or date.today())
+        universe = args.event_symbols or None
+        if universe is None and args.event_universe == "market":
+            with conn.cursor() as cur:
+                cur.execute("SELECT symbol FROM stock ORDER BY symbol")
+                universe = [str(row[0]) for row in cur.fetchall()]
+            logger.info("事件覆盖门禁用全市场宇宙：{} 只", len(universe))
         report = check_and_alert(
             conn,
             data_dir,
@@ -90,7 +105,7 @@ def main() -> int:
             max_files=args.max_files,
             min_history_days=args.min_history_days,
             thickness_exempt=[] if args.strict_thickness else None,
-            event_universe=args.event_symbols or None,
+            event_universe=universe,
             event_max_lag_days=args.event_max_lag_days,
         )
 

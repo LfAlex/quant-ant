@@ -454,6 +454,12 @@ class _CategoryCursor:
         if "DISTINCT symbol FROM corporate_event_source" in sql:
             self._rows = []
             return
+        if "corporate_event_attempt" in sql or "corporate_event_ruling" in sql:
+            # 票 59 的覆盖分桶读这两张表判「抓过没抓过 / 裁决过没裁决过」。这里答"没有"，
+            # 因为本用例的宇宙标的靠 `corporate_event` 有行就足以归入「有事件」桶；
+            # 若哪天用例的宇宙标的零事件，这份替身必须改成给出 `empty` 尝试行而不是空。
+            self._rows = []
+            return
         if "FROM corporate_event " in sql:
             self._rows = self.conn.event_counts
             return

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from datetime import date
 
@@ -147,9 +148,16 @@ class BaostockAdapter:
             self._logged_in = True
 
     def logout(self) -> None:
-        if self._logged_in:
+        """登出并把登录态清干净：socket 半关时 `bs.logout()` 自己也能挂住或抛。
+
+        先置 `_logged_in = False` 再登出——卡死被 SIGALRM 打断后，调用方靠这个方法
+        作废会话；若登录态还留着，下一只票会在一条死 socket 上继续查。
+        """
+        if not self._logged_in:
+            return
+        self._logged_in = False
+        with contextlib.suppress(Exception):
             bs.logout()
-            self._logged_in = False
 
     def _call(self, fn, **kwargs):
         self._ensure_login()

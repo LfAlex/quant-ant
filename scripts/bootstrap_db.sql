@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS corporate_event_ruling (
   symbol         varchar(16) NOT NULL REFERENCES stock(symbol),
   ex_date        date,
   event_type     varchar(16),
-  action         varchar(24) NOT NULL,     -- effective_value/confirm_no_events
+  action         varchar(24) NOT NULL,     -- effective_value/confirm_no_events/source_not_covered
   cash_per_share numeric(14,6),
   share_ratio    numeric(14,6),
   reason         text NOT NULL,
@@ -88,6 +88,32 @@ CREATE UNIQUE INDEX IF NOT EXISTS corporate_event_ruling_event_key
 CREATE UNIQUE INDEX IF NOT EXISTS corporate_event_ruling_symbol_key
   ON corporate_event_ruling (symbol)
   WHERE ex_date IS NULL;
+
+-- 票 59：抓取尝试台账。票 58 的 `store_events` 只在有事件时写行，于是「两源都抓过、都返回空」
+-- 与「压根没抓过」在库里长得一模一样——全市场 5,250 只零事件标的会被门禁全数报成待裁决，
+-- 门禁在规模下失效而不是变严。每次 标的×源 的尝试都落一行，**返回 0 条也落**：
+-- 空结果是「这个源确认该公司在这段区间没有此类事件」的证据，不是没有证据。
+-- status: ok=有事件 / empty=抓成功但零事件 / failed=瞬时或接口失败 / banned=被限流封禁 /
+--         not_covered=该源声明不覆盖这个标的（如 baostock 对北交所）
+CREATE TABLE IF NOT EXISTS corporate_event_attempt (
+  id           bigserial PRIMARY KEY,
+  symbol       varchar(16) NOT NULL REFERENCES stock(symbol),
+  source       varchar(16) NOT NULL,
+  status       varchar(16) NOT NULL,
+  event_rows   integer NOT NULL DEFAULT 0,
+  start_date   date NOT NULL,            -- 本次请求区间：窄区间的 empty 不能冒充宽区间的确认
+  end_date     date NOT NULL,
+  duration_ms  integer,
+  error        text,
+  batch        varchar(64),              -- 分片/批次名，让一行能追溯到是哪一次实跑写的
+  code_version varchar(96),
+  attempted_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS corporate_event_attempt_latest_idx
+  ON corporate_event_attempt (symbol, source, attempted_at DESC);
+CREATE INDEX IF NOT EXISTS corporate_event_attempt_batch_idx
+  ON corporate_event_attempt (batch, status);
 
 CREATE TABLE IF NOT EXISTS financial_report (
   id            bigserial PRIMARY KEY,

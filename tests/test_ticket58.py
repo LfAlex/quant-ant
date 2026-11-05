@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -72,6 +73,7 @@ TABLES = (
     "corporate_event",
     "corporate_event_source",
     "corporate_event_ruling",
+    "corporate_event_attempt",
     "trade_calendar",
     "factor_lineage",
     "strategy_config",
@@ -869,6 +871,19 @@ def _conn_ctx(pg: psycopg.Connection):
     return _get_conn
 
 
+def _summary(records: list[Any], conflicts: list[Any], *, universe: int | None = None) -> dict:
+    """票 59 之后 summarize 还要带分片上下文，这里给单票行为测试补上一次性默认值。"""
+    return ingest_cli.summarize(
+        records,
+        conflicts,
+        universe=universe if universe is not None else len(records),
+        elapsed=0.0,
+        health=ingest_cli.SourceHealth(),
+        aborted=None,
+        progress={"counts": {}},
+    )
+
+
 def test_ingest_symbol_degrades_loudly_and_stores_the_survivor(
     pg: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -884,7 +899,7 @@ def test_ingest_symbol_degrades_loudly_and_stores_the_survivor(
     record = ingest_cli.ingest_symbol(
         "600020.SH", date(2007, 1, 1), TRADE_DATE, "auto", ak=ak, bs=bs
     )
-    summary = ingest_cli.summarize([record], record.conflicts)
+    summary = _summary([record], record.conflicts)
 
     assert list(record.failures) == ["akshare"]
     assert record.written == 1
@@ -949,7 +964,7 @@ def test_conflicts_alone_push_the_exit_code_to_two(
     record = ingest_cli.ingest_symbol(
         "600022.SH", date(2007, 1, 1), TRADE_DATE, "auto", ak=ak, bs=bs
     )
-    summary = ingest_cli.summarize([record], record.conflicts)
+    summary = _summary([record], record.conflicts)
 
     assert record.conflicts and not record.failures
     assert summary["conflict_count"] == 1
@@ -990,7 +1005,7 @@ def test_summary_reports_the_final_conflict_state_not_the_per_symbol_snapshot(
             evidence="巨潮 webapi p_sysapi1139 scode=600024",
         ),
     )
-    summary = ingest_cli.summarize([record], list_conflicts(pg, symbols=["600024.SH"]))
+    summary = _summary([record], list_conflicts(pg, symbols=["600024.SH"]))
 
     assert summary["conflict_count"] == 0
     assert summary["conflicts"] == []
