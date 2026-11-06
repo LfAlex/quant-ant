@@ -59,6 +59,8 @@ ATTEMPT_STATUSES: tuple[str, ...] = (
 )
 # 「这个源对这个标的是不是给了个确定答复」：ok/empty 是确定答复；
 # failed/banned 是没答上来（原因在案）；not_covered 是源声明范围外——三者在门禁里分列。
+# 边界（票 59 K 节实测）：`empty` 的信息量上限是该源对该代码的覆盖度。已退市与尚未上市的代码
+# 会被记成 `empty`（巨潮 total=0）或 `failed`（EM NoneType 崩），两种都不是"这家公司从不分红"。
 CONFIRMING_STATUSES: frozenset[str] = frozenset({ATTEMPT_OK, ATTEMPT_EMPTY})
 # 同一笔分红两家源按「每 10 股 X 元」各自四舍五入，每股口径的噪声在 1e-4 量级；
 # 大于它才是分歧，小于它算取整差。
