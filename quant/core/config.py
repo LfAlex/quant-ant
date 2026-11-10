@@ -20,6 +20,20 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     timezone: str = "Asia/Shanghai"
     dingtalk_webhook_url: str | None = None
+    strategy_webhooks: dict[str, str] = Field(
+        default_factory=dict, description="策略名 → 钉钉机器人 webhook（一策略一机器人）"
+    )
+    clickhouse_host: str | None = None
+    clickhouse_port: int = 8123
+    clickhouse_database: str = "quant"
+    clickhouse_user: str = "default"
+    clickhouse_password: str | None = None
+    clickhouse_minute_table: str = "minute_bar"
+    clickhouse_secure: bool = False
+    redis_url: str | None = None
+    minute_cache_ttl: int = 300
+    baostock_user_id: str | None = None
+    baostock_password: str | None = None
 
 
 @lru_cache

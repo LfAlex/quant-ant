@@ -16,6 +16,7 @@ from datetime import date
 import baostock as bs
 import pandas as pd
 
+from quant.core.config import get_settings
 from quant.data.ingestion.base import (
     FinancialReport,
     RateLimiter,
@@ -122,10 +123,18 @@ class BaostockAdapter:
     注意：baostock 需要先 login 再查询，每次查询前确保已 login。
     """
 
-    def __init__(self, min_interval: float = 0.3) -> None:
+    def __init__(
+        self,
+        min_interval: float = 0.3,
+        *,
+        user_id: str | None = None,
+        password: str | None = None,
+    ) -> None:
         self._limiter = RateLimiter(min_interval)
         self._logged_in = False
         self._banned: str | None = None
+        self._user_id = user_id
+        self._password = password
 
     @property
     def banned(self) -> str | None:
@@ -142,7 +151,12 @@ class BaostockAdapter:
         if self._banned is not None:
             raise SourceBanned(f"baostock login 跳过（本进程已判定封禁：{self._banned}）")
         if not self._logged_in:
-            result = bs.login()
+            user_id, password = self._user_id, self._password
+            if user_id is None:
+                settings = get_settings()
+                user_id, password = settings.baostock_user_id, settings.baostock_password
+            # 凭证只从配置读（.env 已 gitignore）；未配置保持匿名共享身份
+            result = bs.login(user_id=user_id, password=password or "") if user_id else bs.login()
             if result.error_code != "0":
                 raise self._error("login", result.error_code, result.error_msg)
             self._logged_in = True
