@@ -494,4 +494,24 @@ CREATE TABLE IF NOT EXISTS confirm_event (
 CREATE INDEX IF NOT EXISTS idx_confirm_event_signal
   ON confirm_event (signal_date, strategy_id);
 
+-- 通知投递留痕与去重（票 60）：同一 (kind, dedupe_key) 只投递一次
+CREATE TABLE IF NOT EXISTS notify_log (
+  id          bigserial PRIMARY KEY,
+  kind        varchar(24) NOT NULL,        -- report/alert/system_error
+  dedupe_key  varchar(128) NOT NULL,       -- trade_date + 内容 hash / 事件 key
+  channels    jsonb NOT NULL DEFAULT '[]'::jsonb,
+  results     jsonb NOT NULL DEFAULT '[]'::jsonb,  -- [{"channel","ok","detail","latency_ms"}]
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (kind, dedupe_key)
+);
+
+-- 决策仪表盘（票 61）：一交易日一行，content_hash 不变则不刷新 generated_at
+CREATE TABLE IF NOT EXISTS decision_report (
+  trade_date   date PRIMARY KEY,
+  payload      jsonb NOT NULL,
+  content_hash varchar(64) NOT NULL,
+  code_version varchar(64),
+  generated_at timestamptz NOT NULL DEFAULT now()
+);
+
 COMMIT;

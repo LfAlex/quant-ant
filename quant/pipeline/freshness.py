@@ -674,12 +674,17 @@ def check_events(
     max_zero_events: int = DEFAULT_MAX_ZERO_EVENT_SYMBOLS,
     gap_lookback: int = DEFAULT_EVENT_GAP_LOOKBACK,
     conflict_data_dir: Path | str | None = None,
+    include_gap_scan: bool = True,
+    scope_conflicts: bool = False,
 ) -> list[FreshnessCheck]:
     """事件族门禁：按源新鲜度 + 双源分歧 + 零事件标的（都卡），除息形态缺口只报告。
 
     `conflict_data_dir`：给出日线根目录后分歧按影响分级（票 59 验收 5）。它要逐标的读
     parquet，只给离线体检（`scripts/check_freshness.py`）用；日链走 `run_event_gate`
     不传，保持「全部走 SQL」，代价是分级不可用时全部照卡。
+    `include_gap_scan=False` 跳过信息项（日链本来就不要它，没必要付逐标的读盘的钱）。
+    `scope_conflicts=True` 把分歧清单限制在给定宇宙内：不是这个宇宙的标的起分歧，
+    不该让整张仪表盘/整条链路陪着降级。
     """
     symbols = (
         [str(item) for item in dict.fromkeys(universe)]
@@ -688,15 +693,20 @@ def check_events(
     )
     checks = [
         check_event_source_lag(conn, trade_date, max_lag_days=max_lag_days),
-        check_event_conflicts(conn, data_dir=conflict_data_dir),
+        check_event_conflicts(
+            conn,
+            data_dir=conflict_data_dir,
+            symbols=symbols if scope_conflicts else None,
+        ),
     ]
     if symbols:
         checks.append(check_event_symbol_coverage(conn, symbols, max_zero=max_zero_events))
-        checks.append(
-            check_dividend_gap_scan(
-                conn, data_dir, trade_date, symbols=symbols, lookback=gap_lookback
+        if include_gap_scan:
+            checks.append(
+                check_dividend_gap_scan(
+                    conn, data_dir, trade_date, symbols=symbols, lookback=gap_lookback
+                )
             )
-        )
     else:
         checks.append(
             FreshnessCheck(
@@ -735,6 +745,8 @@ def run_event_gate(
             trade_date,
             universe=universe,
             max_lag_days=max_lag_days,
+            include_gap_scan=False,
+            scope_conflicts=universe is not None,
         )
         if item.name in EVENT_GATE_BLOCKING
     ]

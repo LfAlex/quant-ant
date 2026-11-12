@@ -20,6 +20,25 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     timezone: str = "Asia/Shanghai"
     dingtalk_webhook_url: str | None = None
+    dingtalk_secret: str | None = None
+    wecom_webhook_url: str | None = None
+    feishu_webhook_url: str | None = None
+    feishu_secret: str | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 465
+    smtp_user: str | None = None
+    smtp_password: str | None = None
+    smtp_use_ssl: bool = True
+    smtp_starttls: bool = False
+    notify_email_from: str | None = None
+    notify_email_to: list[str] = Field(default_factory=list)
+    notify_webhook_url: str | None = None
+    notify_routes: dict[str, list[str]] = Field(
+        default_factory=dict, description="事件类型 → 通道名列表；留空=所有已配置通道"
+    )
+    notify_dedupe: bool = True
     strategy_webhooks: dict[str, str] = Field(
         default_factory=dict, description="策略名 → 钉钉机器人 webhook（一策略一机器人）"
     )

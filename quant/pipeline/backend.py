@@ -35,9 +35,12 @@ from quant.lineage import (
     compute_dataframe_hash,
     record_factor_lineage,
 )
+from quant.notify.base import NotifyMessage
+from quant.notify.router import NotifyRouter
 from quant.pipeline.daily import PipelineContext, PipelineSettings
 from quant.pipeline.freshness import run_event_gate
 from quant.pipeline.reasons import augment_reason_codes, market_summary
+from quant.reporting.decision import build_decision, save_decision, summarize_decision
 from quant.strategy.config import StrategyConfig
 from quant.strategy.confirm import process_confirm_day
 from quant.strategy.engine import ConfigurableStrategy, Signal
@@ -88,11 +91,13 @@ class DefaultBackend:
         settings: PipelineSettings | None = None,
         *,
         log_dir: Path | None = None,
+        notify_router: NotifyRouter | None = None,
     ) -> None:
         self.conn = conn
         self.data_dir = Path(data_dir)
         self.settings = settings or PipelineSettings()
         self.log_dir = Path(log_dir) if log_dir is not None else Path("logs")
+        self.notify_router = notify_router
         self._daily_index_cache: dict[str, list[Path]] | None = None
 
     # ---- 1. 双源拉当日数据 ----
@@ -467,13 +472,81 @@ class DefaultBackend:
             self.conn.commit()
         return result.to_dict()
 
-    # ---- 9. 快照落盘 ----
+    # ---- 9. 决策仪表盘 ----
+
+    def decision(self, ctx: PipelineContext) -> dict[str, Any]:
+        payload = build_decision(self.conn, self.data_dir, ctx.trade_date)
+        changed = save_decision(self.conn, payload)
+        self.conn.commit()
+        lines = summarize_decision(payload)
+        counts = {name: 0 for name in ("关注", "观望", "回避")}
+        for card in payload.get("cards") or []:
+            conclusion = card.get("conclusion")
+            if conclusion in counts:
+                counts[conclusion] += 1
+        quality = payload.get("data_quality") or {}
+        ctx.details["decision"] = {
+            "cards": len(payload.get("cards") or []),
+            "conclusions": counts,
+            "degraded": quality.get("degraded_cards") or [],
+            "gates": [
+                {"name": gate.get("name"), "status": gate.get("status")}
+                for gate in quality.get("gates") or []
+            ],
+            "summary_lines": lines,
+        }
+        return {
+            "cards": len(payload.get("cards") or []),
+            "conclusions": counts,
+            "degraded": len(quality.get("degraded_cards") or []),
+            "gates": {gate.get("name"): gate.get("status") for gate in quality.get("gates") or []},
+            "changed": changed,
+        }
+
+    # ---- 10. 快照落盘 + 仪表盘推送 ----
 
     def delivery(self, ctx: PipelineContext) -> dict[str, Any]:
-        if not self.settings.snapshot:
-            return {"skipped": True}
-        path = self._write_snapshot(ctx)
-        return {"snapshot": str(path), "strategies": len(ctx.signals)}
+        path: Path | None = None
+        if self.settings.snapshot:
+            path = self._write_snapshot(ctx)
+        decision = ctx.details.get("decision") or {}
+        lines = list(decision.get("summary_lines") or [])
+        sent = False
+        if lines and self.notify_router is not None:
+            run_id = ctx.details.get("run_id")
+            dedupe_key = (
+                f"report:{ctx.trade_date}:{run_id}"
+                if run_id is not None
+                else f"report:{ctx.trade_date}"
+            )
+            try:
+                report = self.notify_router.send(
+                    NotifyMessage(
+                        kind="report",
+                        title=f"决策仪表盘 {ctx.trade_date}",
+                        text="\n".join(lines),
+                        trade_date=ctx.trade_date,
+                        dedupe_key=dedupe_key,
+                    )
+                )
+                sent = report.ok
+                for item in report.results:
+                    if not item.ok:
+                        logger.warning("仪表盘推送 {} 失败：{}", item.channel, item.detail)
+            except Exception as exc:  # noqa: BLE001 - 推送失败不影响落盘
+                logger.error("仪表盘推送失败：{}", exc)
+        if sent:
+            ctx.details["report_sent"] = True
+        detail: dict[str, Any] = {
+            "strategies": len(ctx.signals),
+            "decision_cards": int(decision.get("cards") or 0),
+            "report_sent": sent,
+        }
+        if path is not None:
+            detail["snapshot"] = str(path)
+        else:
+            detail["snapshot_skipped"] = True
+        return detail
 
     # ---- 内部：股票池与数据组装 ----
 
