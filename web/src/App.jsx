@@ -8,6 +8,7 @@ import {
   FundOutlined,
   HistoryOutlined,
   LineChartOutlined,
+  PlayCircleOutlined,
   SettingOutlined,
   StockOutlined,
 } from "@ant-design/icons";
@@ -19,6 +20,7 @@ import StrategyPage from "./pages/StrategyPage.jsx";
 import ReplayPage from "./pages/ReplayPage.jsx";
 import MarketPage from "./pages/MarketPage.jsx";
 import DecisionPage from "./pages/DecisionPage.jsx";
+import WorkbenchPage from "./pages/WorkbenchPage.jsx";
 
 const { Header, Sider, Content } = Layout;
 
@@ -30,6 +32,7 @@ const NAV_ITEMS = [
   { key: "/strategy", icon: <SettingOutlined />, label: "策略配置" },
   { key: "/replay", icon: <HistoryOutlined />, label: "复盘归因" },
   { key: "/market", icon: <FundOutlined />, label: "市场分析" },
+  { key: "/workbench", icon: <PlayCircleOutlined />, label: "工作台" },
 ];
 
 function activeKey(pathname) {
@@ -113,6 +116,7 @@ function Shell() {
             <Route path="/strategy" element={<StrategyPage />} />
             <Route path="/replay" element={<ReplayPage />} />
             <Route path="/market" element={<MarketPage />} />
+            <Route path="/workbench" element={<WorkbenchPage />} />
             <Route path="*" element={<Navigate to="/signals" replace />} />
           </Routes>
         </Content>

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   Alert,
   Card,
@@ -176,7 +177,9 @@ function CardBlock({ card }) {
 }
 
 export default function DecisionPage() {
-  const [tradeDate, setTradeDate] = useState(() => dayjs());
+  const [searchParams] = useSearchParams();
+  const dateParam = searchParams.get("date");
+  const [tradeDate, setTradeDate] = useState(() => (dateParam ? dayjs(dateParam) : dayjs()));
   const [payload, setPayload] = useState(null);
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(false);

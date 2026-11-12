@@ -54,18 +54,30 @@ from quant.api.schemas import (
     NotifyChannelsResponse,
     NotifyTestRequest,
     NotifyTestResponse,
+    PipelineRunDetail,
+    PipelineRunStarted,
+    PipelineRunStartRequest,
+    PipelineRunSummary,
     ReplayResponse,
+    ReportIndexItem,
     SavedStrategyResponse,
     SentimentReviewResponse,
     SignalsResponse,
     StrategyDetail,
     StrategySummary,
+    SymbolSearchHit,
     TcaSummaryResponse,
     TopTradersReviewResponse,
     VolumeReviewResponse,
 )
 from quant.llm.explainer import Explainer
 from quant.notify import KINDS, NotifyMessage, NotifyRouter, build_router
+from quant.pipeline.service import (
+    NonTradingDay,
+    PipelineRunService,
+    PipelineStartError,
+    RunInProgress,
+)
 from quant.reporting.pdf import render_report_pdf
 from quant.reporting.report import REPORT_KINDS, ReportError
 from quant.strategy.config import StrategyConfigError, validate_strategy_config
@@ -97,11 +109,15 @@ def create_app(
     data_dir: Path | str | None = None,
     explainer: Explainer | None = None,
     notify_router: NotifyRouter | None = None,
+    run_service: PipelineRunService | None = None,
 ) -> FastAPI:
     """构造应用；测试注入 FakeRepository，生产默认 PgRepository。"""
     repository = repo if repo is not None else PgRepository(data_dir=data_dir)
     cache_root = Path(_repository_data_dir(repository) or data_dir or "data") / "llm_cache"
     explainer_instance = explainer or Explainer(cache_dir=cache_root)
+    service = run_service or PipelineRunService(
+        data_dir=_repository_data_dir(repository) or data_dir
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -122,7 +138,7 @@ def create_app(
     )
 
     _register_error_handlers(app)
-    _register_routes(app, repository, explainer_instance, notify_router)
+    _register_routes(app, repository, explainer_instance, notify_router, service)
     _mount_frontend(app, static_dir)
     return app
 
@@ -162,6 +178,7 @@ def _register_routes(
     repo: Repository,
     explainer: Explainer,
     notify_router: NotifyRouter | None = None,
+    run_service: PipelineRunService | None = None,
 ) -> None:
     def _router() -> NotifyRouter:
         if notify_router is not None:
@@ -425,6 +442,62 @@ def _register_routes(
         if since is not None and until is not None and since > until:
             raise HTTPException(status_code=422, detail="起始时间晚于结束时间")
         return NewsListResponse(**repo.news(symbol, since, until, limit))
+
+    # ---- 工作台：运行监控（票 63；仅本机使用，无鉴权）----
+
+    @app.post("/api/pipeline/runs", response_model=PipelineRunStarted, status_code=202)
+    def start_pipeline_run(request: PipelineRunStartRequest) -> PipelineRunStarted:
+        if run_service is None:
+            raise HTTPException(status_code=503, detail="运行服务未初始化")
+        try:
+            payload = run_service.start(
+                request.trade_date,
+                mode=request.mode,
+                force=request.force,
+            )
+        except NonTradingDay as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except RunInProgress as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PipelineStartError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return PipelineRunStarted(**payload)
+
+    @app.get("/api/pipeline/runs", response_model=list[PipelineRunSummary])
+    def list_pipeline_runs(
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    ) -> list[PipelineRunSummary]:
+        return [PipelineRunSummary(**item) for item in repo.pipeline_runs(limit)]
+
+    @app.get("/api/pipeline/runs/{run_id}", response_model=PipelineRunDetail)
+    def get_pipeline_run(run_id: int) -> PipelineRunDetail:
+        return PipelineRunDetail(**repo.pipeline_run(run_id))
+
+    @app.post("/api/pipeline/runs/{run_id}/abandon", response_model=PipelineRunSummary)
+    def abandon_pipeline_run(run_id: int) -> PipelineRunSummary:
+        return PipelineRunSummary(**repo.abandon_pipeline_run(run_id))
+
+    # ---- 工作台：代码补全（票 63）----
+
+    @app.get("/api/symbols/search", response_model=list[SymbolSearchHit])
+    def search_symbols(
+        q: Annotated[str, Query()] = "",
+        limit: Annotated[int, Query(ge=1, le=50)] = 20,
+        board: Annotated[str | None, Query()] = None,
+    ) -> list[SymbolSearchHit]:
+        if not q.strip():
+            raise HTTPException(status_code=400, detail="q 不能为空")
+        return [
+            SymbolSearchHit(**item) for item in repo.search_symbols(q, limit=limit, board=board)
+        ]
+
+    # ---- 工作台：报告索引（票 63；须在 /api/reports/{kind} 之前注册）----
+
+    @app.get("/api/reports/index", response_model=list[ReportIndexItem])
+    def get_reports_index(
+        limit: Annotated[int, Query(ge=1, le=60)] = 12,
+    ) -> list[ReportIndexItem]:
+        return [ReportIndexItem(**item) for item in repo.reports_index(limit)]
 
     @app.get(
         "/api/reports/{kind}",

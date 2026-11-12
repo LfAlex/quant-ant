@@ -378,3 +378,60 @@ class NewsItemResponse(BaseModel):
 class NewsListResponse(BaseModel):
     items: list[NewsItemResponse] = Field(default_factory=list)
     count: int = 0
+
+
+class PipelineRunStartRequest(BaseModel):
+    """触发日终主链路（票 63）；`force` 仅绕过交易日校验。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    trade_date: date
+    mode: Literal["manual", "scheduled"] = "manual"
+    force: bool = False
+
+
+class PipelineRunStarted(BaseModel):
+    run_id: int
+    trade_date: str
+    mode: str
+    status: str
+
+
+class PipelineRunSummary(BaseModel):
+    run_id: int
+    trade_date: str
+    data_snapshot_date: str
+    mode: str
+    status: str
+    started_at: str
+    finished_at: str | None = None
+    error: str | None = None
+    steps_summary: dict[str, str] = Field(default_factory=dict)
+
+
+class PipelineStepResponse(BaseModel):
+    name: str
+    status: str
+    attempts: int = 0
+    started_at: str | None = None
+    finished_at: str | None = None
+    detail: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+
+
+class PipelineRunDetail(PipelineRunSummary):
+    steps: list[PipelineStepResponse] = Field(default_factory=list)
+
+
+class SymbolSearchHit(BaseModel):
+    symbol: str
+    name: str
+    board: str | None = None
+    matched_by: str
+
+
+class ReportIndexItem(BaseModel):
+    trade_date: str
+    has_decision: bool = False
+    has_weekly: bool = False
+    has_monthly: bool = False

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   Alert,
   Card,
@@ -98,6 +99,8 @@ function ConfirmCell({ item }) {
 }
 
 export default function SignalsPage() {
+  const [searchParams] = useSearchParams();
+  const symbolParam = searchParams.get("symbol");
   const [strategies, setStrategies] = useState([]);
   const [strategyId, setStrategyId] = useState(null);
   const [tradeDate, setTradeDate] = useState(null);
@@ -105,7 +108,7 @@ export default function SignalsPage() {
   const [hitTracking, setHitTracking] = useState(null);
   const [confirms, setConfirms] = useState({});
   const [confirmSummary, setConfirmSummary] = useState(null);
-  const [selectedSymbol, setSelectedSymbol] = useState(null);
+  const [selectedSymbol, setSelectedSymbol] = useState(() => symbolParam);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -148,6 +151,9 @@ export default function SignalsPage() {
         setPayload(signalsPayload);
         setHitTracking(tracking);
         setSelectedSymbol((previous) => {
+          if (symbolParam && signalsPayload.signals.some((row) => row.symbol === symbolParam)) {
+            return symbolParam;
+          }
           if (previous && signalsPayload.signals.some((row) => row.symbol === previous)) {
             return previous;
           }

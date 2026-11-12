@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -26,6 +27,7 @@ from quant.core.db import connect
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.data.news.store import load_news
+from quant.data.symbol_search import SymbolIndex, load_alias_file
 from quant.data_correction import get_correction_history
 from quant.experiment import record_backtest_experiment
 from quant.factor.diagnostics import load_diagnostics
@@ -181,6 +183,22 @@ class Repository(Protocol):
         limit: int = 50,
     ) -> dict[str, Any]: ...
 
+    def pipeline_runs(self, limit: int = 20) -> list[dict[str, Any]]: ...
+
+    def pipeline_run(self, run_id: int) -> dict[str, Any]: ...
+
+    def abandon_pipeline_run(self, run_id: int) -> dict[str, Any]: ...
+
+    def search_symbols(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        board: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def reports_index(self, limit: int = 12) -> list[dict[str, Any]]: ...
+
     def tca_summary(
         self,
         start: date | None = None,
@@ -217,6 +235,10 @@ class PgRepository:
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir is not None else Path(get_settings().data_dir)
         self._connect = connect_fn or connect
+        self._symbol_index: SymbolIndex | None = None
+        self._symbol_index_at = 0.0
+        self._symbol_index_lock = threading.Lock()
+        self.symbol_index_ttl = 600.0
 
     @contextmanager
     def _connection(self) -> Iterator[Connection]:
@@ -809,6 +831,145 @@ class PgRepository:
             items = load_news(conn, symbol=symbol, since=since, until=until, limit=limit)
         return {"items": items, "count": len(items)}
 
+    # ---- 日终运行记录（票 63）----
+
+    def pipeline_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), 100))
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT run_id, trade_date, data_snapshot_date, mode, status,
+                       steps, error, started_at, finished_at
+                FROM pipeline_run
+                ORDER BY started_at DESC, run_id DESC
+                LIMIT %s
+                """,
+                (capped,),
+            )
+            rows = cur.fetchall()
+        return [_pipeline_run_row(row, with_steps=False) for row in rows]
+
+    def pipeline_run(self, run_id: int) -> dict[str, Any]:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT run_id, trade_date, data_snapshot_date, mode, status,
+                       steps, error, started_at, finished_at
+                FROM pipeline_run
+                WHERE run_id = %s
+                """,
+                (int(run_id),),
+            )
+            row = cur.fetchone()
+        if row is None:
+            raise NotFound(f"运行 {run_id} 不存在")
+        return _pipeline_run_row(row, with_steps=True)
+
+    def abandon_pipeline_run(self, run_id: int) -> dict[str, Any]:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM pipeline_run WHERE run_id = %s",
+                (int(run_id),),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise NotFound(f"运行 {run_id} 不存在")
+            if row[0] != "running":
+                raise Conflict(f"运行 {run_id} 当前状态为 {row[0]}，只有 running 可 abandon")
+            cur.execute(
+                """
+                UPDATE pipeline_run
+                SET status = 'failed',
+                    error = COALESCE(error || '; ', '') || 'abandoned（人工标记，未终止进程）',
+                    finished_at = now()
+                WHERE run_id = %s
+                RETURNING run_id, trade_date, data_snapshot_date, mode, status,
+                          steps, error, started_at, finished_at
+                """,
+                (int(run_id),),
+            )
+            updated = cur.fetchone()
+        if updated is None:
+            raise NotFound(f"运行 {run_id} 不存在")
+        return _pipeline_run_row(updated, with_steps=False)
+
+    # ---- 股票代码补全（票 63）----
+
+    def search_symbols(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        board: str | None = None,
+    ) -> list[dict[str, Any]]:
+        index = self._symbol_index_cached()
+        return [hit.to_dict() for hit in index.search(query, limit=limit, board=board)]
+
+    def _symbol_index_cached(self) -> SymbolIndex:
+        now = time.monotonic()
+        with self._symbol_index_lock:
+            if self._symbol_index is None or now - self._symbol_index_at > self.symbol_index_ttl:
+                self._symbol_index = self._build_symbol_index()
+                self._symbol_index_at = now
+            return self._symbol_index
+
+    def _build_symbol_index(self) -> SymbolIndex:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT symbol, name, board FROM stock ORDER BY symbol")
+            rows = [{"symbol": row[0], "name": row[1], "board": row[2]} for row in cur.fetchall()]
+        aliases = load_alias_file(self.data_dir / "symbol_alias.csv")
+        logger.debug("股票补全索引重建：{} 只，别名 {}", len(rows), len(aliases))
+        return SymbolIndex.from_sources(rows, aliases)
+
+    # ---- 报告索引（票 63）----
+
+    def reports_index(self, limit: int = 12) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), 60))
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                WITH open_days AS (
+                  SELECT cal_date
+                  FROM trade_calendar
+                  WHERE is_open AND cal_date <= %s
+                ),
+                recent AS (
+                  SELECT cal_date FROM open_days ORDER BY cal_date DESC LIMIT %s
+                )
+                SELECT r.cal_date,
+                       EXISTS(
+                         SELECT 1 FROM decision_report d WHERE d.trade_date = r.cal_date
+                       ) AS has_decision,
+                       NOT EXISTS(
+                         SELECT 1 FROM open_days o
+                         WHERE o.cal_date > r.cal_date
+                           AND date_trunc('week', o.cal_date) = date_trunc('week', r.cal_date)
+                       ) AS week_end,
+                       NOT EXISTS(
+                         SELECT 1 FROM open_days o
+                         WHERE o.cal_date > r.cal_date
+                           AND date_trunc('month', o.cal_date) = date_trunc('month', r.cal_date)
+                       ) AS month_end
+                FROM recent r
+                ORDER BY r.cal_date DESC
+                """,
+                (date.today(), capped),
+            )
+            rows = cur.fetchall()
+        result = []
+        for cal_date, has_decision, week_end, month_end in rows:
+            result.append(
+                jsonable(
+                    {
+                        "trade_date": cal_date,
+                        "has_decision": bool(has_decision),
+                        "has_weekly": bool(week_end and has_decision),
+                        "has_monthly": bool(month_end and has_decision),
+                    }
+                )
+            )
+        return result
+
     # ---- TCA ----
 
     def tca_summary(
@@ -1063,6 +1224,39 @@ def _latest_trade_date(conn: Connection) -> date:
         )
         row = cur.fetchone()
     return row[0] if row and row[0] is not None else date.today()
+
+
+def _pipeline_run_row(row: Sequence[Any], *, with_steps: bool) -> dict[str, Any]:
+    steps = _step_list(row[5])
+    payload: dict[str, Any] = {
+        "run_id": int(row[0]),
+        "trade_date": row[1],
+        "data_snapshot_date": row[2],
+        "mode": str(row[3]),
+        "status": str(row[4]),
+        "started_at": row[7],
+        "finished_at": row[8],
+        "error": row[6],
+    }
+    if with_steps:
+        payload["steps"] = steps
+    payload["steps_summary"] = {
+        str(step["name"]): str(step.get("status")) for step in steps if step.get("name")
+    }
+    return jsonable(payload)
+
+
+def _step_list(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(value, list):
+        return []
+    return [dict(item) for item in value if isinstance(item, Mapping)]
 
 
 def _mapping(value: Any) -> dict[str, Any]:
