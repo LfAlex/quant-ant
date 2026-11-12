@@ -598,4 +598,29 @@ CREATE TABLE IF NOT EXISTS llm_outcome_check (
   UNIQUE (analysis_id, horizon_days)
 );
 
+-- Agent 策略问股（票 65）：只读工具 + 会话留痕，默认关闭
+CREATE TABLE IF NOT EXISTS agent_session (
+  session_id  uuid PRIMARY KEY,
+  title       varchar(120),
+  model       varchar(64) NOT NULL,
+  status      varchar(16) NOT NULL DEFAULT 'open',  -- open/closed
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS agent_turn (
+  turn_id     bigserial PRIMARY KEY,
+  session_id  uuid NOT NULL REFERENCES agent_session(session_id) ON DELETE CASCADE,
+  role        varchar(12) NOT NULL,     -- user/assistant/tool
+  content     text,
+  tool_name   varchar(48),
+  tool_args   jsonb,
+  tool_result jsonb,
+  source_refs jsonb NOT NULL DEFAULT '[]'::jsonb,
+  latency_ms  integer,
+  tokens      integer,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_agent_turn_session ON agent_turn (session_id, turn_id);
+
 COMMIT;

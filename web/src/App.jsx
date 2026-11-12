@@ -8,6 +8,7 @@ import {
   FundOutlined,
   HistoryOutlined,
   LineChartOutlined,
+  MessageOutlined,
   PlayCircleOutlined,
   SettingOutlined,
   StockOutlined,
@@ -21,6 +22,7 @@ import ReplayPage from "./pages/ReplayPage.jsx";
 import MarketPage from "./pages/MarketPage.jsx";
 import DecisionPage from "./pages/DecisionPage.jsx";
 import WorkbenchPage from "./pages/WorkbenchPage.jsx";
+import AgentPage from "./pages/AgentPage.jsx";
 
 const { Header, Sider, Content } = Layout;
 
@@ -33,6 +35,7 @@ const NAV_ITEMS = [
   { key: "/replay", icon: <HistoryOutlined />, label: "复盘归因" },
   { key: "/market", icon: <FundOutlined />, label: "市场分析" },
   { key: "/workbench", icon: <PlayCircleOutlined />, label: "工作台" },
+  { key: "/agent", icon: <MessageOutlined />, label: "策略问股" },
 ];
 
 function activeKey(pathname) {
@@ -117,6 +120,7 @@ function Shell() {
             <Route path="/replay" element={<ReplayPage />} />
             <Route path="/market" element={<MarketPage />} />
             <Route path="/workbench" element={<WorkbenchPage />} />
+            <Route path="/agent" element={<AgentPage />} />
             <Route path="*" element={<Navigate to="/signals" replace />} />
           </Routes>
         </Content>

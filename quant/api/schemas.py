@@ -36,6 +36,11 @@ class ErrorResponse(BaseModel):
     detail: list[str] | str
 
 
+class AgentChatRequest(BaseModel):
+    session_id: str | None = None
+    message: str = Field(min_length=1, max_length=2000)
+
+
 class HealthResponse(BaseModel):
     status: str
     database: str

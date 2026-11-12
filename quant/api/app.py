@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from quant.agent.loop import Agent, AgentClosed, AgentNotFound
 from quant.api.repository import (
     Conflict,
     NotFound,
@@ -25,6 +26,7 @@ from quant.api.repository import (
     RepositoryError,
 )
 from quant.api.schemas import (
+    AgentChatRequest,
     BacktestReportResponse,
     BacktestRunRequest,
     BacktestRunsResponse,
@@ -110,6 +112,7 @@ def create_app(
     explainer: Explainer | None = None,
     notify_router: NotifyRouter | None = None,
     run_service: PipelineRunService | None = None,
+    agent: Agent | None = None,
 ) -> FastAPI:
     """构造应用；测试注入 FakeRepository，生产默认 PgRepository。"""
     repository = repo if repo is not None else PgRepository(data_dir=data_dir)
@@ -118,6 +121,7 @@ def create_app(
     service = run_service or PipelineRunService(
         data_dir=_repository_data_dir(repository) or data_dir
     )
+    agent_instance = agent or Agent(data_dir=_repository_data_dir(repository) or data_dir or "data")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -138,7 +142,7 @@ def create_app(
     )
 
     _register_error_handlers(app)
-    _register_routes(app, repository, explainer_instance, notify_router, service)
+    _register_routes(app, repository, explainer_instance, notify_router, service, agent_instance)
     _mount_frontend(app, static_dir)
     return app
 
@@ -179,6 +183,7 @@ def _register_routes(
     explainer: Explainer,
     notify_router: NotifyRouter | None = None,
     run_service: PipelineRunService | None = None,
+    agent: Agent | None = None,
 ) -> None:
     def _router() -> NotifyRouter:
         if notify_router is not None:
@@ -512,6 +517,43 @@ def _register_routes(
     @app.get("/api/llm/analyses/{analysis_id}/checks")
     def get_llm_analysis_checks(analysis_id: int) -> dict[str, Any]:
         return repo.llm_analysis_checks(analysis_id)
+
+    # ---- Agent 策略问股（票 65；只读工具 + 预算护栏，默认关闭）----
+
+    def _agent() -> Agent:
+        if agent is None or not agent.available:
+            raise HTTPException(status_code=503, detail="agent_disabled")
+        return agent
+
+    @app.post("/api/agent/chat")
+    def agent_chat(request: AgentChatRequest) -> dict[str, Any]:
+        bot = _agent()
+        try:
+            return bot.chat(request.message, session_id=request.session_id)
+        except AgentNotFound as exc:
+            raise HTTPException(status_code=404, detail=f"会话不存在：{exc}") from exc
+        except AgentClosed as exc:
+            raise HTTPException(status_code=409, detail="会话已关闭，请新建会话") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/agent/sessions")
+    def agent_sessions(limit: int = Query(20, ge=1, le=100)) -> list[dict[str, Any]]:
+        return _agent().list_sessions(limit)
+
+    @app.get("/api/agent/sessions/{session_id}")
+    def agent_session(session_id: str) -> dict[str, Any]:
+        try:
+            return _agent().session(session_id)
+        except AgentNotFound as exc:
+            raise HTTPException(status_code=404, detail=f"会话不存在：{exc}") from exc
+
+    @app.delete("/api/agent/sessions/{session_id}")
+    def close_agent_session(session_id: str) -> dict[str, Any]:
+        try:
+            return _agent().close_session(session_id)
+        except AgentNotFound as exc:
+            raise HTTPException(status_code=404, detail=f"会话不存在：{exc}") from exc
 
     @app.get(
         "/api/reports/{kind}",

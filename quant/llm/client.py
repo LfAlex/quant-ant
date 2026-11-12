@@ -15,6 +15,29 @@ from urllib.request import Request, urlopen
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """模型请求的一次工具调用；arguments 保留原始 JSON 字符串。"""
+
+    id: str
+    name: str
+    arguments: str
+
+    def parsed_arguments(self) -> dict[str, Any]:
+        try:
+            value = json.loads(self.arguments or "{}")
+        except json.JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "type": "function",
+            "function": {"name": self.name, "arguments": self.arguments},
+        }
+
+
+@dataclass(frozen=True)
 class ChatResult:
     """一次对话调用的结果与计费字段。"""
 
@@ -23,6 +46,8 @@ class ChatResult:
     latency_ms: int
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    tool_calls: tuple[ToolCall, ...] = ()
+    finish_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +56,8 @@ class ChatResult:
             "latency_ms": self.latency_ms,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "tool_calls": [item.to_dict() for item in self.tool_calls],
+            "finish_reason": self.finish_reason,
         }
 
 
@@ -60,19 +87,44 @@ class ChatClient:
         temperature: float = 0.2,
         max_tokens: int = 900,
         json_mode: bool = False,
+        tools: list[dict[str, Any]] | None = None,
     ) -> ChatResult:
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        return self.complete(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+            tools=tools,
+        )
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 900,
+        json_mode: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+    ) -> ChatResult:
+        """完整消息列表调用（票 65 多轮工具循环用）；`chat` 是其单轮封装。"""
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        if tools:
+            body["tools"] = tools
+            if tool_choice:
+                body["tool_choice"] = tool_choice
         started = time.monotonic()
         payload = self._post(body)
         latency_ms = int((time.monotonic() - started) * 1000)
@@ -85,6 +137,8 @@ class ChatClient:
             latency_ms=latency_ms,
             prompt_tokens=_int_or_none(usage.get("prompt_tokens")),
             completion_tokens=_int_or_none(usage.get("completion_tokens")),
+            tool_calls=_tool_calls(message.get("tool_calls")),
+            finish_reason=choice.get("finish_reason"),
         )
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -117,3 +171,27 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _tool_calls(raw: Any) -> tuple[ToolCall, ...]:
+    if not isinstance(raw, list):
+        return ()
+    calls: list[ToolCall] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        function = item.get("function") or {}
+        name = str(function.get("name") or "")
+        if not name:
+            continue
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {}, ensure_ascii=False)
+        calls.append(
+            ToolCall(
+                id=str(item.get("id") or f"call_{index}"),
+                name=name,
+                arguments=arguments,
+            )
+        )
+    return tuple(calls)

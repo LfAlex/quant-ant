@@ -47,6 +47,7 @@ async function request(path, { method = "GET", body, params } = {}) {
 export const api = {
   get: (path, params) => request(path, { params }),
   post: (path, body, params) => request(path, { method: "POST", body, params }),
+  del: (path) => request(path, { method: "DELETE" }),
 };
 
 export async function downloadPdf(path, { params, filename } = {}) {
