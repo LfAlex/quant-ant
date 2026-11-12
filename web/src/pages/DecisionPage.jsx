@@ -4,6 +4,7 @@ import {
   Alert,
   Card,
   Col,
+  Collapse,
   DatePicker,
   Descriptions,
   Empty,
@@ -23,6 +24,13 @@ import { api, errorText } from "../api.js";
 const CONCLUSION_COLORS = { 关注: "success", 观望: "default", 回避: "error" };
 const TREND_COLORS = { 多头: "red", 震荡: "blue", 空头: "green", 未知: "default" };
 const SEVERITY_COLORS = { high: "error", medium: "warning", low: "default" };
+const VERDICT_COLORS = {
+  pass: "success",
+  mismatch: "error",
+  not_found: "warning",
+  unsupported: "default",
+};
+const OUTCOME_COLORS = { hit: "success", miss: "error", flat: "default", unavailable: "default" };
 
 function num(value, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
@@ -49,7 +57,198 @@ function sourceRefs(refs) {
   );
 }
 
-function CardBlock({ card }) {
+function EvidenceIds({ ids }) {
+  if (!ids || ids.length === 0) {
+    return null;
+  }
+  return (
+    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+      {ids.join(" · ")}
+    </Typography.Text>
+  );
+}
+
+function AiAnalysisBlock({ llm }) {
+  const label = (
+    <Space wrap>
+      <Typography.Text strong>AI 分析（可审计）</Typography.Text>
+      <Tag color={llm ? (llm.status === "ok" ? "blue" : "warning") : "default"}>
+        {llm ? llm.status : "未生成"}
+      </Tag>
+      {llm?.cached ? <Tag>缓存</Tag> : null}
+    </Space>
+  );
+
+  if (!llm) {
+    return (
+      <Collapse
+        size="small"
+        style={{ marginTop: 12 }}
+        items={[
+          {
+            key: "ai",
+            label,
+            children: (
+              <Typography.Text type="secondary">
+                该交易日未生成 AI 分析（默认关闭或不在前 N 只）。核心策略结论以上方确定性卡为准。
+              </Typography.Text>
+            ),
+          },
+        ]}
+      />
+    );
+  }
+
+  const body = llm.conclusion || {};
+  const claims = llm.claims || [];
+  const checks = llm.checks || {};
+  const claimChecks = checks.claims || [];
+  const outcomes = checks.outcomes || [];
+  const claimKey = (path, value) => `${path}|${JSON.stringify(value)}`;
+  const byClaim = Object.fromEntries(
+    claimChecks.map((item) => [claimKey(item.claim_path, item.expected), item]),
+  );
+
+  if (llm.status !== "ok") {
+    return (
+      <Collapse
+        size="small"
+        style={{ marginTop: 12 }}
+        items={[
+          {
+            key: "ai",
+            label,
+            children: (
+              <Alert
+                type="warning"
+                showIcon
+                message={`AI 分析不可用：${llm.status}`}
+                description={llm.error || "已降级为上方确定性卡，未进入信号路径。"}
+              />
+            ),
+          },
+        ]}
+      />
+    );
+  }
+
+  const levels = body.levels || {};
+  return (
+    <Collapse
+      size="small"
+      style={{ marginTop: 12 }}
+      items={[
+        {
+          key: "ai",
+          label,
+          children: (
+            <Space direction="vertical" size={8} style={{ width: "100%" }}>
+              <Typography.Paragraph style={{ marginBottom: 0 }}>
+                {body.thesis || "未提供论据"}
+              </Typography.Paragraph>
+              <Space wrap>
+                <Tag color={CONCLUSION_COLORS[body.conclusion] || "default"}>
+                  {body.conclusion || "未提供"}
+                </Tag>
+                <Tag>置信度 {body.confidence || "未提供"}</Tag>
+                <Tag color={TREND_COLORS[body.trend] || "default"}>{body.trend || "未提供"}</Tag>
+                <Tag>入场 {num(levels.entry)}</Tag>
+                <Tag>止损 {num(levels.stop)}</Tag>
+                <Tag>目标 {num(levels.target)}</Tag>
+              </Space>
+              <div>
+                <Typography.Text strong>断言与回主键验证</Typography.Text>
+                <List
+                  size="small"
+                  dataSource={claims}
+                  renderItem={(claim) => {
+                    const check = byClaim[claimKey(claim.path, claim.value)];
+                    return (
+                      <List.Item>
+                        <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                          <Space wrap>
+                            <Tag color={check ? VERDICT_COLORS[check.verdict] || "default" : "default"}>
+                              {check ? check.verdict : "未验证"}
+                            </Tag>
+                            <Typography.Text code>{claim.path}</Typography.Text>
+                            <Typography.Text>{String(claim.value)}</Typography.Text>
+                            <EvidenceIds ids={claim.evidence_ids} />
+                          </Space>
+                          {check && check.verdict !== "pass" ? (
+                            <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                              主键值：{JSON.stringify(check.actual)}
+                            </Typography.Text>
+                          ) : null}
+                        </Space>
+                      </List.Item>
+                    );
+                  }}
+                />
+              </div>
+              {(body.risks || []).length > 0 ? (
+                <div>
+                  <Typography.Text strong>风险</Typography.Text>
+                  <div className="tag-list" style={{ marginTop: 4 }}>
+                    {body.risks.map((item, index) => (
+                      <Tag
+                        key={`ai-risk-${index}`}
+                        color={SEVERITY_COLORS[item.severity] || "default"}
+                      >
+                        {item.text}
+                      </Tag>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {(body.catalysts || []).length > 0 ? (
+                <div>
+                  <Typography.Text strong>催化</Typography.Text>
+                  <div className="tag-list" style={{ marginTop: 4 }}>
+                    {body.catalysts.map((item, index) => (
+                      <Tag key={`ai-catalyst-${index}`} color="gold">
+                        {item.text}
+                      </Tag>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {outcomes.length > 0 ? (
+                <div>
+                  <Typography.Text strong>T+N 走势核对</Typography.Text>
+                  <div className="tag-list" style={{ marginTop: 4 }}>
+                    {outcomes.map((item) => (
+                      <Tag key={`outcome-${item.horizon_days}`} color={OUTCOME_COLORS[item.verdict]}>
+                        T+{item.horizon_days} {item.verdict}
+                        {item.realized_return === null || item.realized_return === undefined
+                          ? ""
+                          : ` ${(Number(item.realized_return) * 100).toFixed(2)}%`}
+                      </Tag>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {(body.missing || []).length > 0 ? (
+                <div>
+                  <Typography.Text strong>模型声明的证据缺口</Typography.Text>
+                  <div className="tag-list" style={{ marginTop: 4 }}>
+                    {body.missing.map((item) => (
+                      <Tag key={item}>{item}</Tag>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                模型 {llm.model} · 证据 {llm.evidence_hash?.slice(0, 12)} · 不进入信号/回测/交易路径
+              </Typography.Text>
+            </Space>
+          ),
+        },
+      ]}
+    />
+  );
+}
+
+function CardBlock({ card, llm }) {
   const levels = card.levels || {};
   const evidence = card.evidence || {};
   return (
@@ -171,6 +370,7 @@ function CardBlock({ card }) {
             message={`数据降级：${card.degraded_reasons.join("、")}`}
           />
         ) : null}
+        <AiAnalysisBlock llm={llm} />
       </Space>
     </Card>
   );
@@ -181,6 +381,7 @@ export default function DecisionPage() {
   const dateParam = searchParams.get("date");
   const [tradeDate, setTradeDate] = useState(() => (dateParam ? dayjs(dateParam) : dayjs()));
   const [payload, setPayload] = useState(null);
+  const [llmBySymbol, setLlmBySymbol] = useState({});
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(false);
   const [notFound, setNotFound] = useState(false);
@@ -240,6 +441,40 @@ export default function DecisionPage() {
   }, []);
 
   useEffect(() => load(tradeDate), [load, tradeDate]);
+
+  useEffect(() => {
+    if (!payload?.trade_date) {
+      setLlmBySymbol({});
+      return undefined;
+    }
+    let cancelled = false;
+    const day = payload.trade_date;
+    api
+      .get(`/api/llm/analysis/${day}`)
+      .then(async (rows) => {
+        const entries = await Promise.all(
+          (rows || []).map(async (row) => {
+            try {
+              const detail = await api.get(`/api/llm/analysis/${day}/${row.symbol}`);
+              return [row.symbol, detail];
+            } catch {
+              return [row.symbol, { ...row, checks: { claims: [], outcomes: [] } }];
+            }
+          }),
+        );
+        if (!cancelled) {
+          setLlmBySymbol(Object.fromEntries(entries));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLlmBySymbol({});
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [payload]);
 
   const overview = payload?.market?.overview || {};
   const breadth = overview.breadth || {};
@@ -327,7 +562,11 @@ export default function DecisionPage() {
             ) : (
               <Space direction="vertical" size={12} style={{ width: "100%" }}>
                 {payload.cards.map((card) => (
-                  <CardBlock key={`${card.strategy_id}-${card.symbol}`} card={card} />
+                  <CardBlock
+                    key={`${card.strategy_id}-${card.symbol}`}
+                    card={card}
+                    llm={llmBySymbol[card.symbol]}
+                  />
                 ))}
               </Space>
             )}

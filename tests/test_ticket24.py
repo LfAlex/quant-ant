@@ -110,6 +110,10 @@ class ScriptedBackend:
         self._enter("decision")
         return {"cards": 1, "changed": True}
 
+    def llm_analysis(self, ctx):
+        self._enter("llm_analysis")
+        return {"status": "disabled", "skipped": True, "count": 0, "committed": 0}
+
     def delivery(self, ctx):
         self._enter("delivery")
         self._write("snapshot.json")

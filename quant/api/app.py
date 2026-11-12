@@ -499,6 +499,20 @@ def _register_routes(
     ) -> list[ReportIndexItem]:
         return [ReportIndexItem(**item) for item in repo.reports_index(limit)]
 
+    # ---- LLM 主导分析（票 64；展示/复盘层，无鉴权）----
+
+    @app.get("/api/llm/analysis/{trade_date}")
+    def get_llm_analyses(trade_date: date) -> list[dict[str, Any]]:
+        return repo.llm_analyses(trade_date)
+
+    @app.get("/api/llm/analysis/{trade_date}/{symbol}")
+    def get_llm_analysis(trade_date: date, symbol: str) -> dict[str, Any]:
+        return repo.llm_analysis(trade_date, symbol)
+
+    @app.get("/api/llm/analyses/{analysis_id}/checks")
+    def get_llm_analysis_checks(analysis_id: int) -> dict[str, Any]:
+        return repo.llm_analysis_checks(analysis_id)
+
     @app.get(
         "/api/reports/{kind}",
         responses={200: {"content": {"application/pdf": {}}}},

@@ -553,4 +553,49 @@ CREATE TABLE IF NOT EXISTS news_fetch_attempt (
 CREATE UNIQUE INDEX IF NOT EXISTS uq_news_attempt_key
   ON news_fetch_attempt (scope, coalesce(symbol, ''), provider, until_ts);
 
+-- LLM 主导分析（票 64）：展示/复盘层，永不进入信号/回测/交易路径
+CREATE TABLE IF NOT EXISTS llm_analysis (
+  analysis_id   bigserial PRIMARY KEY,
+  trade_date    date NOT NULL,
+  symbol        varchar(16) NOT NULL,
+  model         varchar(64) NOT NULL,
+  prompt_hash   varchar(64) NOT NULL,
+  evidence_hash varchar(64) NOT NULL,
+  status        varchar(16) NOT NULL,   -- ok/schema_error/llm_error/fallback/disabled
+  conclusion    jsonb,
+  claims        jsonb NOT NULL DEFAULT '[]'::jsonb,
+  citations     jsonb NOT NULL DEFAULT '[]'::jsonb,
+  error         text,
+  latency_ms    integer,
+  prompt_tokens integer,
+  completion_tokens integer,
+  code_version  varchar(64),
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (trade_date, symbol, model, evidence_hash)
+);
+
+CREATE TABLE IF NOT EXISTS llm_claim_check (
+  check_id    bigserial PRIMARY KEY,
+  analysis_id bigint NOT NULL REFERENCES llm_analysis(analysis_id) ON DELETE CASCADE,
+  claim_path  varchar(64) NOT NULL,     -- trend / levels.stop / risks[0] ...
+  cited_key   text NOT NULL,            -- table.column@symbol#date
+  expected    jsonb,
+  actual      jsonb,
+  verdict     varchar(16) NOT NULL,     -- pass/mismatch/not_found/unsupported
+  detail      text,
+  checked_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS llm_outcome_check (
+  check_id       bigserial PRIMARY KEY,
+  analysis_id    bigint NOT NULL REFERENCES llm_analysis(analysis_id) ON DELETE CASCADE,
+  horizon_days   integer NOT NULL,
+  base_close     numeric(14,6),
+  realized_close numeric(14,6),
+  realized_return numeric(12,8),
+  verdict        varchar(16) NOT NULL,  -- hit/miss/flat/unavailable
+  checked_at     timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (analysis_id, horizon_days)
+);
+
 COMMIT;

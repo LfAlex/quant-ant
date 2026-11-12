@@ -38,6 +38,21 @@ from quant.factor.registry import (
     get_factor_spec,
 )
 from quant.lineage import FactorLineage, get_factor_lineage
+from quant.llm.store import (
+    load_analyses as _llm_analyses,
+)
+from quant.llm.store import (
+    load_analysis as _llm_analysis,
+)
+from quant.llm.store import (
+    load_analysis_by_id as _llm_analysis_by_id,
+)
+from quant.llm.store import (
+    load_claim_checks as _llm_claim_checks,
+)
+from quant.llm.store import (
+    load_outcome_checks as _llm_outcome_checks,
+)
 from quant.market_review import (
     limit_up_review as _limit_up_review,
 )
@@ -198,6 +213,12 @@ class Repository(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     def reports_index(self, limit: int = 12) -> list[dict[str, Any]]: ...
+
+    def llm_analyses(self, trade_date: date) -> list[dict[str, Any]]: ...
+
+    def llm_analysis(self, trade_date: date, symbol: str) -> dict[str, Any]: ...
+
+    def llm_analysis_checks(self, analysis_id: int) -> dict[str, Any]: ...
 
     def tca_summary(
         self,
@@ -969,6 +990,34 @@ class PgRepository:
                 )
             )
         return result
+
+    # ---- LLM 分析（票 64）----
+
+    def llm_analyses(self, trade_date: date) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            return _llm_analyses(conn, trade_date)
+
+    def llm_analysis(self, trade_date: date, symbol: str) -> dict[str, Any]:
+        with self._connection() as conn:
+            row = _llm_analysis(conn, trade_date, symbol)
+            if row is None:
+                raise NotFound(f"{trade_date} 没有 {symbol} 的 LLM 分析")
+            row["checks"] = {
+                "claims": _llm_claim_checks(conn, int(row["analysis_id"])),
+                "outcomes": _llm_outcome_checks(conn, int(row["analysis_id"])),
+            }
+            return row
+
+    def llm_analysis_checks(self, analysis_id: int) -> dict[str, Any]:
+        with self._connection() as conn:
+            row = _llm_analysis_by_id(conn, analysis_id)
+            if row is None:
+                raise NotFound(f"LLM 分析 {analysis_id} 不存在")
+            return {
+                "analysis": row,
+                "claims": _llm_claim_checks(conn, analysis_id),
+                "outcomes": _llm_outcome_checks(conn, analysis_id),
+            }
 
     # ---- TCA ----
 

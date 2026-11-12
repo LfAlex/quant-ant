@@ -138,6 +138,10 @@ class FakeBackend:
         self._enter("decision")
         return {"cards": 2, "conclusions": {"关注": 1, "观望": 1}, "degraded": 0, "changed": True}
 
+    def llm_analysis(self, ctx: PipelineContext) -> dict:
+        self._enter("llm_analysis")
+        return {"status": "disabled", "skipped": True, "count": 0, "committed": 0}
+
     def delivery(self, ctx: PipelineContext) -> dict:
         self._enter("delivery")
         path = self._write(

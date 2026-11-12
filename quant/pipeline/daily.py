@@ -1,7 +1,7 @@
 """日终主链路编排（详细设计 §9）。
 
-十一步：ingest → cross_check → adjust → factors → signals → publish → news →
-confirm → hit_tracking → decision → delivery。
+十二步：ingest → cross_check → adjust → factors → signals → publish → news →
+confirm → hit_tracking → decision → llm_analysis → delivery。
 
 - `news` 放在 publish 之后（票 62 的偏差：新闻要抓当日信号池的标的，publish 之后才齐备；
   票面原写「ingest 之后」，若提前只能抓全市场或昨日池）。
@@ -45,11 +45,21 @@ STEP_NAMES = (
     "confirm",
     "hit_tracking",
     "decision",
+    "llm_analysis",
     "delivery",
 )
 ABORT_ON_FAILURE = frozenset({"ingest", "factors", "publish"})
 SOFT_FAILURE = frozenset(
-    {"cross_check", "adjust", "news", "confirm", "hit_tracking", "decision", "delivery"}
+    {
+        "cross_check",
+        "adjust",
+        "news",
+        "confirm",
+        "hit_tracking",
+        "decision",
+        "llm_analysis",
+        "delivery",
+    }
 )
 
 STATUS_RUNNING = "running"
@@ -144,6 +154,8 @@ class PipelineBackend(Protocol):
     def hit_tracking(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
     def decision(self, ctx: PipelineContext) -> dict[str, Any]: ...
+
+    def llm_analysis(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
     def delivery(self, ctx: PipelineContext) -> dict[str, Any]: ...
 

@@ -39,6 +39,7 @@ from quant.lineage import (
     compute_dataframe_hash,
     record_factor_lineage,
 )
+from quant.llm.analyst import Analyst
 from quant.notify.base import NotifyMessage
 from quant.notify.router import NotifyRouter
 from quant.pipeline.daily import PipelineContext, PipelineSettings
@@ -538,7 +539,22 @@ class DefaultBackend:
             "changed": changed,
         }
 
-    # ---- 11. 快照落盘 + 仪表盘推送 ----
+    # ---- 11. LLM 主导分析（票 64；默认关闭，不进信号路径）----
+
+    def llm_analysis(self, ctx: PipelineContext) -> dict[str, Any]:
+        analyst = Analyst(conn=self.conn)
+        if not analyst.available:
+            return {"status": "disabled", "skipped": True, "count": 0, "committed": 0}
+        result = analyst.run_for_date(self.conn, self.data_dir, ctx.trade_date)
+        ctx.details["llm_analysis"] = result
+        return {
+            "status": result.get("status"),
+            "count": result.get("count", 0),
+            "committed": result.get("committed", 0),
+            "skipped": bool(result.get("skipped")),
+        }
+
+    # ---- 12. 快照落盘 + 仪表盘推送 ----
 
     def delivery(self, ctx: PipelineContext) -> dict[str, Any]:
         path: Path | None = None

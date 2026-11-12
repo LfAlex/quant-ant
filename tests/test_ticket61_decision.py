@@ -435,6 +435,9 @@ class _SoftFailBackend:
     def decision(self, ctx: PipelineContext) -> dict:
         raise RuntimeError("decision boom")
 
+    def llm_analysis(self, ctx: PipelineContext) -> dict:
+        return {"status": "disabled", "skipped": True, "count": 0, "committed": 0}
+
     def delivery(self, ctx: PipelineContext) -> dict:
         return {"report_sent": False}
 
