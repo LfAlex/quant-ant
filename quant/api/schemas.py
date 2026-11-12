@@ -440,3 +440,91 @@ class ReportIndexItem(BaseModel):
     has_decision: bool = False
     has_weekly: bool = False
     has_monthly: bool = False
+
+
+class WatchlistSignal(BaseModel):
+    trade_date: str | None = None
+    strategy_id: int
+    strategy_name: str = ""
+    rank: int
+    score: float | None = None
+    weight: float | None = None
+
+
+class WatchlistDecision(BaseModel):
+    trade_date: str | None = None
+    conclusion: str | None = None
+    trend: str | None = None
+    close: float | None = None
+    levels: dict[str, float | None] = Field(default_factory=dict)
+    strategy_name: str | None = None
+    rank: int | None = None
+
+
+class WatchlistNews(BaseModel):
+    count_7d: int = 0
+    latest_title: str | None = None
+    latest_at: str | None = None
+
+
+class WatchlistLlm(BaseModel):
+    trade_date: str | None = None
+    status: str
+    conclusion: str | None = None
+
+
+class WatchlistItem(BaseModel):
+    symbol: str
+    name: str = ""
+    board: str | None = None
+    note: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    close: float | None = None
+    prev_close: float | None = None
+    pct_change: float | None = None
+    signal: WatchlistSignal | None = None
+    decision: WatchlistDecision | None = None
+    news: WatchlistNews = Field(default_factory=WatchlistNews)
+    llm: WatchlistLlm | None = None
+
+
+class WatchlistResponse(BaseModel):
+    as_of: str
+    items: list[WatchlistItem] = Field(default_factory=list)
+    missing: list[str] = Field(default_factory=list)
+
+
+class WatchlistAddRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(min_length=1, max_length=32)
+    note: str | None = Field(default=None, max_length=200)
+
+
+class WatchlistImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=20000)
+
+
+class WatchlistAddedItem(BaseModel):
+    symbol: str
+    name: str = ""
+
+
+class WatchlistAddResponse(WatchlistAddedItem):
+    note: str | None = None
+    created: bool = False
+
+
+class WatchlistAmbiguous(BaseModel):
+    token: str
+    candidates: list[str] = Field(default_factory=list)
+
+
+class WatchlistImportResponse(BaseModel):
+    added: list[WatchlistAddedItem] = Field(default_factory=list)
+    existing: list[WatchlistAddedItem] = Field(default_factory=list)
+    unknown: list[str] = Field(default_factory=list)
+    ambiguous: list[WatchlistAmbiguous] = Field(default_factory=list)

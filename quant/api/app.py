@@ -71,6 +71,11 @@ from quant.api.schemas import (
     TcaSummaryResponse,
     TopTradersReviewResponse,
     VolumeReviewResponse,
+    WatchlistAddRequest,
+    WatchlistAddResponse,
+    WatchlistImportRequest,
+    WatchlistImportResponse,
+    WatchlistResponse,
 )
 from quant.llm.explainer import Explainer
 from quant.notify import KINDS, NotifyMessage, NotifyRouter, build_router
@@ -495,6 +500,35 @@ def _register_routes(
         return [
             SymbolSearchHit(**item) for item in repo.search_symbols(q, limit=limit, board=board)
         ]
+
+    # ---- 自选股（票 66；只读聚合 + 单实例偏好表）----
+
+    @app.get("/api/watchlist", response_model=WatchlistResponse)
+    def get_watchlist(
+        trade_date: Annotated[date | None, Query()] = None,
+    ) -> WatchlistResponse:
+        return WatchlistResponse(**repo.watchlist(trade_date))
+
+    @app.post("/api/watchlist", response_model=WatchlistAddResponse)
+    def add_watchlist(request: WatchlistAddRequest) -> WatchlistAddResponse:
+        try:
+            return WatchlistAddResponse(**repo.watchlist_add(request.symbol, request.note))
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/watchlist/{symbol}")
+    def remove_watchlist(symbol: str) -> dict[str, Any]:
+        try:
+            return repo.watchlist_remove(symbol)
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/watchlist/import", response_model=WatchlistImportResponse)
+    def import_watchlist(request: WatchlistImportRequest) -> WatchlistImportResponse:
+        try:
+            return WatchlistImportResponse(**repo.watchlist_import(request.text))
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # ---- 工作台：报告索引（票 63；须在 /api/reports/{kind} 之前注册）----
 

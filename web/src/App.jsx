@@ -11,6 +11,7 @@ import {
   MessageOutlined,
   PlayCircleOutlined,
   SettingOutlined,
+  StarOutlined,
   StockOutlined,
 } from "@ant-design/icons";
 import { api } from "./api.js";
@@ -23,11 +24,13 @@ import MarketPage from "./pages/MarketPage.jsx";
 import DecisionPage from "./pages/DecisionPage.jsx";
 import WorkbenchPage from "./pages/WorkbenchPage.jsx";
 import AgentPage from "./pages/AgentPage.jsx";
+import WatchlistPage from "./pages/WatchlistPage.jsx";
 
 const { Header, Sider, Content } = Layout;
 
 const NAV_ITEMS = [
   { key: "/signals", icon: <StockOutlined />, label: "选股榜单" },
+  { key: "/watchlist", icon: <StarOutlined />, label: "自选股" },
   { key: "/decision", icon: <DashboardOutlined />, label: "决策仪表盘" },
   { key: "/factors", icon: <ExperimentOutlined />, label: "因子诊断" },
   { key: "/backtest", icon: <LineChartOutlined />, label: "回测报告" },
@@ -113,6 +116,7 @@ function Shell() {
           <Routes>
             <Route path="/" element={<Navigate to="/signals" replace />} />
             <Route path="/signals" element={<SignalsPage />} />
+            <Route path="/watchlist" element={<WatchlistPage />} />
             <Route path="/decision" element={<DecisionPage />} />
             <Route path="/factors" element={<FactorsPage />} />
             <Route path="/backtest" element={<BacktestPage />} />

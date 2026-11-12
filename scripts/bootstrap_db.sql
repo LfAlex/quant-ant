@@ -623,4 +623,12 @@ CREATE TABLE IF NOT EXISTS agent_turn (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_turn_session ON agent_turn (session_id, turn_id);
 
+-- 自选股（票 66）：单实例偏好表，只存代码与备注；聚合内容实时读其它表
+CREATE TABLE IF NOT EXISTS watchlist_item (
+  symbol      varchar(16) PRIMARY KEY REFERENCES stock(symbol),
+  note        varchar(200),
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
 COMMIT;

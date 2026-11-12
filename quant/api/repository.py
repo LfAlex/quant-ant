@@ -88,6 +88,27 @@ from quant.strategy.store import (
     set_strategy_status,
 )
 from quant.tca import aggregate_records, load_tca_records
+from quant.watchlist import (
+    build_watchlist as _build_watchlist,
+)
+from quant.watchlist import (
+    load_symbol_table as _load_symbol_table,
+)
+from quant.watchlist import (
+    resolve_import as _resolve_import,
+)
+from quant.watchlist import (
+    resolve_symbol as _resolve_symbol,
+)
+from quant.watchlist.store import (
+    add_item as _watchlist_add_item,
+)
+from quant.watchlist.store import (
+    add_many as _watchlist_add_many,
+)
+from quant.watchlist.store import (
+    remove_item as _watchlist_remove_item,
+)
 
 
 class RepositoryError(Exception):
@@ -211,6 +232,14 @@ class Repository(Protocol):
         limit: int = 20,
         board: str | None = None,
     ) -> list[dict[str, Any]]: ...
+
+    def watchlist(self, trade_date: date | None = None) -> dict[str, Any]: ...
+
+    def watchlist_add(self, symbol: str, note: str | None = None) -> dict[str, Any]: ...
+
+    def watchlist_remove(self, symbol: str) -> dict[str, Any]: ...
+
+    def watchlist_import(self, text: str) -> dict[str, Any]: ...
 
     def reports_index(self, limit: int = 12) -> list[dict[str, Any]]: ...
 
@@ -941,6 +970,54 @@ class PgRepository:
         aliases = load_alias_file(self.data_dir / "symbol_alias.csv")
         logger.debug("股票补全索引重建：{} 只，别名 {}", len(rows), len(aliases))
         return SymbolIndex.from_sources(rows, aliases)
+
+    # ---- 自选股（票 66）----
+
+    def watchlist(self, trade_date: date | None = None) -> dict[str, Any]:
+        with self._connection() as conn:
+            return _build_watchlist(conn, self.data_dir, trade_date)
+
+    def watchlist_add(self, symbol: str, note: str | None = None) -> dict[str, Any]:
+        with self._connection() as conn:
+            resolved = self._watch_symbol(conn, symbol)
+            return _watchlist_add_item(conn, resolved, note)
+
+    def watchlist_remove(self, symbol: str) -> dict[str, Any]:
+        with self._connection() as conn:
+            resolved = self._watch_symbol(conn, symbol)
+            if not _watchlist_remove_item(conn, resolved):
+                raise NotFound(f"自选股不存在：{resolved}")
+            return {"symbol": resolved, "removed": True}
+
+    def watchlist_import(self, text: str) -> dict[str, Any]:
+        with self._connection() as conn:
+            table = _load_symbol_table(conn, self.data_dir / "symbol_alias.csv")
+            resolution = _resolve_import(text, table)
+            added = _watchlist_add_many(conn, resolution.symbols)
+            names = self._stock_names(conn, [*added["added"], *added["existing"]])
+            return {
+                "added": [{"symbol": s, "name": names.get(s, "")} for s in added["added"]],
+                "existing": [{"symbol": s, "name": names.get(s, "")} for s in added["existing"]],
+                "unknown": list(resolution.unknown),
+                "ambiguous": list(resolution.ambiguous),
+            }
+
+    def _watch_symbol(self, conn: Connection, token: str) -> str:
+        table = _load_symbol_table(conn, self.data_dir / "symbol_alias.csv")
+        symbol, candidates = _resolve_symbol(token, table)
+        if symbol is None:
+            detail = f"标的无法唯一确定：{token}"
+            if candidates:
+                detail += f"（候选：{', '.join(candidates)}）"
+            raise NotFound(detail)
+        return symbol
+
+    def _stock_names(self, conn: Connection, symbols: Sequence[str]) -> dict[str, str]:
+        if not symbols:
+            return {}
+        with conn.cursor() as cur:
+            cur.execute("SELECT symbol, name FROM stock WHERE symbol = ANY(%s)", (list(symbols),))
+            return {str(row[0]): str(row[1] or "") for row in cur.fetchall()}
 
     # ---- 报告索引（票 63）----
 
