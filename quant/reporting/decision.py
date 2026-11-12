@@ -20,6 +20,7 @@ from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.core.version import code_version
 from quant.data.events import EventConflict, classify_coverage, list_conflicts
+from quant.data.news.store import day_window, load_news_by_symbols
 from quant.factor.storage import load_factor_values
 from quant.market_review import limit_up_review, market_overview, top_traders_review
 from quant.pipeline.freshness import (
@@ -62,6 +63,8 @@ class DecisionSettings:
     target_r_multiple: float = _TARGET_R
     focus_percentile: float = _FOCUS_PERCENTILE
     event_window_days: int = _EVENT_WINDOW_DAYS
+    news_window_days: int = 3
+    news_limit: int = 5
 
 
 def build_decision(
@@ -91,6 +94,7 @@ def build_decision(
     categories = _factor_categories(conn, _contribution_factors(signal_rows))
     pending_events = _coverage_pending(conn, symbols)
     conflicts = _conflicts_by_symbol(conn, symbols)
+    news = _news_by_symbol(conn, symbols, trade_date, rules)
     percentiles = _factor_percentiles(root, trade_date, signal_rows, symbols)
 
     gates, event_failed, event_global, factor_failed = _data_quality(
@@ -111,6 +115,7 @@ def build_decision(
             categories=categories,
             percentiles=percentiles.get(row["symbol"], {}),
             conflicts=conflicts.get(row["symbol"], []),
+            news=news.get(row["symbol"], []) + news.get(None, []),
             event_pending=row["symbol"] in pending_events,
             trade_date=trade_date,
             rules=rules,
@@ -289,6 +294,7 @@ def _build_card(
     pool: list[dict[str, Any]],
     trader: dict[str, Any] | None,
     events: list[dict[str, Any]],
+    news: list[dict[str, Any]],
     categories: dict[str, str],
     percentiles: dict[str, float],
     conflicts: list[EventConflict],
@@ -361,6 +367,12 @@ def _build_card(
         ref = f"corporate_event:{symbol}@{item['ex_date']}#{item['event_type']}"
         source_refs.append(ref)
         catalysts.append(_catalyst("EVENT_DIVIDEND", _event_text(item), [ref]))
+
+    news_list = _news_evidence(news, limit=rules.news_limit)
+    if news_list:
+        # 有新闻才摘掉 missing：没抓过/没抓到就必须继续显示 news 缺，不能写空列表冒充已覆盖
+        missing = [item for item in missing if item != "news"]
+        source_refs.extend(item["ref"] for item in news_list)
 
     contributions = row.get("factor_contributions") or {}
     for name, value in sorted(contributions.items()):
@@ -473,6 +485,7 @@ def _build_card(
         "evidence": {
             "factor_percentiles": factor_percentiles,
             "events": [_event_evidence(item) for item in events],
+            "news": news_list,
             "hit_stats": hit_stats,
         },
         "source_refs": list(dict.fromkeys(source_refs)),
@@ -858,6 +871,22 @@ def _conflicts_by_symbol(
     return grouped
 
 
+def _news_by_symbol(
+    conn: Connection,
+    symbols: list[str],
+    trade_date: date,
+    rules: DecisionSettings,
+) -> dict[str | None, list[dict[str, Any]]]:
+    """PIT 新闻：只取 `published_at <= 当日结束` 的行；`None` 键是市场级新闻。"""
+    if not symbols:
+        return {}
+    _, until = day_window(trade_date)
+    since = until - timedelta(days=max(1, rules.news_window_days))
+    return load_news_by_symbols(
+        conn, symbols, since=since, until=until, per_symbol=rules.news_limit
+    )
+
+
 def _read_bars(root: Path, symbol: str, trade_date: date) -> pd.DataFrame | None:
     """只读决策需要的两年分区：60 日均线/20 日低点跨不过两个自然年。"""
     try:
@@ -1049,6 +1078,31 @@ def _event_text(item: dict[str, Any]) -> str:
 
 def _event_evidence(item: dict[str, Any]) -> dict[str, Any]:
     return dict(item)
+
+
+def _news_evidence(items: list[dict[str, Any]], *, limit: int) -> list[dict[str, Any]]:
+    """跨源同一条只留一行（dedupe_hash 在入库时已唯一，这里兜住市场级+个股重复传入）。"""
+    unique: dict[str, dict[str, Any]] = {}
+    for item in items:
+        unique.setdefault(str(item["dedupe_hash"]), item)
+    ordered = sorted(
+        unique.values(),
+        key=lambda item: (str(item.get("published_at") or ""), int(item.get("news_id") or 0)),
+        reverse=True,
+    )
+    return [
+        {
+            "news_id": int(item["news_id"]),
+            "ref": f"news_item:{item['dedupe_hash']}",
+            "kind": item.get("kind"),
+            "provider": item.get("provider"),
+            "source": item.get("source"),
+            "title": item.get("title"),
+            "url": item.get("url"),
+            "published_at": item.get("published_at"),
+        }
+        for item in ordered[: max(1, int(limit))]
+    ]
 
 
 def _json(value: Any, default: Any) -> Any:

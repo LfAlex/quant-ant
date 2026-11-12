@@ -514,4 +514,43 @@ CREATE TABLE IF NOT EXISTS decision_report (
   generated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- 新闻/公告层（票 62）：PIT 以 published_at 为准，跨源按 dedupe_hash 唯一
+CREATE TABLE IF NOT EXISTS news_item (
+  news_id      bigserial PRIMARY KEY,
+  symbol       varchar(16),              -- NULL = 市场级新闻
+  kind         varchar(16) NOT NULL,     -- news/announcement
+  provider     varchar(24) NOT NULL,     -- serpapi/searxng/bocha/tavily
+  source       varchar(64),              -- 媒体/交易所名
+  title        text NOT NULL,
+  summary      text,
+  url          text,
+  published_at timestamptz NOT NULL,     -- 数据自身时间（PIT 依据）
+  fetched_at   timestamptz NOT NULL DEFAULT now(),
+  dedupe_hash  varchar(64) NOT NULL,     -- sha256(规范化 URL) 或 sha256(title|published_at)
+  raw          jsonb NOT NULL DEFAULT '{}'::jsonb,
+  code_version varchar(64),
+  UNIQUE (dedupe_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_news_symbol_pub ON news_item (symbol, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_news_pub ON news_item (published_at DESC);
+
+-- 新闻抓取尝试台账（票 59 口径）：empty 与 failed 必须能区分，且同日同源重跑覆盖同一行
+CREATE TABLE IF NOT EXISTS news_fetch_attempt (
+  id           bigserial PRIMARY KEY,
+  scope        varchar(16) NOT NULL,     -- symbol/market
+  symbol       varchar(16),              -- scope=market 时为空
+  provider     varchar(24) NOT NULL,
+  status       varchar(16) NOT NULL,     -- ok/empty/failed/skipped
+  item_rows    integer NOT NULL DEFAULT 0,
+  since_ts     timestamptz,
+  until_ts     timestamptz,
+  duration_ms  integer,
+  error        text,
+  batch        varchar(64),
+  code_version varchar(64),
+  attempted_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_news_attempt_key
+  ON news_fetch_attempt (scope, coalesce(symbol, ''), provider, until_ts);
+
 COMMIT;

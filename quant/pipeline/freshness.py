@@ -42,6 +42,7 @@ from quant.data.events import (
     conflict_tier,
     list_conflicts,
 )
+from quant.data.news.gate import GATE_PASS, news_freshness
 from quant.data.store import last_close_before
 from quant.factor.diagnostics import phantom_values
 from quant.factor.storage import factor_path
@@ -878,6 +879,7 @@ def check_freshness(
     thickness_exempt: Sequence[str] | None = None,
     event_universe: Sequence[str] | None = None,
     event_max_lag_days: int = DEFAULT_EVENT_LAG_DAYS,
+    include_news: bool = False,
     now: datetime | None = None,
 ) -> FreshnessReport:
     """执行日线/因子/榜单/幽灵值/事件族检查；未指定目标时从注册表与 active 策略解析。"""
@@ -914,11 +916,26 @@ def check_freshness(
             conflict_data_dir=data_dir,
         ),
     ]
+    if include_news:
+        checks.append(_news_check(conn, trade_date))
     return FreshnessReport(
         trade_date=trade_date,
         checked_at=checked_at,
         checks=checks,
         window_open=freshness_window_open(trade_date, checked_at),
+    )
+
+
+def _news_check(conn: Connection, trade_date: date) -> FreshnessCheck:
+    gate = news_freshness(conn, trade_date)
+    return FreshnessCheck(
+        name="news",
+        # 三态里只有 pass 算通过：warn 要么零条要么失败占比高，都要进告警让人看见
+        ok=gate.status == GATE_PASS,
+        detail=f"[{gate.status}] {gate.detail}",
+        latest=gate.latest_fetched_at.isoformat() if gate.latest_fetched_at else None,
+        expected=trade_date.isoformat(),
+        coverage=None,
     )
 
 
@@ -959,6 +976,7 @@ def check_and_alert(
     thickness_exempt: Sequence[str] | None = None,
     event_universe: Sequence[str] | None = None,
     event_max_lag_days: int = DEFAULT_EVENT_LAG_DAYS,
+    include_news: bool = False,
     now: datetime | None = None,
 ) -> FreshnessReport:
     """检查并按窗口（收盘后 1 小时）决定是否告警。"""
@@ -974,6 +992,7 @@ def check_and_alert(
         thickness_exempt=thickness_exempt,
         event_universe=event_universe,
         event_max_lag_days=event_max_lag_days,
+        include_news=include_news,
         now=now,
     )
     if report.window_open:

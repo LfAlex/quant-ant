@@ -52,7 +52,7 @@ def signal(symbol: str, rank: int, *, reasons: list[str] | None = None) -> Signa
 
 
 class FakeBackend:
-    """10 步替身：可注入失败次数、崩溃点与告警。"""
+    """11 步替身：可注入失败次数、崩溃点与告警。"""
 
     def __init__(
         self,
@@ -121,6 +121,10 @@ class FakeBackend:
         }
         self._write("signals.json", payload)
         return {"published": {name: 2 for name in ctx.strategy_names.values()}}
+
+    def news(self, ctx: PipelineContext) -> dict:
+        self._enter("news")
+        return {"skipped": True, "reason": "测试替身不抓新闻"}
 
     def confirm(self, ctx: PipelineContext) -> dict:
         self._enter("confirm")

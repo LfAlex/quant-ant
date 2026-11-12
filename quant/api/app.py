@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -49,6 +49,7 @@ from quant.api.schemas import (
     LineageReplayResponse,
     LineageResponse,
     MarketOverviewResponse,
+    NewsListResponse,
     NotifyChannelInfo,
     NotifyChannelsResponse,
     NotifyTestRequest,
@@ -413,6 +414,17 @@ def _register_routes(
     )
     def get_decision(trade_date: date) -> DecisionReportResponse:
         return DecisionReportResponse(**repo.decision(trade_date))
+
+    @app.get("/api/news", response_model=NewsListResponse)
+    def get_news(
+        symbol: Annotated[str | None, Query()] = None,
+        since: Annotated[datetime | None, Query()] = None,
+        until: Annotated[datetime | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> NewsListResponse:
+        if since is not None and until is not None and since > until:
+            raise HTTPException(status_code=422, detail="起始时间晚于结束时间")
+        return NewsListResponse(**repo.news(symbol, since, until, limit))
 
     @app.get(
         "/api/reports/{kind}",

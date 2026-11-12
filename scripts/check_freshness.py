@@ -75,6 +75,11 @@ def main() -> int:
     )
     parser.add_argument("--notify", action="store_true", help="未通过时发送钉钉告警")
     parser.add_argument("--webhook", default=None, help="覆盖 QUANT_DINGTALK_WEBHOOK_URL")
+    parser.add_argument(
+        "--news",
+        action="store_true",
+        help="纳入新闻/公告门禁（票 62 三态：pass/warn/fail）；未配置 provider 时跳过该项",
+    )
     args = parser.parse_args()
 
     if not 0 < args.min_coverage <= 1:
@@ -95,6 +100,10 @@ def main() -> int:
                 cur.execute("SELECT symbol FROM stock ORDER BY symbol")
                 universe = [str(row[0]) for row in cur.fetchall()]
             logger.info("事件覆盖门禁用全市场宇宙：{} 只", len(universe))
+        include_news = args.news
+        if args.news and not settings.news_providers:
+            logger.warning("--news 已开启但 QUANT_NEWS_PROVIDERS 为空：跳过新闻门禁")
+            include_news = False
         report = check_and_alert(
             conn,
             data_dir,
@@ -107,6 +116,7 @@ def main() -> int:
             thickness_exempt=[] if args.strict_thickness else None,
             event_universe=universe,
             event_max_lag_days=args.event_max_lag_days,
+            include_news=include_news,
         )
 
     print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))

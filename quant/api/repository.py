@@ -25,6 +25,7 @@ from quant.core.config import get_settings
 from quant.core.db import connect
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
+from quant.data.news.store import load_news
 from quant.data_correction import get_correction_history
 from quant.experiment import record_backtest_experiment
 from quant.factor.diagnostics import load_diagnostics
@@ -171,6 +172,14 @@ class Repository(Protocol):
     def decision(self, trade_date: date) -> dict[str, Any]: ...
 
     def decision_history(self, limit: int = 30) -> list[dict[str, Any]]: ...
+
+    def news(
+        self,
+        symbol: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]: ...
 
     def tca_summary(
         self,
@@ -786,6 +795,19 @@ class PgRepository:
     def decision_history(self, limit: int = 30) -> list[dict[str, Any]]:
         with self._connection() as conn:
             return decision_history(conn, limit=limit)
+
+    # ---- 新闻/公告（票 62）----
+
+    def news(
+        self,
+        symbol: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        with self._connection() as conn:
+            items = load_news(conn, symbol=symbol, since=since, until=until, limit=limit)
+        return {"items": items, "count": len(items)}
 
     # ---- TCA ----
 

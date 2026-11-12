@@ -94,6 +94,10 @@ class ScriptedBackend:
         self._write("signals.json")
         return {"published": {"alpha": 1}}
 
+    def news(self, ctx):
+        self._enter("news")
+        return {"skipped": True}
+
     def confirm(self, ctx):
         self._enter("confirm")
         return {"generated": {"alpha": 1}, "backfilled": {"alpha": 0}}

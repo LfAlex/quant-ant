@@ -61,6 +61,7 @@ TABLES = (
     "strategy_signal",
     "pipeline_run",
     "decision_report",
+    "news_item",
 )
 T = date(2026, 11, 11)
 GOOD = "600000.SH"
@@ -421,6 +422,9 @@ class _SoftFailBackend:
 
     def publish(self, ctx: PipelineContext) -> dict:
         return {}
+
+    def news(self, ctx: PipelineContext) -> dict:
+        return {"skipped": True}
 
     def confirm(self, ctx: PipelineContext) -> dict:
         return {}

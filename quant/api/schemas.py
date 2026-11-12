@@ -357,3 +357,24 @@ class DecisionHistoryItem(BaseModel):
     focus: int = 0
     watch: int = 0
     avoid: int = 0
+
+
+class NewsItemResponse(BaseModel):
+    """一条新闻/公告；`published_at` 是数据自身时间，API 已按 PIT 过滤。"""
+
+    news_id: int
+    symbol: str | None = None
+    kind: str
+    provider: str
+    source: str | None = None
+    title: str
+    summary: str | None = None
+    url: str | None = None
+    published_at: str
+    fetched_at: str
+    dedupe_hash: str
+
+
+class NewsListResponse(BaseModel):
+    items: list[NewsItemResponse] = Field(default_factory=list)
+    count: int = 0

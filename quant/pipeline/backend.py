@@ -17,6 +17,7 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.backtest.hit_tracking import HitTrackingSettings, backfill_hit_tracking
+from quant.core.config import get_settings
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.data.adjust import AdjustmentEngine
@@ -25,6 +26,9 @@ from quant.data.index_members import load_index_daily
 from quant.data.ingestion.alt_refresh import AltRefreshSettings, refresh_alt_data
 from quant.data.ingestion.cross_validation import run_cross_validation
 from quant.data.ingestion.daily_sync import sync_symbols_parallel
+from quant.data.news.gate import GATE_FAIL, news_freshness
+from quant.data.news.providers import build_providers
+from quant.data.news.runner import run_news_ingest
 from quant.data.reconcile import check_calendar_gaps, fill_calendar_gaps
 from quant.data.turnover_audit import find_ceiling_violations
 from quant.factor.engine import FactorData, LocalFactorEngine
@@ -429,7 +433,38 @@ class DefaultBackend:
             detail["unreliable_reason"] = "硬过滤输入整列无值而被跳过，榜单可能含本应被排除的标的"
         return detail
 
-    # ---- 7. 次日确认：回填昨日 + 生成今日条件 ----
+    # ---- 7. 新闻/公告（票 62）----
+
+    def news(self, ctx: PipelineContext) -> dict[str, Any]:
+        """抓当日信号池标的的新闻；无 provider 直接 skipped，失败只 warn 不阻断。"""
+        if not self.settings.news:
+            return {"skipped": True, "reason": "news 步已关闭"}
+        config = get_settings()
+        providers = build_providers(config)
+        if not providers:
+            return {"skipped": True, "reason": "未配置新闻 provider（QUANT_NEWS_PROVIDERS）"}
+        symbols = sorted({sig.symbol for signals in ctx.signals.values() for sig in signals})
+        report = run_news_ingest(
+            self.conn,
+            providers,
+            trade_date=ctx.trade_date,
+            symbols=symbols,
+            lookback_days=self.settings.news_lookback_days,
+            limit=self.settings.news_limit,
+            batch=f"pipeline_{ctx.trade_date.isoformat()}",
+        )
+        self.conn.commit()
+        gate = news_freshness(self.conn, ctx.trade_date)
+        detail = report.to_dict()
+        detail["symbols_requested"] = len(symbols)
+        detail["gate"] = {"status": gate.status, "detail": gate.detail}
+        if not symbols:
+            detail["market_only"] = True
+        if report.failed or gate.status == GATE_FAIL:
+            detail["warn"] = True
+        return detail
+
+    # ---- 8. 次日确认：回填昨日 + 生成今日条件 ----
 
     def confirm(self, ctx: PipelineContext) -> dict[str, Any]:
         configs = [item for item in self._active_configs() if item.config.confirm]
@@ -454,7 +489,7 @@ class DefaultBackend:
         self.conn.commit()
         return detail
 
-    # ---- 8. 事后胜率回填 ----
+    # ---- 9. 事后胜率回填 ----
 
     def hit_tracking(self, ctx: PipelineContext) -> dict[str, Any]:
         if not self.settings.hit_tracking:
@@ -472,7 +507,7 @@ class DefaultBackend:
             self.conn.commit()
         return result.to_dict()
 
-    # ---- 9. 决策仪表盘 ----
+    # ---- 10. 决策仪表盘 ----
 
     def decision(self, ctx: PipelineContext) -> dict[str, Any]:
         payload = build_decision(self.conn, self.data_dir, ctx.trade_date)
@@ -503,7 +538,7 @@ class DefaultBackend:
             "changed": changed,
         }
 
-    # ---- 10. 快照落盘 + 仪表盘推送 ----
+    # ---- 11. 快照落盘 + 仪表盘推送 ----
 
     def delivery(self, ctx: PipelineContext) -> dict[str, Any]:
         path: Path | None = None

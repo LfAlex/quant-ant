@@ -2,9 +2,10 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
-from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -53,6 +54,21 @@ class Settings(BaseSettings):
     minute_cache_ttl: int = 300
     baostock_user_id: str | None = None
     baostock_password: str | None = None
+    # 新闻/公告（票 62）：默认全关；密钥只读环境变量，不落库、不进日志
+    news_providers: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    serpapi_key: str | None = None
+    searxng_base_url: str | None = None
+    bocha_key: str | None = None
+    tavily_key: str | None = None
+    news_lookback_days: int = 3
+    news_max_items: int = 20
+
+    @field_validator("news_providers", mode="before")
+    @classmethod
+    def _split_news_providers(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [item.strip().lower() for item in value.split(",") if item.strip()]
+        return value
 
 
 @lru_cache

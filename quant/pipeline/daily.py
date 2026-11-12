@@ -1,13 +1,15 @@
 """日终主链路编排（详细设计 §9）。
 
-十步：ingest → cross_check → adjust → factors → signals → publish →
+十一步：ingest → cross_check → adjust → factors → signals → publish → news →
 confirm → hit_tracking → decision → delivery。
 
+- `news` 放在 publish 之后（票 62 的偏差：新闻要抓当日信号池的标的，publish 之后才齐备；
+  票面原写「ingest 之后」，若提前只能抓全市场或昨日池）。
 - 所有步骤幂等，崩溃恢复 = 重跑同一交易日（同一 data_snapshot_date 覆盖运行记录）。
 - 每步可重试；失败策略：
   - ingest / factors / publish：重试后仍失败则中止后续步骤（run failed）
   - signals：失败出空榜 + 告警，继续后续步骤（run degraded）
-  - cross_check / adjust / confirm / hit_tracking / decision / delivery：
+  - cross_check / adjust / news / confirm / hit_tracking / decision / delivery：
   失败告警但继续（run degraded）
 - `pipeline_run` 记录每次运行的状态与逐步结果；`logs/pipeline/<date>.jsonl` 追加全量事件。
 - 后端步骤返回 detail 含 `warn=True` 时记为 ok-with-warning：链路继续、运行状态 degraded。
@@ -39,6 +41,7 @@ STEP_NAMES = (
     "factors",
     "signals",
     "publish",
+    "news",
     "confirm",
     "hit_tracking",
     "decision",
@@ -46,7 +49,7 @@ STEP_NAMES = (
 )
 ABORT_ON_FAILURE = frozenset({"ingest", "factors", "publish"})
 SOFT_FAILURE = frozenset(
-    {"cross_check", "adjust", "confirm", "hit_tracking", "decision", "delivery"}
+    {"cross_check", "adjust", "news", "confirm", "hit_tracking", "decision", "delivery"}
 )
 
 STATUS_RUNNING = "running"
@@ -76,6 +79,9 @@ class PipelineSettings:
     daily_sync_workers: int = 6
     hit_tracking: bool = True
     snapshot: bool = True
+    news: bool = True
+    news_lookback_days: int = 3
+    news_limit: int = 20
     alert_webhook_url: str | None = None
     strategy_webhooks: Mapping[str, str] = field(default_factory=dict)
     notify_on_success: bool = False
@@ -95,6 +101,10 @@ class PipelineSettings:
             raise ValueError("alt_per_symbol_timeout 不能为负")
         if self.daily_sync_workers < 1:
             raise ValueError("daily_sync_workers 至少为 1")
+        if self.news_lookback_days < 1:
+            raise ValueError("news_lookback_days 至少 1")
+        if self.news_limit < 1:
+            raise ValueError("news_limit 至少 1")
 
 
 @dataclass
@@ -126,6 +136,8 @@ class PipelineBackend(Protocol):
     def signals(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
     def publish(self, ctx: PipelineContext) -> dict[str, Any]: ...
+
+    def news(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
     def confirm(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
