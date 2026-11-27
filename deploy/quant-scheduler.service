@@ -1,0 +1,18 @@
+[Unit]
+Description=quant-ant 日终主链路调度（交易日 15:40）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/space/quant-ant
+EnvironmentFile=%h/space/quant-ant/.env
+ExecStart=%h/space/quant-ant/.venv/bin/python -m scripts.run_scheduler
+Restart=always
+RestartSec=10
+# 单次任务异常不会退出进程；进程意外退出由 systemd 拉起
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

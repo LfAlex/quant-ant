@@ -135,13 +135,16 @@ CREATE TABLE IF NOT EXISTS watchlist_item (
 - **信号同日多策略取最高分**：与选股榜口径一致；rank 在读取时按同日同策略计数，不新增存储列。
 - **`missing` 是全局提示**：用于告诉用户"这一类数据整批不可用"（如当前开发库无新闻/LLM），单票缺源仍只把该票字段置空。
 - **服务层 `trade_date` 必须是 `date`**：API 查询参数由 FastAPI 转换；直接调用 `build_watchlist` 的脚本需传 `date`，不做字符串隐式转换。
+- **决策价位原样透传**：真实 `decision_report` 的 `levels` 除 `entry/stop/target` 外还有字符串 `basis`，响应模型因此用 `dict[str, Any]`；若收窄为 `float` 会让真实数据触发 500（已补回归用例）。
+- **导入兼容 Excel CSV 的 UTF-8 BOM**：首个 token 的 BOM 会在清洗时剥离，避免 `\ufeff600000` 被误判为未知项。
 
 ## 验证
 
-- `tests/test_ticket66_watchlist.py`：`16 passed`（真 PG 独立 schema + 真 parquet；含参考日之后的行情/信号/决策/新闻/LLM 全部不可见）。
-- 定向回归：`test_ticket25/26/38/61/62/63/64/65` 共 `120 passed`；全量 `1190 passed`。
+- `tests/test_ticket66_watchlist.py`：`18 passed`（真 PG 独立 schema + 真 parquet；含参考日之后的行情/信号/决策/新闻/LLM 全部不可见；含真实 `levels.basis` 与 CSV BOM 回归）。
+- 定向回归：`test_ticket25/26/38/61/62/63/64/65` 共 `120 passed`；全量 `1192 passed`。
 - 前端：`npm run build` 通过（Vite 5）。
 - 真实数据冒烟（2026-10-30）：`601688.SH / 301428.SZ / 600289.SH` 三票行情（16.99 / 40.99 / 5.27）、信号（龙头战法 rank 1；M3演示策略 rank 1/2）、决策卡片（关注/观望、趋势、rank）均正确；`missing=['news','llm']` 与开发库现状一致；冒烟后自选表已清空。
+- 真实 API 冒烟：带 `levels.basis` 的决策卡片经 `GET /api/watchlist` 返回 200（修复前 500）；冒烟后自选表已清空。
 
 ## 已知限制
 

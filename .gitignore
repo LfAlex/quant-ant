@@ -21,3 +21,18 @@ web/dist/
 # IDE
 .idea/
 .vscode/
+
+# 本地启停脚本运行时
+/.run/
+
+# 本地备份 / 迁移产物（体积大，不入库）
+/quant-ant-worktree.tar.gz
+/quant.dump
+/quant-ant-history.bundle
+
+# 工具与系统本地数据
+/.workbuddy/
+.DS_Store
+
+# 迁移恢复临时目录（含 1.1G 本地备份，不入库）
+/2026-11-14/

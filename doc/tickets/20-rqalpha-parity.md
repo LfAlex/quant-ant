@@ -4,9 +4,16 @@
 
 **Blocked by:** 17 事件循环引擎 + 绩效
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 本地数据经 AbstractDataSource 喂入 rqalpha，完整区间可跑
-- [ ] 四条行为语义断言全部通过（对照用例覆盖涨停/跌停/停牌/T+1 场景）
-- [ ] rqalpha 不配置 benchmark；基准收益由自研模块计算
-- [ ] 对照结果报告落盘（语义差异逐条列出或全绿）
+- [x] 本地数据经 AbstractDataSource 喂入 rqalpha，完整区间可跑
+- [x] 四条行为语义断言全部通过（对照用例覆盖涨停/跌停/停牌/T+1 场景）
+- [x] rqalpha 不配置 benchmark；基准收益由自研模块计算
+- [x] 对照结果报告落盘（语义差异逐条列出或全绿）
+
+**执行备注：**
+
+- 新增 `quant/backtest/rqalpha_parity.py`：`LocalBarDataSource(AbstractDataSource)` 用本地 DataFrame 构造 rqalpha 日线 bar 数组与 Instrument（含 `market_tplus=1`，否则 T+1 语义反转）；`run_parity()` 同信号/区间/初始现金双跑，校验涨停买入、跌停卖出、停牌、T+1 四类成交/拒单集合一致。
+- rqalpha 侧以自定义 mod 注入数据源并监听 `EVENT.TRADE` 收集成交，配置零费率、`benchmark=None`；基准收益与信息比率由 `PerformanceCalculator` 计算后写入报告，规避 issue #917。
+- 修复自研引擎既有缺陷：被 T+1 校验拒绝的订单不再记入成交列表（`quant/backtest/engine.py`）。
+- 测试：`tests/test_ticket20.py` 10 项通过（四类语义、区间可跑、benchmark 归属、报告落盘、断言失败路径、数据源协议、代码映射与涨跌停价）。全量 293 通过，ruff/pyright 干净。

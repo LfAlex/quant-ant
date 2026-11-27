@@ -1,0 +1,42 @@
+# 票 45：分钟线存储依赖（可选，不强制）。
+# 启动：docker compose -f deploy/docker-compose.yml up -d
+# 默认账号与 .env.example 一致；生产环境请自行修改密码并限制端口暴露。
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: quant-clickhouse
+    environment:
+      CLICKHOUSE_DB: quant
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ""
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: quant-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  clickhouse_data:
+  redis_data:
