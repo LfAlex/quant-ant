@@ -18,8 +18,10 @@ confirm → hit_tracking → decision → llm_analysis → delivery。
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -29,6 +31,7 @@ from psycopg.connection import Connection
 
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
+from quant.core.params import bounded_int
 from quant.experiment import ExperimentStore, PgExperimentStore
 from quant.notify.base import NotifyMessage
 from quant.notify.router import NotifyRouter
@@ -66,11 +69,17 @@ STATUS_RUNNING = "running"
 STATUS_DONE = "done"
 STATUS_DEGRADED = "degraded"
 STATUS_FAILED = "failed"
+STATUS_CANCELLED = "cancelled"
 
 STEP_OK = "ok"
 STEP_WARN = "warn"
 STEP_FAILED = "failed"
 STEP_SKIPPED = "skipped"
+
+
+def normalize_fund_flow_backfill_days(value: Any) -> int:
+    """资金流回补仅允许 0～30 的整数，避免任务参数被静默截断。"""
+    return bounded_int(value, name="fund_flow_backfill_days", minimum=0, maximum=30)
 
 
 @dataclass
@@ -85,6 +94,7 @@ class PipelineSettings:
     factor_lookback_days: int = 300
     alt_data: bool = True
     alt_symbol_limit: int = 50
+    fund_flow_backfill_days: int = 0
     alt_per_symbol_timeout: int = 60
     daily_sync_workers: int = 6
     hit_tracking: bool = True
@@ -107,6 +117,9 @@ class PipelineSettings:
             raise ValueError("factor_lookback_days 至少 20 天")
         if self.alt_symbol_limit < 0:
             raise ValueError("alt_symbol_limit 不能为负")
+        self.fund_flow_backfill_days = normalize_fund_flow_backfill_days(
+            self.fund_flow_backfill_days
+        )
         if self.alt_per_symbol_timeout < 0:
             raise ValueError("alt_per_symbol_timeout 不能为负")
         if self.daily_sync_workers < 1:
@@ -130,6 +143,7 @@ class PipelineContext:
     strategy_names: dict[int, str] = field(default_factory=dict)
     filter_unavailable: dict[int, list[str]] = field(default_factory=dict)
     details: dict[str, Any] = field(default_factory=dict)
+    should_cancel: Callable[[], bool] | None = field(default=None, repr=False)
 
 
 class PipelineBackend(Protocol):
@@ -250,6 +264,7 @@ class PostgresRunStore:
     def __init__(self, conn: Connection, event_logger: FileEventLogger | None = None) -> None:
         self.conn = conn
         self.event_logger = event_logger or FileEventLogger()
+        self._step_lock = threading.Lock()
 
     def start(self, trade_date: date, snapshot_date: date, mode: str) -> int:
         with self.conn.cursor() as cur:
@@ -274,11 +289,30 @@ class PostgresRunStore:
         if row is None:
             raise RuntimeError("pipeline_run 写入未返回 run_id")
         run_id = int(row[0])
+        # 不在外部数据抓取期间持有 pipeline_run 行锁；启动记录立即可见、可取消。
+        self.conn.commit()
         self.event_logger.log(
             trade_date,
             {"event": "run_start", "run_id": run_id, "mode": mode},
         )
         return run_id
+
+    def record_step(self, run_id: int, step: StepResult) -> None:
+        """逐步提交结果，同时提交该步骤后端写入，缩短事务与行锁持有时长。"""
+        with self._step_lock, self.conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE pipeline_run
+                SET steps = COALESCE(steps, '[]'::jsonb) || %s::jsonb
+                WHERE run_id = %s
+                """,
+                (json.dumps([step.to_dict()], ensure_ascii=False), run_id),
+            )
+        self.conn.commit()
+
+    def rollback(self) -> None:
+        """失败步骤不保留半笔数据库写入，并允许失败结果继续落库。"""
+        self.conn.rollback()
 
     def finish(self, result: PipelineResult) -> None:
         with self.conn.cursor() as cur:
@@ -295,6 +329,7 @@ class PostgresRunStore:
                     result.run_id,
                 ),
             )
+        self.conn.commit()
         self.event_logger.log(
             result.trade_date,
             {
@@ -389,6 +424,7 @@ class DailyPipeline:
         conn: Connection | None = None,
         log_dir: Path | None = None,
         experiment_store: ExperimentStore | None = None,
+        parallel_backend_factory: Callable[[], PipelineBackend] | None = None,
     ) -> None:
         self.backend = backend
         self.settings = settings or PipelineSettings()
@@ -401,35 +437,64 @@ class DailyPipeline:
         self.run_store = run_store
         self.log_dir = log_dir
         self.experiment_store = experiment_store
+        self.parallel_backend_factory = parallel_backend_factory
+        self._record_lock = threading.Lock()
         if self.experiment_store is None and conn is not None:
             self.experiment_store = PgExperimentStore(conn)
 
-    def run(self, trade_date: date, *, mode: str = "manual") -> PipelineResult:
+    def run(
+        self,
+        trade_date: date,
+        *,
+        mode: str = "manual",
+        should_cancel: Callable[[], bool] | None = None,
+        on_step: Callable[[int, int, StepResult], None] | None = None,
+    ) -> PipelineResult:
         snapshot = trade_date
         ctx = PipelineContext(
             trade_date=trade_date,
             data_snapshot_date=snapshot,
             mode=mode,
             recompute_dates=[trade_date],
+            should_cancel=should_cancel,
         )
         run_id = self.run_store.start(trade_date, snapshot, mode)
         ctx.details["run_id"] = run_id
         steps: list[StepResult] = []
         aborted = False
+        cancelled = False
         degraded = False
         error: str | None = None
 
+        parallel_results: dict[str, StepResult] = {}
         for name in STEP_NAMES:
-            if aborted:
+            if aborted or cancelled:
                 steps.append(self._skipped(name))
                 continue
-            result = self._run_step(name, ctx)
-            steps.append(result)
-            self.run_store.log(
-                trade_date,
-                {"event": "step", "run_id": run_id, **result.to_dict()},
-            )
+            result = parallel_results.pop(name, None)
+            if result is None:
+                if should_cancel is not None and should_cancel():
+                    cancelled = True
+                    error = "用户取消，当前及后续步骤未执行"
+                    steps.append(self._skipped(name))
+                    continue
+                if (
+                    name == "news"
+                    and self.parallel_backend_factory is not None
+                    and self.settings.news
+                    and self.settings.hit_tracking
+                ):
+                    parallel_results = self._run_parallel_steps(
+                        ("news", "hit_tracking"), ctx, on_step
+                    )
+                    result = parallel_results.pop("news")
+                else:
+                    result = self._execute_step(name, ctx, on_step)
 
+            steps.append(result)
+            if result.status == STEP_SKIPPED and should_cancel is not None and should_cancel():
+                cancelled = True
+                error = "用户取消，当前及后续步骤未执行"
             if result.status == STEP_FAILED:
                 if name in ABORT_ON_FAILURE:
                     aborted = True
@@ -442,7 +507,14 @@ class DailyPipeline:
             elif result.status == STEP_WARN:
                 degraded = True
 
-        status = STATUS_FAILED if aborted else (STATUS_DEGRADED if degraded else STATUS_DONE)
+        status = (
+            STATUS_CANCELLED
+            if cancelled
+            else STATUS_FAILED
+            if aborted
+            else (STATUS_DEGRADED if degraded else STATUS_DONE)
+        )
+        steps.sort(key=lambda step: STEP_NAMES.index(step.name))
         result = PipelineResult(
             run_id=run_id,
             trade_date=trade_date,
@@ -469,11 +541,62 @@ class DailyPipeline:
         except Exception as exc:  # noqa: BLE001 - 登记失败不改变链路结果
             logger.error("experiment_log 写入失败：{}", exc)
 
-    def _run_step(self, name: str, ctx: PipelineContext) -> StepResult:
+    def _execute_step(
+        self,
+        name: str,
+        ctx: PipelineContext,
+        on_step: Callable[[int, int, StepResult], None] | None,
+        *,
+        backend: PipelineBackend | None = None,
+    ) -> StepResult:
+        result = self._run_step(name, ctx, backend=backend)
+        if backend is not None and backend is not self.backend:
+            settle_name = "rollback" if result.status == STEP_FAILED else "commit"
+            settle = getattr(backend, settle_name, None)
+            if callable(settle):
+                settle()
+        with self._record_lock:
+            # 先提交业务写入与步骤记录，再推进任务状态，避免页面先于数据落库。
+            record_step = getattr(self.run_store, "record_step", None)
+            if callable(record_step):
+                record_step(int(ctx.details["run_id"]), result)
+            steps_index = STEP_NAMES.index(name)
+            self.run_store.log(
+                ctx.trade_date,
+                {"event": "step", "run_id": int(ctx.details["run_id"]), **result.to_dict()},
+            )
+            if on_step is not None:
+                on_step(steps_index + 1, len(STEP_NAMES), result)
+        return result
+
+    def _run_parallel_steps(
+        self,
+        names: tuple[str, ...],
+        ctx: PipelineContext,
+        on_step: Callable[[int, int, StepResult], None] | None,
+    ) -> dict[str, StepResult]:
+        """执行互不依赖的软步骤；每个分支使用独立后端和数据库连接。"""
+        assert self.parallel_backend_factory is not None
+
+        def execute(name: str) -> tuple[str, StepResult]:
+            branch_backend = self.parallel_backend_factory()
+            try:
+                return name, self._execute_step(name, ctx, on_step, backend=branch_backend)
+            finally:
+                close = getattr(branch_backend, "close", None)
+                if callable(close):
+                    close()
+
+        with ThreadPoolExecutor(max_workers=len(names), thread_name_prefix="pipeline-step") as pool:
+            return dict(pool.map(execute, names))
+
+    def _run_step(
+        self, name: str, ctx: PipelineContext, *, backend: PipelineBackend | None = None
+    ) -> StepResult:
         started = datetime.now().isoformat()
         attempts = 0
         last_error: Exception | None = None
-        func: Callable[[PipelineContext], dict[str, Any]] = getattr(self.backend, name)
+        func: Callable[[PipelineContext], dict[str, Any]] = getattr(backend or self.backend, name)
 
         while attempts < self.settings.max_retries:
             attempts += 1
@@ -489,6 +612,18 @@ class DailyPipeline:
                     detail=dict(detail),
                 )
             except Exception as exc:  # noqa: BLE001 - 步骤失败需要记录并决定策略
+                rollback = getattr(self.run_store, "rollback", None)
+                if (backend is None or backend is self.backend) and callable(rollback):
+                    rollback()
+                if ctx.should_cancel is not None and ctx.should_cancel():
+                    return StepResult(
+                        name=name,
+                        status=STEP_SKIPPED,
+                        attempts=attempts,
+                        started_at=started,
+                        finished_at=datetime.now().isoformat(),
+                        error="用户取消",
+                    )
                 last_error = exc
                 logger.warning(
                     "{} 第 {}/{} 次失败：{}: {}",
@@ -604,6 +739,8 @@ class DailyPipeline:
         if self.notify_router is not None:
             self._send_via_router("report", header, "\n".join(summary), result)
         else:
+            if self.notifier is None or not webhook:
+                return
             try:
                 self.notifier.send(webhook, body)
             except Exception as exc:  # noqa: BLE001 - 成功通知失败不影响主链路

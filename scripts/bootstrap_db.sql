@@ -14,6 +14,13 @@ CREATE TABLE IF NOT EXISTS stock (
   created_at   timestamptz DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS stock_company_profile (
+  symbol      varchar(16) PRIMARY KEY REFERENCES stock(symbol),
+  payload     jsonb NOT NULL,
+  source      text,
+  fetched_at  timestamptz NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS trade_calendar (
   cal_date  date PRIMARY KEY,
   is_open   boolean NOT NULL,
@@ -147,8 +154,10 @@ CREATE TABLE IF NOT EXISTS daily_valuation (
 
 CREATE TABLE IF NOT EXISTS sw_industry_map (
   symbol        varchar(16) REFERENCES stock(symbol),
-  sw_code       varchar(16) NOT NULL,     -- 申万代码
-  sw_name       varchar(32) NOT NULL,     -- 申万一级
+  sw_code       varchar(16) NOT NULL,     -- 申万代码（二级）
+  sw_name       varchar(32) NOT NULL,     -- 申万二级行业名（如「半导体」）
+  parent_name   varchar(32),              -- 一级行业（如「电子」）
+  source        varchar(16) NOT NULL DEFAULT 'sw',  -- sw / em
   effective_date date NOT NULL,           -- 计入日期（历史映射）
   PRIMARY KEY (symbol, sw_code, effective_date)
 );
@@ -158,6 +167,8 @@ CREATE TABLE IF NOT EXISTS board_snapshot (              -- 东财行业/概念�
   board_type  varchar(8) NOT NULL,        -- industry/concept
   board_name  varchar(64) NOT NULL,
   symbol      varchar(16) NOT NULL,
+  board_code  varchar(16),                -- 东财板块代码 BK0xxx
+  source      varchar(16) NOT NULL DEFAULT 'em',
   PRIMARY KEY (snap_date, board_type, board_name, symbol)
 );
 
@@ -178,6 +189,23 @@ CREATE TABLE IF NOT EXISTS fund_flow (                  -- 主力资金流（东
   PRIMARY KEY (trade_date, symbol)
 );
 CREATE INDEX IF NOT EXISTS idx_fund_flow_symbol ON fund_flow (symbol);
+
+CREATE TABLE IF NOT EXISTS ingest_channel_state (       -- 数据渠道健康状态（冷却期内跳过抓取）
+  channel        varchar(64) PRIMARY KEY,
+  cooldown_until timestamptz,
+  reason         text,
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS etf_share_daily (
+  trade_date      date NOT NULL,
+  symbol          varchar(16) NOT NULL,
+  name            varchar(64) NOT NULL,
+  shares          numeric(24,4) NOT NULL,
+  reference_price numeric(18,6),
+  source          varchar(32),
+  PRIMARY KEY (trade_date, symbol)
+);
 
 CREATE TABLE IF NOT EXISTS delisting_info (
   symbol       varchar(16) PRIMARY KEY REFERENCES stock(symbol),
@@ -209,6 +237,16 @@ CREATE TABLE IF NOT EXISTS top_traders (
   net_amount    numeric(20,2),             -- 净买额
   source        varchar(16),
   PRIMARY KEY (trade_date, symbol, seat_name)
+);
+
+CREATE TABLE IF NOT EXISTS alt_data_coverage (
+  trade_date    date NOT NULL,
+  channel       varchar(32) NOT NULL,
+  row_count     integer NOT NULL CHECK (row_count >= 0),
+  fetched_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (trade_date, channel),
+  CONSTRAINT alt_data_coverage_channel_check
+    CHECK (channel IN ('limit_pool', 'top_traders', 'margin'))
 );
 
 CREATE TABLE IF NOT EXISTS limit_pool (
@@ -253,6 +291,12 @@ ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS pinned boolean NOT NULL DEF
 ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS pin_reason text;
 -- 因子定义元数据（definition/unit/source/coverage_class…）落库，便于运维不导 Python 也能查上限归因
 ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS display_name varchar(128) NOT NULL DEFAULT '';
+ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS description text NOT NULL DEFAULT '';
+ALTER TABLE factor_registry ADD COLUMN IF NOT EXISTS source_type varchar(16) NOT NULL DEFAULT 'system';
+ALTER TABLE factor_registry DROP CONSTRAINT IF EXISTS factor_registry_source_type_check;
+ALTER TABLE factor_registry ADD CONSTRAINT factor_registry_source_type_check
+  CHECK (source_type IN ('manual', 'system'));
 
 CREATE TABLE IF NOT EXISTS factor_lineage (
   lineage_id        serial PRIMARY KEY,
@@ -342,6 +386,129 @@ CREATE TABLE IF NOT EXISTS pipeline_run (
   UNIQUE (trade_date, data_snapshot_date)
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_run_trade_date ON pipeline_run (trade_date);
+
+CREATE TABLE IF NOT EXISTS task_definition (
+  definition_id      bigserial PRIMARY KEY,
+  name               varchar(160) NOT NULL CHECK (btrim(name) <> ''),
+  kind               varchar(32) NOT NULL,
+  params             jsonb NOT NULL DEFAULT '{}'::jsonb,
+  schedule_type      varchar(16) NOT NULL,
+  run_at             timestamptz,
+  schedule_time      time,
+  date_offset        integer NOT NULL DEFAULT 0,
+  date_rule          varchar(24) NOT NULL DEFAULT 'trading_day',
+  fixed_date         date,
+  weekdays           jsonb NOT NULL DEFAULT '[]'::jsonb,
+  month_day          integer,
+  auto_retry_limit   integer NOT NULL DEFAULT 0,
+  auto_retry_interval_seconds integer NOT NULL DEFAULT 300,
+  enabled            boolean NOT NULL DEFAULT true,
+  next_run_at        timestamptz,
+  last_error         text,
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  updated_at         timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT task_definition_kind_check CHECK (kind IN
+    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh')),
+  CONSTRAINT task_definition_schedule_check CHECK
+    (schedule_type IN ('now', 'once', 'daily', 'weekly', 'monthly')),
+  CONSTRAINT task_definition_periodic_kind_check CHECK
+    (schedule_type NOT IN ('daily', 'weekly', 'monthly') OR kind <> 'strategy_backtest')
+);
+CREATE INDEX IF NOT EXISTS idx_task_definition_due
+  ON task_definition(next_run_at, definition_id) WHERE enabled AND next_run_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS task_definition_dependency (
+  definition_id            bigint NOT NULL REFERENCES task_definition(definition_id) ON DELETE CASCADE,
+  dependency_definition_id bigint NOT NULL REFERENCES task_definition(definition_id),
+  PRIMARY KEY (definition_id, dependency_definition_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_definition_dependency
+  ON task_definition_dependency(dependency_definition_id, definition_id);
+
+CREATE TABLE IF NOT EXISTS task_run (
+  task_id             bigserial PRIMARY KEY,
+  name                varchar(160) NOT NULL,
+  kind                varchar(32) NOT NULL,
+  template            varchar(32) NOT NULL,
+  status              varchar(16) NOT NULL DEFAULT 'queued',
+  params              jsonb NOT NULL DEFAULT '{}'::jsonb,
+  progress_current    integer NOT NULL DEFAULT 0 CHECK (progress_current >= 0),
+  progress_total      integer CHECK (progress_total IS NULL OR progress_total >= 0),
+  result              jsonb,
+  error               text,
+  source_type         varchar(32),
+  source_id           varchar(64),
+  parent_task_id      bigint REFERENCES task_run(task_id) ON DELETE SET NULL,
+  cancel_requested_at timestamptz,
+  run_at              timestamptz NOT NULL DEFAULT now(),
+  idempotency_key     varchar(128),
+  definition_id       bigint REFERENCES task_definition(definition_id) ON DELETE SET NULL,
+  occurrence_key      varchar(160),
+  auto_retry_limit    integer NOT NULL DEFAULT 0,
+  auto_retry_interval_seconds integer NOT NULL DEFAULT 300,
+  retry_root_task_id  bigint REFERENCES task_run(task_id) ON DELETE SET NULL,
+  retry_attempt       integer NOT NULL DEFAULT 0,
+  next_retry_at       timestamptz,
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  started_at          timestamptz,
+  finished_at         timestamptz,
+  updated_at          timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT task_run_kind_check CHECK (kind IN
+    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh')),
+  CONSTRAINT task_run_status_check CHECK (status IN
+    ('queued', 'paused', 'running', 'succeeded', 'failed', 'cancelling', 'cancelled', 'abandoned')),
+  UNIQUE (source_type, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_run_created_at ON task_run(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_run_status ON task_run(status);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_run_idempotency_key
+  ON task_run(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_run_due ON task_run(run_at, task_id) WHERE status = 'queued';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_run_definition_occurrence
+  ON task_run(definition_id, occurrence_key)
+  WHERE definition_id IS NOT NULL AND occurrence_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_run_definition ON task_run(definition_id, task_id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_run_retry_due
+  ON task_run(next_retry_at, task_id)
+  WHERE status = 'failed' AND next_retry_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS task_run_dependency (
+  task_id                  bigint NOT NULL REFERENCES task_run(task_id) ON DELETE CASCADE,
+  dependency_definition_id bigint NOT NULL,
+  PRIMARY KEY (task_id, dependency_definition_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_run_dependency
+  ON task_run_dependency(dependency_definition_id, task_id);
+
+CREATE TABLE IF NOT EXISTS task_work_item (
+  work_item_id   bigserial PRIMARY KEY,
+  task_id        bigint NOT NULL REFERENCES task_run(task_id) ON DELETE CASCADE,
+  unit_key       varchar(192) NOT NULL,
+  channel        varchar(32) NOT NULL,
+  status         varchar(16) NOT NULL DEFAULT 'queued',
+  row_count      integer,
+  result         jsonb NOT NULL DEFAULT '{}'::jsonb,
+  error          text,
+  source_task_id bigint REFERENCES task_run(task_id) ON DELETE SET NULL,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  started_at     timestamptz,
+  finished_at    timestamptz,
+  updated_at     timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (task_id, unit_key),
+  CONSTRAINT task_work_item_status_check CHECK (status IN
+    ('queued', 'running', 'succeeded', 'failed', 'skipped', 'cancelled'))
+);
+CREATE INDEX IF NOT EXISTS idx_task_work_item_task ON task_work_item(task_id, work_item_id);
+
+CREATE TABLE IF NOT EXISTS task_log (
+  log_id      bigserial PRIMARY KEY,
+  task_id     bigint NOT NULL REFERENCES task_run(task_id) ON DELETE CASCADE,
+  level       varchar(16) NOT NULL DEFAULT 'info',
+  message     text NOT NULL,
+  detail      jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_task_log_task_id ON task_log(task_id, log_id);
 
 CREATE TABLE IF NOT EXISTS experiment_log (
   id           bigserial PRIMARY KEY,
@@ -624,11 +791,201 @@ CREATE TABLE IF NOT EXISTS agent_turn (
 CREATE INDEX IF NOT EXISTS idx_agent_turn_session ON agent_turn (session_id, turn_id);
 
 -- 自选股（票 66）：单实例偏好表，只存代码与备注；聚合内容实时读其它表
+CREATE TABLE IF NOT EXISTS watchlist_group (
+  group_id    bigserial PRIMARY KEY,
+  name        varchar(64) NOT NULL UNIQUE,
+  is_default  boolean NOT NULL DEFAULT false,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO watchlist_group (name, is_default) VALUES ('默认分组', true)
+ON CONFLICT (name) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS watchlist_item (
-  symbol      varchar(16) PRIMARY KEY REFERENCES stock(symbol),
+  group_id    bigint NOT NULL REFERENCES watchlist_group(group_id) ON DELETE CASCADE,
+  symbol      varchar(16) REFERENCES stock(symbol),
   note        varchar(200),
   created_at  timestamptz NOT NULL DEFAULT now(),
-  updated_at  timestamptz NOT NULL DEFAULT now()
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (group_id, symbol)
 );
+CREATE INDEX IF NOT EXISTS idx_watchlist_item_symbol ON watchlist_item(symbol);
+
+-- K 线双盲训练：完整快照只在服务端保存，API 按 current_index 投影可见前缀。
+CREATE TABLE IF NOT EXISTS kline_training_session (
+  session_id          uuid PRIMARY KEY,
+  status              varchar(16) NOT NULL DEFAULT 'active'
+                      CHECK (status IN ('active', 'finished')),
+  owner_key           varchar(64) NOT NULL DEFAULT 'local',
+  snapshot            jsonb NOT NULL,
+  config              jsonb NOT NULL,
+  current_index       integer NOT NULL,
+  minute_cursor       integer,
+  revision            bigint NOT NULL DEFAULT 0,
+  cash                numeric(20,6) NOT NULL,
+  quantity            integer NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+  open_round_trip     jsonb,
+  closed_round_trips  jsonb NOT NULL DEFAULT '[]'::jsonb,
+  equity_curve        jsonb NOT NULL DEFAULT '[]'::jsonb,
+  result              jsonb,
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  updated_at          timestamptz NOT NULL DEFAULT now(),
+  finished_at         timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_kline_training_session_history
+  ON kline_training_session(created_at DESC, session_id);
+CREATE INDEX IF NOT EXISTS idx_kline_training_session_status
+  ON kline_training_session(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS kline_training_action (
+  action_id           bigserial PRIMARY KEY,
+  session_id          uuid NOT NULL REFERENCES kline_training_session(session_id) ON DELETE CASCADE,
+  action_seq          integer NOT NULL,
+  decision_index      integer NOT NULL,
+  revealed_index      integer NOT NULL,
+  action              varchar(8) NOT NULL CHECK (action IN ('buy', 'sell', 'hold')),
+  price               numeric(18,6),
+  quantity            integer NOT NULL DEFAULT 0,
+  commission          numeric(18,6) NOT NULL DEFAULT 0,
+  stamp_tax           numeric(18,6) NOT NULL DEFAULT 0,
+  transfer_fee        numeric(18,6) NOT NULL DEFAULT 0,
+  total_fee           numeric(18,6) NOT NULL DEFAULT 0,
+  cash_after          numeric(20,6) NOT NULL,
+  quantity_after      integer NOT NULL,
+  equity_after        numeric(20,6) NOT NULL,
+  forced              boolean NOT NULL DEFAULT false,
+  price_source        varchar(8) CHECK (price_source IN ('open', 'close')),
+  period              varchar(8) CHECK (period IN ('day', 'week', 'month', 'intraday', '5', '10', '15', '30', '60')),
+  decision_minute_cursor  integer,
+  execution_index     integer,
+  execution_minute_cursor integer,
+  revealed_minute_cursor  integer,
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (session_id, action_seq)
+);
+
+-- 跨局生涯账户：每局结束按净收益率结算，账本保留重置前后余额。
+CREATE TABLE IF NOT EXISTS kline_training_career_account (
+  owner_key          varchar(64) PRIMARY KEY,
+  balance            numeric(30,12) NOT NULL DEFAULT 10000 CHECK (balance >= 0),
+  cycle_no           bigint NOT NULL DEFAULT 1 CHECK (cycle_no > 0),
+  loss_count         integer NOT NULL DEFAULT 0 CHECK (loss_count >= 0),
+  bankruptcy_count   integer NOT NULL DEFAULT 0 CHECK (bankruptcy_count >= 0),
+  windfall_count     integer NOT NULL DEFAULT 0 CHECK (windfall_count >= 0),
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  updated_at         timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO kline_training_career_account (owner_key)
+VALUES ('local')
+ON CONFLICT (owner_key) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS kline_training_career_settlement (
+  settlement_id       bigserial PRIMARY KEY,
+  session_id          uuid NOT NULL UNIQUE
+                      REFERENCES kline_training_session(session_id) ON DELETE RESTRICT,
+  owner_key           varchar(64) NOT NULL
+                      REFERENCES kline_training_career_account(owner_key) ON DELETE RESTRICT,
+  cycle_no            bigint NOT NULL CHECK (cycle_no > 0),
+  training_return_pct numeric(30,12) NOT NULL,
+  balance_before      numeric(30,12) NOT NULL CHECK (balance_before >= 0),
+  settled_balance     numeric(30,12) NOT NULL CHECK (settled_balance >= 0),
+  balance_after       numeric(30,12) NOT NULL CHECK (balance_after >= 0),
+  reset_reason        varchar(16) CHECK (reset_reason IN ('bankruptcy', 'windfall')),
+  settled_at          timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_kline_training_career_ledger
+  ON kline_training_career_settlement(owner_key, settlement_id DESC);
+CREATE INDEX IF NOT EXISTS idx_kline_training_career_cycle
+  ON kline_training_career_settlement(owner_key, cycle_no, settlement_id);
+
+-- === P7 社区舆情（票 67 起）===
+-- PIT 只用 published_at；crawled_at 仅运维排查用。
+-- social_author.latest_fans 的 NULL 表示「未知」，禁止写 0（票 67）。
+CREATE TABLE IF NOT EXISTS social_post (
+  id           bigserial PRIMARY KEY,
+  platform     varchar(16) NOT NULL,
+  post_id      varchar(64) NOT NULL,
+  author_id    varchar(64) NOT NULL,
+  symbol       varchar(16),
+  title        text,
+  body         text,
+  url          text NOT NULL,
+  published_at timestamptz NOT NULL,
+  crawled_at   timestamptz NOT NULL DEFAULT now(),
+  view_count   integer,
+  reply_count  integer,
+  useful_count integer,
+  is_pinned    boolean NOT NULL DEFAULT false,
+  content_hash varchar(64) NOT NULL,
+  raw          jsonb NOT NULL DEFAULT '{}'::jsonb,
+  code_version varchar(64),
+  UNIQUE (platform, post_id)
+);
+CREATE INDEX IF NOT EXISTS idx_social_post_symbol_pub ON social_post (symbol, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_social_post_author_pub ON social_post (author_id, published_at DESC);
+
+CREATE TABLE IF NOT EXISTS social_author (
+  id            bigserial PRIMARY KEY,
+  platform      varchar(16) NOT NULL,
+  author_id     varchar(64) NOT NULL,
+  name          text NOT NULL,
+  profile_url   text,
+  auth_level    text,
+  latest_fans   integer,
+  first_seen_at timestamptz NOT NULL DEFAULT now(),
+  last_seen_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (platform, author_id)
+);
+
+-- 票 68：作者粉丝数快照（周频）。维表存最新值，本表存历史，两者不能合并。
+CREATE TABLE IF NOT EXISTS social_author_stat (
+  platform   varchar(16) NOT NULL,
+  author_id  varchar(64) NOT NULL,
+  stat_date  date NOT NULL,
+  fans       integer,
+  posts      integer,
+  source     varchar(16) NOT NULL,
+  PRIMARY KEY (platform, author_id, stat_date)
+);
+CREATE INDEX IF NOT EXISTS idx_social_author_stat_fans
+  ON social_author_stat (platform, stat_date, fans DESC);
+ALTER TABLE social_author ADD COLUMN IF NOT EXISTS latest_posts integer;
+ALTER TABLE social_author ADD COLUMN IF NOT EXISTS fans_source varchar(16);
+
+-- 票 69：博主评分（日频）。tier 记录 A/B/C 哪档降级，detail 保证分数可解释。
+CREATE TABLE IF NOT EXISTS social_author_score (
+  platform       varchar(16) NOT NULL,
+  author_id      varchar(64) NOT NULL,
+  score_date     date NOT NULL,
+  score          real NOT NULL,
+  fans_score     real,
+  activity_score real,
+  engage_score   real,
+  breadth_score  real,
+  rank           integer,
+  tier           varchar(8) NOT NULL,
+  detail         jsonb NOT NULL DEFAULT '{}'::jsonb,
+  PRIMARY KEY (platform, author_id, score_date)
+);
+CREATE INDEX IF NOT EXISTS idx_social_author_score_rank
+  ON social_author_score (platform, score_date, rank);
+
+-- 空结果与没抓过必须可区分（票 59 教训）；同主键重跑覆盖，历史不膨胀。
+CREATE TABLE IF NOT EXISTS social_fetch_attempt (
+  platform      varchar(16) NOT NULL,
+  target_kind   varchar(16) NOT NULL,
+  target_id     varchar(64) NOT NULL,
+  provider      varchar(16) NOT NULL,
+  biz_date      date NOT NULL,
+  status        varchar(16) NOT NULL,
+  error_kind    varchar(24),
+  http_status   integer,
+  items         integer NOT NULL DEFAULT 0,
+  duration_ms   integer,
+  code_version  varchar(64),
+  detail        jsonb NOT NULL DEFAULT '{}'::jsonb,
+  attempted_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (platform, target_kind, target_id, biz_date)
+);
+-- === end P7 ===
 
 COMMIT;

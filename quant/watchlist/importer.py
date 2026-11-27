@@ -167,7 +167,8 @@ def _unique(candidates: Sequence[str]) -> tuple[str | None, tuple[str, ...]]:
 
 
 def _clean(value: str) -> str:
-    return value.strip().strip("\"'").strip()
+    # Excel 导出的 CSV 常带 BOM，首个代码不能因此变成未知项
+    return value.strip().lstrip("\ufeff").strip("\"'").strip().lstrip("\ufeff")
 
 
 def all_tables(

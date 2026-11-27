@@ -109,9 +109,10 @@ class SymbolIndex:
 
 
 def _match(row: SymbolRow, text: str) -> str | None:
-    code = _bare(row.symbol)
+    symbol = row.symbol.lower()
+    code = _bare(symbol)
     name = row.name.lower()
-    if code == text:
+    if symbol == text or code == text:
         return "code_exact"
     if code.startswith(text):
         return "code_prefix"

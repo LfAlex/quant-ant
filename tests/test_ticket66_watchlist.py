@@ -30,7 +30,16 @@ from quant.watchlist import (
     tokenize_import,
 )
 from quant.watchlist.importer import all_tables
-from quant.watchlist.store import add_item, add_many, get_item, list_items, remove_item
+from quant.watchlist.store import (
+    add_item,
+    add_many,
+    create_group,
+    delete_group,
+    get_item,
+    list_items,
+    membership,
+    remove_item,
+)
 
 SCHEMA = "ticket66_test"
 TABLES = (
@@ -41,6 +50,7 @@ TABLES = (
     "decision_report",
     "news_item",
     "llm_analysis",
+    "watchlist_group",
     "watchlist_item",
 )
 T = date(2026, 11, 11)
@@ -162,7 +172,13 @@ def _seed(conn: psycopg.Connection, root: Path) -> None:
             "conclusion": "关注",
             "trend": "上升",
             "close": 11.0,
-            "levels": {"stop": 9.5, "target": 13.0},
+            # 与真实 decision_report 同形：数值价位之外还带字符串 basis
+            "levels": {
+                "entry": None,
+                "stop": 9.5,
+                "target": 13.0,
+                "basis": "entry=signal.entry_price@2026-10-30；stop=min(20日低点, entry×0.95)",
+            },
             "strategy_name": "默认策略",
             "rank": 2,
         }
@@ -249,6 +265,11 @@ def test_tokenize_skips_comments_headers_and_splits_csv() -> None:
     assert tokens == ["600000", "600000.SH", "SH600000", "浦发银行"]
 
 
+def test_tokenize_strips_utf8_bom_from_excel_csv() -> None:
+    tokens = tokenize_import('\ufeff代码,名称\n\ufeff600000\n"\ufeff600519.SH"')
+    assert tokens == ["600000", "600519.SH"]
+
+
 def test_resolve_import_exact_code_name_alias_dedupe() -> None:
     text = "\n".join(
         [
@@ -323,6 +344,26 @@ def test_store_add_many_order_and_existing(seeded: tuple[psycopg.Connection, Pat
     assert remove_item(pg, PUFA) is False
 
 
+def test_same_symbol_can_belong_to_multiple_groups(
+    seeded: tuple[psycopg.Connection, Path],
+) -> None:
+    pg, _ = seeded
+    add_item(pg, PUFA, "默认备注")
+    group = create_group(pg, "核心观察")
+    add_item(pg, PUFA, "分组备注", group["group_id"])
+
+    assert get_item(pg, PUFA)["note"] == "默认备注"
+    assert get_item(pg, PUFA, group["group_id"])["note"] == "分组备注"
+    assert len(list_items(pg)) == 1
+    assert len(list_items(pg, group["group_id"])) == 1
+    added = [item for item in membership(pg, PUFA) if item["added"]]
+    assert len(added) == 2
+
+    delete_group(pg, group["group_id"], "move")
+    assert len(list_items(pg)) == 1
+    assert remove_item(pg, PUFA) is True
+
+
 # ---------------------------------------------------------------- 聚合卡片（PIT）
 
 
@@ -347,6 +388,7 @@ def test_build_watchlist_aggregates_all_sources(seeded: tuple[psycopg.Connection
     assert pufa["signal"]["rank"] == 2
     assert pufa["decision"]["conclusion"] == "关注"
     assert pufa["decision"]["levels"]["stop"] == pytest.approx(9.5)
+    assert "basis" in pufa["decision"]["levels"]
     assert pufa["news"]["count_7d"] == 2
     assert pufa["news"]["latest_title"] == "T 新闻"
     assert pufa["llm"] == {
@@ -415,6 +457,23 @@ def test_build_watchlist_empty_returns_empty(pg: psycopg.Connection, tmp_path: P
     assert payload == {"as_of": T.isoformat(), "items": [], "missing": []}
 
 
+def test_build_watchlist_default_requires_calendar_but_explicit_date_still_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("quant.watchlist.service.default_group_id", lambda conn: 1)
+    monkeypatch.setattr("quant.watchlist.service.list_items", lambda conn, group_id: [])
+
+    def missing_calendar(conn, on_or_before=None) -> date:
+        raise ValueError("交易日历缺失")
+
+    monkeypatch.setattr("quant.watchlist.service.latest_trade_date", missing_calendar)
+    with pytest.raises(ValueError, match="交易日历缺失"):
+        build_watchlist(object(), tmp_path)
+
+    payload = build_watchlist(object(), tmp_path, T)
+    assert payload == {"as_of": T.isoformat(), "items": [], "missing": []}
+
+
 def test_build_watchlist_makes_no_external_calls(
     seeded: tuple[psycopg.Connection, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -472,6 +531,22 @@ def test_api_add_list_delete(
     assert removed.status_code == 200
     assert removed.json() == {"symbol": MAOTAI, "removed": True}
     assert client.delete(f"/api/watchlist/{MAOTAI}").status_code == 404
+
+
+def test_api_list_accepts_real_decision_levels_shape(
+    seeded: tuple[psycopg.Connection, Path], connect: Callable[[], psycopg.Connection]
+) -> None:
+    _, root = seeded
+    client = _client(_repo(root, connect))
+    assert client.post("/api/watchlist", json={"symbol": PUFA}).status_code == 200
+
+    response = client.get("/api/watchlist", params={"trade_date": T.isoformat()})
+    assert response.status_code == 200
+    decision = response.json()["items"][0]["decision"]
+    assert decision["conclusion"] == "关注"
+    assert decision["levels"]["stop"] == pytest.approx(9.5)
+    assert decision["levels"]["entry"] is None
+    assert "basis" in decision["levels"]
 
 
 def test_api_add_rejects_unknown_and_ambiguous(

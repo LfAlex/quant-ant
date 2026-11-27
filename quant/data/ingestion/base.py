@@ -90,7 +90,7 @@ def call_with_backoff[T](
     """指数退避重试：1s → 2s → 4s（含 ±30% 抖动）。"""
     delay = base_delay
     last: Exception | None = None
-    for _ in range(attempts):
+    for attempt in range(attempts):
         try:
             return fn(*args, **kwargs)
         except (SourceBanned, StalledFetch):
@@ -99,6 +99,8 @@ def call_with_backoff[T](
             raise
         except Exception as exc:  # 网络源的异常类型不可枚举，统一兜底
             last = exc
+            if attempt == attempts - 1:
+                break
             time.sleep(min(delay, max_delay) * (1 + random.random() * 0.3))
             delay *= 2
     raise RuntimeError(f"{getattr(fn, '__name__', fn)} 重试 {attempts} 次仍失败") from last

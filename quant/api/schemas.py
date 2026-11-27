@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, time
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from quant.kline_training import TrainingPeriod
+from quant.pipeline.daily import normalize_fund_flow_backfill_days
 
 
 class CloneRequest(BaseModel):
@@ -13,6 +16,12 @@ class CloneRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=64)
     status: str = "draft"
+
+
+class StrategyStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["draft", "active", "retired"]
 
 
 class BacktestRunRequest(BaseModel):
@@ -30,6 +39,17 @@ class BacktestRunRequest(BaseModel):
     participation_cap: float | None = Field(default=None, gt=0, le=1)
     initial_cash: float | None = Field(default=None, gt=0)
     deal: Literal["T1_open", "current_bar"] | None = None
+    symbols: list[str] | None = None
+    all_market: bool = False
+    confirm: bool = False
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        if self.symbols and self.all_market:
+            raise ValueError("symbols 与 all_market 不能同时指定")
+        if self.all_market and not self.confirm:
+            raise ValueError("全市场回测必须显式二次确认")
+        return self
 
 
 class ErrorResponse(BaseModel):
@@ -70,17 +90,21 @@ class SavedStrategyResponse(BaseModel):
 
 
 class SignalItem(BaseModel):
-    rank: int
+    rank: int | None = None
     symbol: str
-    score: float
-    weight: float
+    name: str = ""
+    board: str | None = None
+    concepts: list[str] = Field(default_factory=list)
+    main_net_amount: float | None = None
+    score: float | None = None
+    weight: float | None = None
     reason_codes: list[Any] = Field(default_factory=list)
     factor_contributions: dict[str, Any] = Field(default_factory=dict)
     hit: dict[str, Any] | None = None
 
 
 class SignalsResponse(BaseModel):
-    strategy_id: int
+    strategy_id: int | None = None
     strategy_name: str | None = None
     trade_date: str | None = None
     signals: list[SignalItem] = Field(default_factory=list)
@@ -116,12 +140,58 @@ class ConfirmResponse(BaseModel):
 class FactorSummary(BaseModel):
     factor_id: int
     name: str
+    display_name: str
+    description: str
     category: str
     func_name: str
     version: int = 1
     status: str = "active"
+    source_type: Literal["manual", "system"] = "system"
     params: dict[str, Any] = Field(default_factory=dict)
     preprocess: list[Any] = Field(default_factory=list)
+
+
+def _required_display_text(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("不能为空白")
+    return stripped
+
+
+class FactorCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(min_length=1, max_length=128)
+    description: str = Field(min_length=1, max_length=4000)
+    category: Literal["tech", "fundamental", "capital", "alt"]
+    func_name: str = Field(min_length=3, max_length=64)
+    params: dict[str, Any] = Field(default_factory=dict)
+    preprocess: list[str] = Field(default_factory=list)
+    status: Literal["active", "review", "retired"] = "active"
+
+    @field_validator("display_name", "description")
+    @classmethod
+    def validate_display_text(cls, value: str) -> str:
+        return _required_display_text(value)
+
+
+class FactorUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    display_name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, min_length=1, max_length=4000)
+    category: Literal["tech", "fundamental", "capital", "alt"] | None = None
+    func_name: str | None = Field(default=None, min_length=3, max_length=64)
+    params: dict[str, Any] | None = None
+    preprocess: list[str] | None = None
+    status: Literal["active", "review", "retired"] | None = None
+
+    @field_validator("display_name", "description")
+    @classmethod
+    def validate_display_text(cls, value: str | None) -> str | None:
+        return _required_display_text(value) if value is not None else None
 
 
 class FactorLifecycleFactor(BaseModel):
@@ -186,8 +256,9 @@ class BacktestRunsResponse(BaseModel):
 
 
 class BacktestSubmitResponse(BaseModel):
-    run_id: int
+    run_id: int | None = None
     status: str
+    task_id: int | None = None
 
 
 class BacktestReportResponse(BaseModel):
@@ -253,6 +324,8 @@ class MarketOverviewResponse(BaseModel):
     indexes: list[dict[str, Any]] = Field(default_factory=list)
     breadth: dict[str, Any] = Field(default_factory=dict)
     industries: list[dict[str, Any]] = Field(default_factory=list)
+    industry_fund_flow: dict[str, Any] = Field(default_factory=dict)
+    national_team_proxy: dict[str, Any] = Field(default_factory=dict)
     limit_stats: dict[str, Any] = Field(default_factory=dict)
     sentiment: dict[str, Any] = Field(default_factory=dict)
 
@@ -393,13 +466,203 @@ class PipelineRunStartRequest(BaseModel):
     trade_date: date
     mode: Literal["manual", "scheduled"] = "manual"
     force: bool = False
+    fund_flow_backfill_days: int = 0
+
+    @field_validator("fund_flow_backfill_days", mode="before")
+    @classmethod
+    def validate_fund_flow_backfill_days(cls, value: Any) -> int:
+        return normalize_fund_flow_backfill_days(value)
 
 
 class PipelineRunStarted(BaseModel):
-    run_id: int
+    run_id: int | None = None
     trade_date: str
     mode: str
     status: str
+    task_id: int | None = None
+
+
+class TaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    template: Literal[
+        "daily_ingest", "daily_pipeline", "strategy_backtest", "replay_ingest", "board_refresh"
+    ]
+    params: dict[str, Any] = Field(default_factory=dict)
+    run_at: datetime | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class BacktestBatchCreateRequest(BacktestRunRequest):
+    strategy_id: int | None = Field(default=None, gt=0)
+    all_strategies: bool = False
+    run_at: datetime | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_strategies(self):
+        if self.all_strategies == (self.strategy_id is not None):
+            raise ValueError("请指定 strategy_id，或设置 all_strategies=true")
+        if self.all_strategies and not self.confirm:
+            raise ValueError("全策略回测必须显式二次确认")
+        if not self.all_market and not self.symbols:
+            raise ValueError("请指定 symbols，或使用 all_market=true 并二次确认")
+        return self
+
+
+class TaskDefinitionCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(max_length=160)
+    template: Literal["daily_ingest", "daily_pipeline", "replay_ingest", "board_refresh"]
+    params: dict[str, Any] = Field(default_factory=dict)
+    schedule_type: Literal["now", "once", "daily", "weekly", "monthly"] = "now"
+    run_at: datetime | None = None
+    schedule_time: time | None = None
+    date_offset: int | None = Field(default=None, ge=-30, le=30)
+    date_rule: Literal["trading_day", "calendar_day", "workday", "fixed"] = "trading_day"
+    fixed_date: date | None = None
+    weekdays: list[int] | None = None
+    month_day: int | None = None
+    auto_retry_limit: int | None = Field(default=None, ge=0, le=20)
+    auto_retry_interval_seconds: int = Field(default=300, ge=0, le=86400)
+    depends_on_definition_ids: list[int] = Field(default_factory=list)
+    daily_time: time | None = None
+    trade_date_offset: int | None = Field(default=None, ge=-30, le=30)
+
+
+class BacktestDefinitionCreateRequest(BacktestBatchCreateRequest):
+    name: str = Field(max_length=160)
+    schedule_type: Literal["now", "once"] = "now"
+    depends_on_definition_ids: list[int] = Field(default_factory=list)
+
+
+class TaskDefinitionUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=160)
+    params: dict[str, Any] | None = None
+    schedule_type: Literal["now", "once", "daily", "weekly", "monthly"] | None = None
+    run_at: datetime | None = None
+    schedule_time: time | None = None
+    date_offset: int | None = Field(default=None, ge=-30, le=30)
+    date_rule: Literal["trading_day", "calendar_day", "workday", "fixed"] | None = None
+    fixed_date: date | None = None
+    weekdays: list[int] | None = None
+    month_day: int | None = None
+    enabled: bool | None = None
+    auto_retry_limit: int | None = Field(default=None, ge=0, le=20)
+    auto_retry_interval_seconds: int | None = Field(default=None, ge=0, le=86400)
+    depends_on_definition_ids: list[int] | None = None
+    daily_time: time | None = None
+    trade_date_offset: int | None = Field(default=None, ge=-30, le=30)
+
+
+class TaskDefinitionRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_date: date | None = None
+
+
+class TaskDefinitionResponse(BaseModel):
+    definition_id: int
+    name: str
+    kind: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    schedule_type: str
+    run_at: datetime | None = None
+    schedule_time: time | None = None
+    date_offset: int = 0
+    date_rule: str = "trading_day"
+    fixed_date: date | None = None
+    weekdays: list[int] = Field(default_factory=list)
+    month_day: int | None = None
+    auto_retry_limit: int = 0
+    auto_retry_interval_seconds: int = 300
+    depends_on_definition_ids: list[int] = Field(default_factory=list)
+    enabled: bool
+    next_run_at: datetime | None = None
+    last_error: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    latest_task_id: int | None = None
+    latest_task_status: str | None = None
+    latest_task_run_at: datetime | None = None
+    latest_task_finished_at: datetime | None = None
+
+
+class TaskDefinitionMutationResponse(BaseModel):
+    definition: TaskDefinitionResponse
+    tasks: list[TaskRunResponse] = Field(default_factory=list)
+
+
+class TaskDefinitionBatchResponse(BaseModel):
+    definitions: list[TaskDefinitionResponse] = Field(default_factory=list)
+    tasks: list[TaskRunResponse] = Field(default_factory=list)
+    created: int = 0
+
+
+class TaskBatchResponse(BaseModel):
+    tasks: list[TaskRunResponse] = Field(default_factory=list)
+    created: int = 0
+    reused: int = 0
+
+
+class TaskRunResponse(BaseModel):
+    task_id: int
+    name: str
+    kind: str
+    template: str
+    status: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    progress_current: int = 0
+    progress_total: int | None = None
+    result: dict[str, Any] | None = None
+    error: str | None = None
+    source_type: str | None = None
+    source_id: str | None = None
+    parent_task_id: int | None = None
+    definition_id: int | None = None
+    depends_on_definition_ids: list[int] = Field(default_factory=list)
+    dependency_waiting: bool = False
+    dependency_wait_reason: str | None = None
+    occurrence_key: str | None = None
+    auto_retry_limit: int = 0
+    auto_retry_interval_seconds: int = 300
+    retry_root_task_id: int | None = None
+    retry_attempt: int = 0
+    next_retry_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
+    run_at: datetime
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    updated_at: datetime
+
+
+class TaskWorkItemResponse(BaseModel):
+    work_item_id: int
+    task_id: int
+    unit_key: str
+    channel: str
+    status: str
+    row_count: int | None = None
+    result: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+    source_task_id: int | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    updated_at: datetime
+
+
+class TaskLogResponse(BaseModel):
+    log_id: int
+    task_id: int
+    level: str
+    message: str
+    detail: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
 
 
 class PipelineRunSummary(BaseModel):
@@ -442,6 +705,26 @@ class ReportIndexItem(BaseModel):
     has_monthly: bool = False
 
 
+class WatchlistGroup(BaseModel):
+    group_id: int
+    name: str
+    is_default: bool = False
+    item_count: int = 0
+    created_at: str | None = None
+
+
+class WatchlistGroupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64)
+
+
+class WatchlistGroupDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["move", "remove"] = "move"
+
+
 class WatchlistSignal(BaseModel):
     trade_date: str | None = None
     strategy_id: int
@@ -456,7 +739,7 @@ class WatchlistDecision(BaseModel):
     conclusion: str | None = None
     trend: str | None = None
     close: float | None = None
-    levels: dict[str, float | None] = Field(default_factory=dict)
+    levels: dict[str, Any] = Field(default_factory=dict)
     strategy_name: str | None = None
     rank: int | None = None
 
@@ -477,6 +760,8 @@ class WatchlistItem(BaseModel):
     symbol: str
     name: str = ""
     board: str | None = None
+    group_id: int | None = None
+    group_name: str | None = None
     note: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
@@ -493,6 +778,8 @@ class WatchlistResponse(BaseModel):
     as_of: str
     items: list[WatchlistItem] = Field(default_factory=list)
     missing: list[str] = Field(default_factory=list)
+    group_id: int | None = None
+    groups: list[WatchlistGroup] = Field(default_factory=list)
 
 
 class WatchlistAddRequest(BaseModel):
@@ -500,12 +787,14 @@ class WatchlistAddRequest(BaseModel):
 
     symbol: str = Field(min_length=1, max_length=32)
     note: str | None = Field(default=None, max_length=200)
+    group_id: int | None = Field(default=None, gt=0)
 
 
 class WatchlistImportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     text: str = Field(min_length=1, max_length=20000)
+    group_id: int | None = Field(default=None, gt=0)
 
 
 class WatchlistAddedItem(BaseModel):
@@ -528,3 +817,191 @@ class WatchlistImportResponse(BaseModel):
     existing: list[WatchlistAddedItem] = Field(default_factory=list)
     unknown: list[str] = Field(default_factory=list)
     ambiguous: list[WatchlistAmbiguous] = Field(default_factory=list)
+
+
+class KlineTrainingCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    period: Literal["day", "week", "month"] = "day"
+    total_bars: Literal[60, 90, 150] = 150
+
+
+class KlineTrainingActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["buy", "sell", "hold"]
+    expected_revision: int = Field(ge=0)
+    period: TrainingPeriod | None = None
+    position: Literal["full", "half", "third", "quarter"] = "full"
+
+
+class KlineTrainingFinishRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=0)
+
+
+class KlineTrainingBar(BaseModel):
+    index: int
+    seq: int
+    cursor: int
+    training_index: int | None = None
+    training_day_start: int | None = None
+    training_day_end: int | None = None
+    is_partial: bool | None = None
+    date: str | None = None
+    time: str | None = None
+    datetime: str | None = None
+    minute_cursor: int | None = None
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float | None = None
+    amount: float | None = None
+    turnover_rate: float | None = None
+    pct_change: float | None = None
+    change: float | None = None
+    dif: float | None = None
+    dea: float | None = None
+    macd: float | None = None
+    k: float | None = None
+    d: float | None = None
+    j: float | None = None
+    rsi: float | None = None
+    boll_mid: float | None = None
+    boll_upper: float | None = None
+    boll_lower: float | None = None
+    ma: dict[str, float | None] = Field(default_factory=dict)
+
+
+class KlineTrainingBarPage(BaseModel):
+    bars: list[KlineTrainingBar]
+    has_more_before: bool
+    has_more_after: bool
+
+
+class KlineTrainingChipPoint(BaseModel):
+    price: float
+    weight_pct: float
+
+
+class KlineTrainingChipDistribution(BaseModel):
+    cursor: int
+    revision: int
+    points: list[KlineTrainingChipPoint]
+    latest_close: float | None = None
+    average_cost: float | None = None
+    profit_ratio_pct: float | None = None
+    window: int
+    adjust: Literal["raw"]
+    estimated: bool
+    method: str
+
+
+class KlineTrainingAccount(BaseModel):
+    initial_cash: float
+    cash: float
+    quantity: int
+    last_price: float
+    market_value: float
+    floating_pnl: float
+    total_equity: float
+    training_return_pct: float
+    position_pct: float
+
+
+class KlineTrainingActionItem(BaseModel):
+    decision_index: int
+    execution_index: int
+    revealed_index: int
+    seq: int
+    action_seq: int | None = None
+    decision_minute_cursor: int | None = None
+    execution_minute_cursor: int | None = None
+    revealed_minute_cursor: int | None = None
+    period: TrainingPeriod
+    action: Literal["buy", "sell", "hold"]
+    forced: bool = False
+    price_source: Literal["open", "close"] | None = None
+    price: float | None = None
+    quantity: int
+    fees: dict[str, float] = Field(default_factory=dict)
+    cash_after: float
+    quantity_after: int
+    equity_after: float
+
+
+class KlineTrainingIdentity(BaseModel):
+    symbol: str
+    name: str
+
+
+class KlineTrainingCareerSettlement(BaseModel):
+    settlement_id: int
+    session_id: str
+    cycle_no: int
+    training_return_pct: float
+    balance_before: float
+    settled_balance: float
+    balance_after: float
+    reset_reason: Literal["bankruptcy", "windfall"] | None = None
+    settled_at: str
+
+
+class KlineTrainingCareerResponse(BaseModel):
+    balance: float
+    cycle_no: int
+    loss_count: int
+    bankruptcy_count: int
+    windfall_count: int
+    initial_balance: float
+    bankruptcy_threshold: float
+    windfall_threshold: float
+    updated_at: str
+
+
+class KlineTrainingSessionResponse(BaseModel):
+    session_id: str
+    status: Literal["active", "finished"]
+    period: TrainingPeriod
+    period_mode: Literal["switchable", "fixed"]
+    revision: int
+    current_index: int
+    minute_cursor: int | None = None
+    snapshot_version: int
+    visible_count: int
+    total_bars: int
+    initial_visible_bars: int
+    has_context: bool
+    next_available: dict[str, bool]
+    bars: list[KlineTrainingBar]
+    account: KlineTrainingAccount
+    actions: list[KlineTrainingActionItem]
+    equity_curve: list[dict[str, Any]]
+    identity: KlineTrainingIdentity | None = None
+    result: dict[str, Any] | None = None
+    career_settlement: KlineTrainingCareerSettlement | None = None
+    config: dict[str, Any]
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+
+
+class KlineTrainingSessionSummary(BaseModel):
+    session_id: str
+    status: Literal["active", "finished"]
+    period: TrainingPeriod
+    period_mode: Literal["switchable", "fixed"]
+    revision: int
+    visible_count: int
+    total_bars: int
+    action_count: int
+    identity: KlineTrainingIdentity | None = None
+    result: dict[str, Any] | None = None
+    career_settlement: KlineTrainingCareerSettlement | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None

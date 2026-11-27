@@ -208,6 +208,8 @@ class _RegistryCursor:
                 json.dumps(spec.preprocess),
                 spec.version,
                 spec.status,
+                spec.display_name,
+                spec.description,
                 json.dumps(spec.metadata, ensure_ascii=False),
             )
         )
@@ -232,6 +234,8 @@ def test_engine_masks_bar_value_that_the_factor_function_still_produces():
             name="rsi_14",
             category="tech",
             func_name="quant.factor.factors.rsi.rsi_14",
+            display_name="14日相对强弱",
+            description="定义、计算、数据和判断意义完整的 RSI 说明。",
             params={"window": 14},
             preprocess=[],
         )
@@ -253,6 +257,8 @@ def test_ghost_never_enters_cross_sectional_preprocess_stats():
             name="rsi_14",
             category="tech",
             func_name="quant.factor.factors.rsi.rsi_14",
+            display_name="14日相对强弱",
+            description="定义、计算、数据和判断意义完整的 RSI 说明。",
             params={"window": 14},
             preprocess=["zscore"],
         )
@@ -279,6 +285,8 @@ def test_fundamental_carry_forward_stays_valued():
             name="profit_yoy",
             category="fund",
             func_name="quant.factor.factors.profit_yoy.profit_yoy",
+            display_name="净利润同比增长率",
+            description="定义、计算、数据和判断意义完整的利润增长说明。",
             params={},
             preprocess=[],
         )

@@ -1,5 +1,5 @@
 """出厂配置：多因子综合 v1 / 价值低估值 v1 / 动量反转 v1 /
-龙头战法 / 机构抱团 / 涨停洗盘 / 趋势跌停反包 / RPS 动量突破。
+龙头战法 / 机构抱团 / 涨停洗盘 / 趋势跌停反包 / RPS 动量突破 / Sequoia-X 六策略。
 
 规格：详细设计 §7.1 + P2 票 34/35。配置均可克隆、版本化，并带血缘写入 strategy_config。
 """
@@ -43,6 +43,29 @@ _SHORT_TERM_RULES: dict[str, Any] = {
         "intraday_confirm": True,
     },
 }
+
+
+def _sequoia_config(name: str, event: str, ranking: str | None = None) -> dict[str, Any]:
+    return {
+        "name": name,
+        "universe": "全A(含ST/涨跌停、仅剔停牌)",
+        "factors": [{"name": ranking or event, "weight": 1.0, "pre": []}],
+        "filters": {
+            "board": _ALL_BOARDS,
+            "st": True,
+            "suspend": False,
+            "limit": True,
+            "factor_min": {event: 1.0},
+        },
+        "selection": {
+            "top_n": 500,
+            "max_weight": 1.0,
+            "turnover_cap": None,
+            "weighting": "fixed",
+        },
+        "backtest": _BACKTEST,
+    }
+
 
 FACTORY_CONFIGS: dict[str, dict[str, Any]] = {
     "多因子综合v1": {
@@ -263,6 +286,18 @@ FACTORY_CONFIGS: dict[str, dict[str, Any]] = {
         },
         "backtest": _BACKTEST,
     },
+    "Sequoia-Turtle": _sequoia_config(
+        "Sequoia-Turtle", "sequoia_turtle_breakout", ranking="circ_mv"
+    ),
+    "Sequoia-MaVolume": _sequoia_config("Sequoia-MaVolume", "sequoia_ma_volume"),
+    "Sequoia-HighTightFlag": _sequoia_config("Sequoia-HighTightFlag", "sequoia_high_tight_flag"),
+    "Sequoia-LimitUpShakeout": _sequoia_config(
+        "Sequoia-LimitUpShakeout", "sequoia_limit_up_shakeout"
+    ),
+    "Sequoia-UptrendLimitDown": _sequoia_config(
+        "Sequoia-UptrendLimitDown", "sequoia_uptrend_limit_down"
+    ),
+    "Sequoia-RpsBreakout": _sequoia_config("Sequoia-RpsBreakout", "sequoia_rps_breakout"),
 }
 
 

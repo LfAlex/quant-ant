@@ -196,12 +196,53 @@ def _service(
     connect: Callable[[], psycopg.Connection],
     runner: Callable[[date, str], PipelineResult | None],
     *,
-    lock_key: int = LOCK_KEY,
+    lock_key: int = LOCK_KEY + 100,
 ) -> PipelineRunService:
     return PipelineRunService(connect_fn=connect, runner=runner, lock_key=lock_key)
 
 
 # ---- 仓储序列化 ----
+
+
+class _RepositoryConnection:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def commit(self) -> None:
+        pass
+
+    def rollback(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_repository_latest_trade_date_delegates_to_unified_calendar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _RepositoryConnection()
+    expected = date(2026, 11, 13)
+    monkeypatch.setattr(
+        "quant.api.repository._calendar_latest_trade_date", lambda received: expected
+    )
+    repo = PgRepository(tmp_path, connect_fn=lambda: conn)
+
+    assert repo.latest_trade_date() == expected
+    assert conn.closed
+
+
+def test_repository_latest_trade_date_does_not_fallback_without_calendar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing_calendar(conn) -> date:
+        raise ValueError("交易日历缺失")
+
+    monkeypatch.setattr("quant.api.repository._calendar_latest_trade_date", missing_calendar)
+    repo = PgRepository(tmp_path, connect_fn=_RepositoryConnection)
+
+    with pytest.raises(ValueError, match="交易日历缺失"):
+        repo.latest_trade_date()
 
 
 def test_pipeline_runs_lists_real_rows_with_step_summary(
@@ -483,7 +524,9 @@ def test_reports_index_marks_decision_week_end_month_end(
 
 @pytest.fixture
 def client(repo: PgRepository, connect: Callable[[], psycopg.Connection]) -> TestClient:
-    service = PipelineRunService(connect_fn=connect, runner=lambda day, mode: _result(day, mode))
+    service = PipelineRunService(
+        connect_fn=connect, runner=lambda day, mode: _result(day, mode), lock_key=LOCK_KEY + 200
+    )
     return TestClient(
         create_app(
             repo,
@@ -543,6 +586,10 @@ def test_api_symbol_search_and_reports_index(pg: psycopg.Connection, client: Tes
     assert client.get("/api/symbols/search", params={"q": " "}).status_code == 400
     hits = client.get("/api/symbols/search", params={"q": "600"}).json()
     assert [hit["symbol"] for hit in hits] == ["600036.SH", "600519.SH"]
+    full_code_hits = client.get("/api/symbols/search", params={"q": "600519.SH"}).json()
+    assert [(hit["symbol"], hit["name"], hit["matched_by"]) for hit in full_code_hits] == [
+        ("600519.SH", "贵州茅台", "code_exact")
+    ]
 
     index = client.get("/api/reports/index", params={"limit": 12}).json()
     assert len(index) == 12

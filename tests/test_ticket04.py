@@ -163,7 +163,7 @@ def test_baostock_normalize_empty():
 
 
 def test_orchestrator_primary_success(tmp_path):
-    """主源成功时不切换。"""
+    """主源覆盖预期交易日时不切换。"""
     mock_primary = MagicMock(spec=AkShareAdapter)
     mock_primary.fetch_daily.return_value = pd.DataFrame(
         {
@@ -179,12 +179,50 @@ def test_orchestrator_primary_success(tmp_path):
     mock_fallback = MagicMock(spec=BaostockAdapter)
 
     orch = SourceOrchestrator(mock_primary, mock_fallback, log_dir=tmp_path)
-    df, source = orch.fetch_daily("600519.SH", date(2024, 10, 8), date(2024, 10, 8))
+    df, source = orch.fetch_daily(
+        "600519.SH",
+        date(2024, 10, 8),
+        date(2024, 10, 8),
+        expected_days={date(2024, 10, 8)},
+    )
 
     assert source == "akshare"
     assert len(df) == 1
     mock_fallback.fetch_daily.assert_not_called()
     assert not (tmp_path / "source_switches.jsonl").exists()
+
+
+def test_orchestrator_merges_suspension_rows_for_expected_day_gaps(tmp_path):
+    normal_day = date(2024, 10, 8)
+    suspended_day = date(2024, 10, 9)
+    mock_primary = MagicMock(spec=AkShareAdapter)
+    mock_primary.fetch_daily.return_value = pd.DataFrame(
+        {"date": [normal_day], "close": [103.0], "volume": [10000]}
+    )
+    mock_fallback = MagicMock(spec=BaostockAdapter)
+    mock_fallback.fetch_daily.return_value = pd.DataFrame(
+        {
+            "date": [normal_day, suspended_day],
+            "close": [999.0, None],
+            "volume": [1, 0],
+            "tradestatus": [1, 0],
+        }
+    )
+
+    orch = SourceOrchestrator(mock_primary, mock_fallback, log_dir=tmp_path)
+    df, source = orch.fetch_daily(
+        "600519.SH",
+        normal_day,
+        suspended_day,
+        expected_days={normal_day, suspended_day},
+    )
+
+    assert source == "akshare+baostock"
+    assert df["date"].tolist() == [normal_day, suspended_day]
+    assert df["close"].tolist()[0] == 103.0  # 同一交易日仍保留主源行情
+    suspended = df.loc[df["date"] == suspended_day].iloc[0]
+    assert suspended["volume"] == 0
+    assert suspended["tradestatus"] == 0
 
 
 def test_orchestrator_fallback_on_primary_failure(tmp_path):
@@ -485,8 +523,10 @@ class _FakeOrchestrator:
         self.frames = frames
         self.errors = errors
         self.closed = False
+        self.calls = []
 
-    def fetch_daily(self, symbol: str, start: date, end: date):
+    def fetch_daily(self, symbol: str, start: date, end: date, expected_days=None):
+        self.calls.append((symbol, start, end, expected_days))
         if symbol in self.errors:
             raise RuntimeError(f"{symbol} 双源均失败")
         return self.frames.get(symbol, pd.DataFrame(columns=["date"])), "akshare"
@@ -553,6 +593,30 @@ def test_sync_symbols_parallel_reports_uptodate_without_refetch(tmp_path):
     assert (summary.up_to_date, summary.ok, len(summary.failures)) == (1, 0, 0)
 
 
+def test_sync_symbols_parallel_exact_mode_requests_only_missing_days(tmp_path):
+    from quant.data.ingestion.daily_sync import sync_symbols_parallel
+    from quant.data.store import store_daily
+
+    symbol = "600001.SH"
+    days = {date(2026, 10, offset) for offset in range(1, 5)}
+    full = _frame(4)
+    store_daily(tmp_path, symbol, full.loc[full["date"] != date(2026, 10, 3)])
+    orch = _FakeOrchestrator({symbol: full})
+
+    summary = sync_symbols_parallel(
+        tmp_path,
+        [symbol],
+        date(2026, 10, 1),
+        date(2026, 10, 4),
+        workers=1,
+        orchestrator=orch,
+        expected_by_symbol={symbol: days},
+    )
+
+    assert summary.ok == 1
+    assert orch.calls == [(symbol, date(2026, 10, 3), date(2026, 10, 3), {date(2026, 10, 3)})]
+
+
 def test_pipeline_ingest_uses_parallel_sync(tmp_path):
     """主链路 ingest 走共享并行同步，单票失败只计入 failures 不中断全市场。"""
     from quant.data.ingestion.daily_sync import SyncSummary
@@ -571,11 +635,259 @@ def test_pipeline_ingest_uses_parallel_sync(tmp_path):
             "_trading_symbols",
             return_value=[MagicMock(symbol=f"60000{i}.SH") for i in range(1, 7)],
         ),
+        patch.object(DefaultBackend, "_daily_expected_days", return_value={}),
         patch("quant.pipeline.backend.sync_symbols_parallel", return_value=summary) as sync,
     ):
         detail = backend.ingest(ctx)
 
     assert sync.call_args.kwargs["workers"] == 3
+    assert sync.call_args.kwargs["expected_by_symbol"] == {}
     assert detail["failed"] == 1
     assert detail["ok"] == 4
     assert detail["symbols"] == 6
+
+
+def test_sync_symbols_parallel_reports_throttled_serial_progress(tmp_path):
+    from quant.data.ingestion.daily_sync import sync_symbols_parallel
+
+    events = []
+    summary = sync_symbols_parallel(
+        tmp_path,
+        ["600001.SH", "600002.SH", "600003.SH", "600004.SH"],
+        date(2026, 10, 1),
+        date(2026, 10, 31),
+        workers=1,
+        log_dir=tmp_path / "logs",
+        orchestrator=_FakeOrchestrator({"600001.SH": _frame(1), "600002.SH": _frame(1)}),
+        progress_every=2,
+        on_progress=lambda done, total, current: events.append((done, total, current.attempted)),
+    )
+
+    assert summary.attempted == 4
+    assert events == [(0, 4, 0), (2, 4, 2), (4, 4, 4)]
+
+
+def test_sync_symbols_parallel_reports_final_pool_progress(tmp_path):
+    from quant.data.ingestion.daily_sync import sync_symbols_parallel
+
+    pool = MagicMock()
+    pool.__enter__.return_value = pool
+    pool.imap_unordered.return_value = iter(
+        [
+            ("600001.SH", 1, "ok"),
+            ("600002.SH", 0, "empty"),
+            ("600003.SH", 0, "up-to-date"),
+        ]
+    )
+    context = MagicMock()
+    context.Pool.return_value = pool
+    events = []
+    with patch("quant.data.ingestion.daily_sync.mp.get_context", return_value=context):
+        sync_symbols_parallel(
+            tmp_path,
+            ["600001.SH", "600002.SH", "600003.SH"],
+            date(2026, 10, 1),
+            date(2026, 10, 31),
+            workers=2,
+            progress_every=2,
+            on_progress=lambda done, total, current: events.append(
+                (done, total, current.attempted)
+            ),
+        )
+
+    assert events == [(0, 3, 0), (2, 3, 2), (3, 3, 3)]
+
+
+def test_pipeline_daily_expected_days_respects_listing_and_delisting(tmp_path):
+    from quant.pipeline.backend import DefaultBackend
+
+    backend = DefaultBackend(MagicMock(), tmp_path)
+    infos = [MagicMock(symbol="600001.SH")]
+    cursor = backend.conn.cursor.return_value.__enter__.return_value
+    cursor.fetchall.return_value = [("600001.SH", date(2026, 10, 3), date(2026, 10, 5))]
+    days = {date(2026, 10, offset) for offset in range(1, 7)}
+
+    with patch("quant.pipeline.backend.open_days", return_value=days):
+        expected = backend._daily_expected_days(infos, date(2026, 10, 1), date(2026, 10, 6))
+
+    assert expected == {"600001.SH": {date(2026, 10, 3), date(2026, 10, 4)}}
+
+
+def test_pipeline_ingest_reuses_daily_result_but_still_refreshes_alt(tmp_path):
+    from quant.pipeline.backend import DefaultBackend
+    from quant.pipeline.daily import PipelineContext, PipelineSettings
+
+    reused = {
+        "task_id": 42,
+        "result": {
+            "written": 3,
+            "ok": 2,
+            "up_to_date": 1,
+            "empty": 0,
+            "failures": {},
+        },
+    }
+    messages = []
+    backend = DefaultBackend(
+        MagicMock(),
+        tmp_path,
+        PipelineSettings(alt_data=False),
+        daily_sync_reuse=reused,
+        on_ingest_progress=messages.append,
+    )
+    ctx = PipelineContext(trade_date=date(2026, 10, 30), data_snapshot_date=date(2026, 10, 30))
+
+    with (
+        patch.object(
+            DefaultBackend,
+            "_trading_symbols",
+            return_value=[MagicMock(symbol="600001.SH")],
+        ),
+        patch("quant.pipeline.backend.sync_symbols_parallel") as sync,
+        patch.object(
+            DefaultBackend,
+            "_refresh_alt",
+            return_value={"skipped": True},
+        ) as alt,
+    ):
+        detail = backend.ingest(ctx)
+
+    sync.assert_not_called()
+    alt.assert_called_once()
+    assert detail["daily_sync_reused"] is True
+    assert detail["reused_task_id"] == 42
+    assert detail["ok"] == 2
+    assert messages[0] == "复用前置任务 #42，跳过全市场日线抓取"
+    assert messages[-1] == "另类数据刷新完成"
+
+
+def test_pipeline_ingest_partial_reuse_only_retries_failed_symbols(tmp_path):
+    from quant.data.ingestion.daily_sync import SyncSummary
+    from quant.pipeline.backend import DefaultBackend
+    from quant.pipeline.daily import PipelineContext, PipelineSettings
+
+    reused = {
+        "task_id": 42,
+        "partial": True,
+        "result": {
+            "written": 8,
+            "ok": 2,
+            "up_to_date": 1,
+            "empty": 0,
+            "failures": {"BAD.SZ": "error: timeout"},
+        },
+    }
+    messages = []
+    backend = DefaultBackend(
+        MagicMock(),
+        tmp_path,
+        PipelineSettings(alt_data=False),
+        daily_sync_reuse=reused,
+        on_ingest_progress=messages.append,
+    )
+    ctx = PipelineContext(trade_date=date(2026, 10, 30), data_snapshot_date=date(2026, 10, 30))
+
+    with (
+        patch.object(
+            DefaultBackend,
+            "_trading_symbols",
+            return_value=[MagicMock(symbol="600001.SH"), MagicMock(symbol="BAD.SZ")],
+        ),
+        patch.object(DefaultBackend, "_daily_expected_days", return_value={}),
+        patch(
+            "quant.pipeline.backend.sync_symbols_parallel",
+            return_value=SyncSummary(written=5, ok=1),
+        ) as sync,
+        patch.object(DefaultBackend, "_refresh_alt", return_value={"skipped": True}),
+    ):
+        detail = backend.ingest(ctx)
+
+    assert sync.call_args.args[1] == ["BAD.SZ"]
+    assert detail["daily_sync_reused"] is True
+    assert detail["daily_sync_partial_reuse"] is True
+    assert detail["written"] == 13
+    assert detail["ok"] == 3
+    assert detail["up_to_date"] == 1
+    assert detail["failed"] == 0
+    assert "仅补拉 1 只失败标的" in messages[0]
+
+
+def test_pipeline_default_wires_reuse_and_ingest_progress_to_task(tmp_path):
+    from types import SimpleNamespace
+
+    from quant.pipeline.service import PipelineRunService
+
+    tasks = MagicMock()
+    reused = {"task_id": 42, "result": {"written": 0, "ok": 0, "failures": {}}}
+    tasks.find_reusable_daily_ingest.return_value = reused
+    service = PipelineRunService(data_dir=tmp_path, task_service=tasks, connect_fn=MagicMock())
+    pipeline = MagicMock()
+    pipeline.run.return_value = SimpleNamespace(status="succeeded", steps=[], error=None)
+
+    with (
+        patch("quant.pipeline.service.DefaultBackend") as backend,
+        patch("quant.pipeline.service.DailyPipeline", return_value=pipeline),
+    ):
+        service._run_default(date(2026, 10, 30), "scheduled", 99, 30)
+
+    assert backend.call_args.args[2].fund_flow_backfill_days == 30
+    assert backend.call_args.kwargs["daily_sync_reuse"] == reused
+    progress = backend.call_args.kwargs["on_ingest_progress"]
+    progress("日线同步 100/5912")
+    tasks.progress.assert_any_call(99, 0, total=12, message="日线同步 100/5912")
+    on_step = pipeline.run.call_args.kwargs["on_step"]
+    on_step(1, 12, SimpleNamespace(name="ingest", status="succeeded", to_dict=lambda: {}))
+    tasks.progress.assert_any_call(99, 1, total=12, message="步骤 ingest：succeeded", detail={})
+
+
+def test_pipeline_default_wires_partial_reuse_alt_items_and_independent_branches(tmp_path):
+    from types import SimpleNamespace
+
+    from quant.pipeline.service import PipelineRunService
+
+    tasks = MagicMock()
+    tasks.find_reusable_daily_ingest.return_value = None
+    partial = {
+        "task_id": 42,
+        "root_task_id": 40,
+        "result": {
+            "written": 8,
+            "ok": 2,
+            "up_to_date": 0,
+            "empty": 0,
+            "failures": {"BAD.SZ": "timeout"},
+        },
+    }
+    tasks.find_partial_daily_ingest.return_value = partial
+    tasks.work_items.return_value = [
+        {"unit_key": "alt:fund_flow", "status": "succeeded"},
+        {"unit_key": "alt:margin", "status": "failed"},
+    ]
+    connections = [MagicMock(), MagicMock(), MagicMock()]
+    connect = MagicMock(side_effect=connections)
+    service = PipelineRunService(data_dir=tmp_path, task_service=tasks, connect_fn=connect)
+    pipeline = MagicMock()
+    pipeline.run.return_value = SimpleNamespace(status="succeeded", steps=[], error=None)
+
+    with (
+        patch("quant.pipeline.service.DefaultBackend") as backend,
+        patch("quant.pipeline.service.DailyPipeline", return_value=pipeline) as pipeline_type,
+    ):
+        service._run_default(date(2026, 10, 30), "scheduled", 99, 30)
+        factory = pipeline_type.call_args.kwargs["parallel_backend_factory"]
+        factory()
+        factory()
+
+    tasks.copy_successful_work_items.assert_called_once_with(99, 40)
+    first = backend.call_args_list[0]
+    assert first.kwargs["daily_sync_reuse"]["partial"] is True
+    assert first.kwargs["alt_completed_channels"] == {"fund_flow"}
+    assert backend.call_args_list[1].args[0] is connections[1]
+    assert backend.call_args_list[2].args[0] is connections[2]
+    assert connections[1] is not connections[2]
+
+    on_work_item = first.kwargs["on_alt_work_item"]
+    on_work_item("margin", "failed", None, "boom")
+    tasks.record_work_item.assert_called_once_with(
+        99, "alt:margin", "margin", "failed", row_count=None, error="boom"
+    )

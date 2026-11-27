@@ -1,4 +1,4 @@
-"""自选股存储（票 66）：幂等增删 + 备注。"""
+"""自选股多分组存储；同一股票可同时属于多个分组。"""
 
 from __future__ import annotations
 
@@ -8,23 +8,146 @@ from typing import Any
 
 from psycopg.connection import Connection
 
+DEFAULT_GROUP_NAME = "默认分组"
 
-def list_items(conn: Connection) -> list[dict[str, Any]]:
+
+def default_group_id(conn: Connection) -> int:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT w.symbol, s.name, s.board, w.note, w.created_at, w.updated_at
-            FROM watchlist_item w
-            JOIN stock s USING (symbol)
-            ORDER BY w.created_at, w.symbol
+            INSERT INTO watchlist_group (name, is_default) VALUES (%s, true)
+            ON CONFLICT (name) DO UPDATE SET is_default = true
+            RETURNING group_id
+            """,
+            (DEFAULT_GROUP_NAME,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        raise RuntimeError("默认自选分组初始化失败")
+    return int(row[0])
+
+
+def _group_id(conn: Connection, group_id: int | None) -> int:
+    if group_id is None:
+        return default_group_id(conn)
+    with conn.cursor() as cur:
+        cur.execute("SELECT group_id FROM watchlist_group WHERE group_id = %s", (group_id,))
+        row = cur.fetchone()
+    if row is None:
+        raise ValueError(f"自选分组不存在：{group_id}")
+    return int(group_id)
+
+
+def list_groups(conn: Connection) -> list[dict[str, Any]]:
+    default_group_id(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT g.group_id, g.name, g.is_default, g.created_at, count(w.symbol)
+            FROM watchlist_group g
+            LEFT JOIN watchlist_item w ON w.group_id = g.group_id
+            GROUP BY g.group_id, g.name, g.is_default, g.created_at
+            ORDER BY g.is_default DESC, g.created_at, g.group_id
             """
         )
         rows = cur.fetchall()
     return [
         {
-            "symbol": str(row[0]),
-            "name": str(row[1] or ""),
-            "board": row[2],
+            "group_id": int(row[0]),
+            "name": str(row[1]),
+            "is_default": bool(row[2]),
+            "created_at": _iso(row[3]),
+            "item_count": int(row[4]),
+        }
+        for row in rows
+    ]
+
+
+def create_group(conn: Connection, name: str) -> dict[str, Any]:
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("分组名称不能为空")
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO watchlist_group (name) VALUES (%s) RETURNING group_id, created_at",
+            (cleaned,),
+        )
+        row = cur.fetchone()
+    if row is None:
+        raise RuntimeError("自选分组创建失败")
+    return {
+        "group_id": int(row[0]),
+        "name": cleaned,
+        "is_default": False,
+        "created_at": _iso(row[1]),
+        "item_count": 0,
+    }
+
+
+def rename_group(conn: Connection, group_id: int, name: str) -> dict[str, Any]:
+    cleaned = name.strip()
+    if not cleaned:
+        raise ValueError("分组名称不能为空")
+    with conn.cursor() as cur:
+        cur.execute("SELECT is_default FROM watchlist_group WHERE group_id = %s", (group_id,))
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError(f"自选分组不存在：{group_id}")
+        if row[0]:
+            raise ValueError("默认分组不可重命名")
+        cur.execute(
+            "UPDATE watchlist_group SET name = %s WHERE group_id = %s",
+            (cleaned, group_id),
+        )
+    return next(item for item in list_groups(conn) if item["group_id"] == group_id)
+
+
+def delete_group(conn: Connection, group_id: int, action: str = "move") -> dict[str, Any]:
+    if action not in {"move", "remove"}:
+        raise ValueError("删除分组 action 仅支持 move/remove")
+    with conn.cursor() as cur:
+        cur.execute("SELECT is_default FROM watchlist_group WHERE group_id = %s", (group_id,))
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError(f"自选分组不存在：{group_id}")
+        if row[0]:
+            raise ValueError("默认分组不可删除")
+        moved = 0
+        if action == "move":
+            target = default_group_id(conn)
+            cur.execute(
+                """
+                INSERT INTO watchlist_item (group_id, symbol, note, created_at, updated_at)
+                SELECT %s, symbol, note, created_at, updated_at FROM watchlist_item
+                WHERE group_id = %s
+                ON CONFLICT (group_id, symbol) DO NOTHING
+                """,
+                (target, group_id),
+            )
+            moved = int(cur.rowcount)
+        cur.execute("DELETE FROM watchlist_group WHERE group_id = %s", (group_id,))
+    return {"group_id": int(group_id), "deleted": True, "action": action, "moved": moved}
+
+
+def membership(conn: Connection, symbol: str) -> list[dict[str, Any]]:
+    default_group_id(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT g.group_id, g.name, g.is_default, w.note, w.created_at, w.updated_at
+            FROM watchlist_group g
+            LEFT JOIN watchlist_item w ON w.group_id = g.group_id AND w.symbol = %s
+            ORDER BY g.is_default DESC, g.created_at, g.group_id
+            """,
+            (symbol,),
+        )
+        rows = cur.fetchall()
+    return [
+        {
+            "group_id": int(row[0]),
+            "name": str(row[1]),
+            "is_default": bool(row[2]),
+            "added": row[3] is not None or row[4] is not None,
             "note": row[3],
             "created_at": _iso(row[4]),
             "updated_at": _iso(row[5]),
@@ -33,64 +156,94 @@ def list_items(conn: Connection) -> list[dict[str, Any]]:
     ]
 
 
-def get_item(conn: Connection, symbol: str) -> dict[str, Any] | None:
+def list_items(conn: Connection, group_id: int | None = None) -> list[dict[str, Any]]:
+    resolved = _group_id(conn, group_id)
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT w.symbol, s.name, s.board, w.note, w.created_at, w.updated_at
+            SELECT w.symbol, s.name, s.board, w.note, w.created_at, w.updated_at,
+                   g.group_id, g.name
             FROM watchlist_item w
             JOIN stock s USING (symbol)
-            WHERE w.symbol = %s
+            JOIN watchlist_group g ON g.group_id = w.group_id
+            WHERE w.group_id = %s
+            ORDER BY w.created_at, w.symbol
             """,
-            (symbol,),
+            (resolved,),
         )
-        row = cur.fetchone()
-    if row is None:
-        return None
-    return {
-        "symbol": str(row[0]),
-        "name": str(row[1] or ""),
-        "board": row[2],
-        "note": row[3],
-        "created_at": _iso(row[4]),
-        "updated_at": _iso(row[5]),
-    }
+        rows = cur.fetchall()
+    return [_item(row) for row in rows]
 
 
-def add_item(conn: Connection, symbol: str, note: str | None = None) -> dict[str, Any]:
-    """添加或更新备注；`note=None` 保留旧备注，`note=""` 清空。返回 created 标记。"""
+def get_item(conn: Connection, symbol: str, group_id: int | None = None) -> dict[str, Any] | None:
+    resolved = _group_id(conn, group_id)
     with conn.cursor() as cur:
         cur.execute(
             """
-            INSERT INTO watchlist_item (symbol, note)
-            VALUES (%s, %s)
-            ON CONFLICT (symbol) DO UPDATE SET
-              note = CASE WHEN %s THEN EXCLUDED.note ELSE watchlist_item.note END,
-              updated_at = now()
-            RETURNING symbol, note, (xmax = 0) AS created
+            SELECT w.symbol, s.name, s.board, w.note, w.created_at, w.updated_at,
+                   g.group_id, g.name
+            FROM watchlist_item w
+            JOIN stock s USING (symbol)
+            JOIN watchlist_group g ON g.group_id = w.group_id
+            WHERE w.group_id = %s AND w.symbol = %s
             """,
-            (symbol, note, note is not None),
+            (resolved, symbol),
         )
         row = cur.fetchone()
-    item = get_item(conn, symbol) or {"symbol": symbol, "name": "", "board": None}
-    item["note"] = row[1]
-    item["created"] = bool(row[2])
+    return _item(row) if row is not None else None
+
+
+def add_item(
+    conn: Connection,
+    symbol: str,
+    note: str | None = None,
+    group_id: int | None = None,
+) -> dict[str, Any]:
+    """添加或更新备注；`note=None` 保留旧备注，`note=""` 清空。"""
+    resolved = _group_id(conn, group_id)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO watchlist_item (group_id, symbol, note)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (group_id, symbol) DO UPDATE SET
+              note = CASE WHEN %s THEN EXCLUDED.note ELSE watchlist_item.note END,
+              updated_at = now()
+            RETURNING note, (xmax = 0) AS created
+            """,
+            (resolved, symbol, note, note is not None),
+        )
+        row = cur.fetchone()
+    item = get_item(conn, symbol, resolved) or {"symbol": symbol, "name": "", "board": None}
+    item["note"] = row[0]
+    item["created"] = bool(row[1])
     return item
 
 
-def add_many(conn: Connection, symbols: Sequence[str]) -> dict[str, list[str]]:
-    """批量添加，保持输入顺序；已存在的进 existing，不覆盖备注。"""
+def add_many(
+    conn: Connection,
+    symbols: Sequence[str],
+    group_id: int | None = None,
+) -> dict[str, list[str]]:
+    """批量添加到指定分组，保持输入顺序且不覆盖备注。"""
+    resolved = _group_id(conn, group_id)
     ordered = list(dict.fromkeys(symbols))
     if not ordered:
         return {"added": [], "existing": []}
     with conn.cursor() as cur:
-        cur.execute("SELECT symbol FROM watchlist_item WHERE symbol = ANY(%s)", (ordered,))
+        cur.execute(
+            "SELECT symbol FROM watchlist_item WHERE group_id = %s AND symbol = ANY(%s)",
+            (resolved, ordered),
+        )
         existing = {str(row[0]) for row in cur.fetchall()}
         missing = [symbol for symbol in ordered if symbol not in existing]
         if missing:
             cur.executemany(
-                "INSERT INTO watchlist_item (symbol) VALUES (%s) ON CONFLICT (symbol) DO NOTHING",
-                [(symbol,) for symbol in missing],
+                """
+                INSERT INTO watchlist_item (group_id, symbol) VALUES (%s, %s)
+                ON CONFLICT (group_id, symbol) DO NOTHING
+                """,
+                [(resolved, symbol) for symbol in missing],
             )
     return {
         "added": [symbol for symbol in ordered if symbol not in existing],
@@ -98,14 +251,44 @@ def add_many(conn: Connection, symbols: Sequence[str]) -> dict[str, list[str]]:
     }
 
 
-def remove_item(conn: Connection, symbol: str) -> bool:
+def remove_item(conn: Connection, symbol: str, group_id: int | None = None) -> bool:
+    resolved = _group_id(conn, group_id)
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM watchlist_item WHERE symbol = %s RETURNING 1", (symbol,))
+        cur.execute(
+            "DELETE FROM watchlist_item WHERE group_id = %s AND symbol = %s RETURNING 1",
+            (resolved, symbol),
+        )
         return cur.fetchone() is not None
+
+
+def _item(row: Sequence[Any]) -> dict[str, Any]:
+    return {
+        "symbol": str(row[0]),
+        "name": str(row[1] or ""),
+        "board": row[2],
+        "note": row[3],
+        "created_at": _iso(row[4]),
+        "updated_at": _iso(row[5]),
+        "group_id": int(row[6]),
+        "group_name": str(row[7]),
+    }
 
 
 def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
-__all__ = ["add_item", "add_many", "get_item", "list_items", "remove_item"]
+__all__ = [
+    "DEFAULT_GROUP_NAME",
+    "add_item",
+    "add_many",
+    "create_group",
+    "default_group_id",
+    "delete_group",
+    "get_item",
+    "list_groups",
+    "list_items",
+    "membership",
+    "remove_item",
+    "rename_group",
+]

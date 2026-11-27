@@ -10,15 +10,13 @@ from quant.core.logger import logger, setup_logger
 from quant.data.calendar import store_calendar, union_calendar
 from quant.data.ingestion import akshare_adapter, baostock_adapter
 
-BAOSTOCK_START = "2006-01-01"  # 需覆盖 2007-01-01 的 pretrade_date
-BAOSTOCK_END = "2027-12-31"
-
 
 def main() -> int:
     setup_logger()
-    ak_dates = akshare_adapter.fetch_trade_calendar()
+    adapter = akshare_adapter.AkShareAdapter()
+    ak_dates = adapter.fetch_calendar()["trade_date"].tolist()
     logger.info("akshare 交易日 {} 天（{} ~ {}）", len(ak_dates), ak_dates[0], ak_dates[-1])
-    bao_df = baostock_adapter.fetch_trade_calendar(BAOSTOCK_START, BAOSTOCK_END)
+    bao_df = baostock_adapter.fetch_calendar()
     logger.info("baostock 日历格 {} 行", len(bao_df))
     cal = union_calendar(ak_dates, bao_df)
     with get_conn() as conn:

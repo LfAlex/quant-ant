@@ -26,8 +26,10 @@ from quant.data.ingestion.base import (
 )
 from quant.data.ingestion.events_parse import parse_baostock_events
 from quant.data.ingestion.financial_parse import parse_baostock_financials
+from quant.data.minute_store import MINUTE_COLUMNS, empty_minute_frame
 
 _BAOSTOCK_FIELDS = "date,code,open,high,low,close,volume,amount,turn,pctChg,tradestatus,isST"
+_BAOSTOCK_MINUTE_FIELDS = "date,time,code,open,high,low,close,volume,amount"
 
 # 访问过快被封禁：与瞬时故障不同，重试只会延长封禁，必须让调用方立刻看见。
 _BLACKLIST_CODE = "10001011"
@@ -117,6 +119,29 @@ def _normalize_daily(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
     ]
 
 
+def _normalize_minutes(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """标准化 baostock 分钟线；volume 保持源侧原始单位「股」。"""
+    if df.empty:
+        return empty_minute_frame()
+    out = df.copy()
+    # time 格式为 YYYYMMDDHHMMSSmmm；分钟 K 线只需秒级精度。
+    out["datetime"] = pd.to_datetime(
+        out["time"].astype(str).str[:14], format="%Y%m%d%H%M%S", errors="coerce"
+    )
+    out["symbol"] = symbol
+    for column in ("open", "high", "low", "close", "volume", "amount"):
+        out[column] = pd.to_numeric(out[column], errors="coerce").astype(  # type: ignore[union-attr]
+            "float64"
+        )
+    out = out.loc[:, MINUTE_COLUMNS]
+    out = out[out["datetime"].notna() & out["close"].notna()]
+    return (
+        out.sort_values("datetime")
+        .drop_duplicates(subset="datetime", keep="last")
+        .reset_index(drop=True)
+    )
+
+
 class BaostockAdapter:
     """baostock 补源：单连接限流 + 指数退避重试。
 
@@ -188,6 +213,28 @@ class BaostockAdapter:
 
     def fetch_daily(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         return self._fetch_daily_k(symbol, start, end, adjustflag="3")
+
+    def fetch_minutes(
+        self, symbol: str, start: date, end: date, *, frequency: str = "5"
+    ) -> pd.DataFrame:
+        """按日期拉取不复权历史分钟线，当前仅开放 baostock 支持的 5 分钟周期。"""
+        if frequency != "5":
+            raise ValueError(f"baostock 历史分钟线仅支持 frequency='5'，收到 {frequency!r}")
+        rs = self._query_result(
+            bs.query_history_k_data_plus,
+            code=_to_baostock_symbol(symbol),
+            fields=_BAOSTOCK_MINUTE_FIELDS,
+            start_date=start.strftime("%Y-%m-%d"),
+            end_date=end.strftime("%Y-%m-%d"),
+            frequency=frequency,
+            adjustflag="3",
+        )
+        if rs.error_code != "0":
+            raise self._error("5分钟线查询", rs.error_code, rs.error_msg)
+        rows = []
+        while rs.next():
+            rows.append(rs.get_row_data())
+        return _normalize_minutes(pd.DataFrame(rows, columns=pd.Index(rs.fields)), symbol)
 
     def fetch_daily_adjusted(
         self,

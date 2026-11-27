@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -221,6 +222,47 @@ def test_single_day_full_run_outputs_board(tmp_path):
     assert result.to_dict()["signal_counts"] == {"1": 2, "2": 0}
 
 
+def test_news_and_hit_tracking_run_in_parallel_with_independent_backends(tmp_path):
+    barrier = threading.Barrier(2)
+    branches: list[FakeBackend] = []
+
+    class ParallelBackend(FakeBackend):
+        def __init__(self) -> None:
+            super().__init__(tmp_path / "parallel")
+            self.closed = False
+
+        def news(self, ctx):
+            barrier.wait(timeout=2)
+            return super().news(ctx)
+
+        def hit_tracking(self, ctx):
+            barrier.wait(timeout=2)
+            return super().hit_tracking(ctx)
+
+        def close(self):
+            self.closed = True
+
+    def factory() -> FakeBackend:
+        branch = ParallelBackend()
+        branches.append(branch)
+        return branch
+
+    store = InMemoryRunStore(FileEventLogger(tmp_path / "logs"))
+    pipeline = DailyPipeline(
+        FakeBackend(tmp_path / "out"),
+        PipelineSettings(),
+        run_store=store,
+        parallel_backend_factory=factory,
+    )
+    result = pipeline.run(T0)
+
+    assert result.ok
+    assert [step.name for step in result.steps] == list(STEP_NAMES)
+    assert len(branches) == 2
+    assert all(branch.closed for branch in branches)
+    assert {call for branch in branches for call in branch.calls} == {"news", "hit_tracking"}
+
+
 # ---- 验收 2：同日重跑两次结果一致（幂等） ----
 
 
@@ -309,6 +351,18 @@ def test_ingest_failure_aborts_and_skips_rest(tmp_path):
     assert len(notifier.messages) == 1
     assert "failed" in notifier.messages[0][1]
     assert store.runs[(T0, T0)]["status"] == "failed"
+
+
+def test_cancel_inside_step_does_not_retry_or_report_failure(tmp_path):
+    backend = FakeBackend(tmp_path / "out", fail={"ingest": -1})
+    pipeline, _, _ = build(tmp_path, backend, settings=PipelineSettings(max_retries=3))
+
+    result = pipeline.run(T0, should_cancel=lambda: backend.attempts["ingest"] > 0)
+
+    assert result.status == "cancelled"
+    assert backend.attempts["ingest"] == 1
+    assert result.steps[0].status == "skipped"
+    assert all(step.status == "skipped" for step in result.steps)
 
 
 def test_signals_failure_degrades_to_empty_board(tmp_path):
@@ -525,12 +579,20 @@ def test_postgres_run_store_upsert_and_finish():
     assert run_id == 7
     sql = cursor.execute.call_args_list[0].args[0]
     assert "ON CONFLICT (trade_date, data_snapshot_date) DO UPDATE" in sql
+    conn.commit.assert_called_once_with()
     logger.log.assert_called()
 
     ctx = PipelineContext(trade_date=T0, data_snapshot_date=T0)
     ctx.strategy_names = {1: "alpha"}
     ctx.signals = {1: [signal("600000.SH", 1)]}
     result = pipeline_result(run_id, ctx)
+    cursor.reset_mock()
+    store.record_step(run_id, result.steps[0])
+    sql, params = cursor.execute.call_args.args
+    assert "steps = COALESCE(steps" in sql
+    assert params[1] == run_id
+    assert conn.commit.call_count == 2
+
     cursor.reset_mock()
     store.finish(result)
 

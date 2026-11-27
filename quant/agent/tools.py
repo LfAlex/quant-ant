@@ -20,6 +20,7 @@ from psycopg.connection import Connection
 
 from quant.backtest.hit_tracking import hit_rate_summary
 from quant.core.jsonutil import jsonable
+from quant.data.calendar import latest_trade_date
 from quant.data.news.base import SHANGHAI
 from quant.data.news.store import load_news
 from quant.factor.storage import load_factor_values
@@ -261,7 +262,7 @@ def get_factor_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     symbol = str(args.get("symbol") or "")
     factor = str(args.get("factor_id") or "")
     days = max(1, min(int(args.get("days") or 5), 60))
-    end = _as_date(args.get("end")) or date.today()
+    end = _as_date(args.get("end")) or latest_trade_date(ctx.conn)
     if not symbol or not factor:
         return ToolResult({"error": "symbol/factor_id 缺失"}, [])
     frame = load_factor_values(
@@ -341,7 +342,7 @@ def get_news(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 def get_hit_stats(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     strategy_id = int(args.get("strategy_id"))
     days = max(1, min(int(args.get("days") or 30), 365))
-    end = _as_date(args.get("end")) or date.today()
+    end = _as_date(args.get("end")) or latest_trade_date(ctx.conn)
     frame = hit_rate_summary(
         ctx.data_dir,
         strategy_id=strategy_id,

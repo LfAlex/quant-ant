@@ -15,23 +15,17 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.logger import logger
+from quant.data.calendar import latest_trade_date
 from quant.data.news.base import SHANGHAI
 from quant.data.store import read_daily
-from quant.watchlist.store import list_items
+from quant.watchlist.store import default_group_id, list_items
 
 NEWS_WINDOW_DAYS = 7
 MAX_ITEMS = 200
 
 
-def latest_open_date(conn: Connection, today: date | None = None) -> date | None:
-    day = today or date.today()
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT max(cal_date) FROM trade_calendar WHERE is_open AND cal_date <= %s",
-            (day,),
-        )
-        row = cur.fetchone()
-    return row[0] if row and row[0] is not None else None
+def latest_open_date(conn: Connection, today: date | None = None) -> date:
+    return latest_trade_date(conn, today)
 
 
 def build_watchlist(
@@ -41,11 +35,18 @@ def build_watchlist(
     *,
     max_items: int = MAX_ITEMS,
     news_days: int = NEWS_WINDOW_DAYS,
+    group_id: int | None = None,
 ) -> dict[str, Any]:
-    items = list_items(conn)[: max(0, int(max_items))]
-    as_of = trade_date or latest_open_date(conn) or date.today()
+    resolved_group = default_group_id(conn) if group_id is None else int(group_id)
+    items = list_items(conn, resolved_group)[: max(0, int(max_items))]
+    as_of = trade_date if trade_date is not None else latest_open_date(conn)
     if not items:
-        return {"as_of": as_of.isoformat(), "items": [], "missing": []}
+        return {
+            "as_of": as_of.isoformat(),
+            "items": [],
+            "missing": [],
+            **({"group_id": resolved_group} if group_id is not None else {}),
+        }
 
     symbols = [item["symbol"] for item in items]
     quotes = _quotes(Path(data_dir), symbols, as_of)
@@ -87,7 +88,12 @@ def build_watchlist(
         missing.append("news")
     if not llm:
         missing.append("llm")
-    return {"as_of": as_of.isoformat(), "items": enriched, "missing": missing}
+    return {
+        "as_of": as_of.isoformat(),
+        "items": enriched,
+        "missing": missing,
+        **({"group_id": resolved_group} if group_id is not None else {}),
+    }
 
 
 def _quotes(data_dir: Path, symbols: list[str], as_of: date) -> dict[str, dict[str, float | None]]:

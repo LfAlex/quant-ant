@@ -74,6 +74,27 @@ def read_daily(data_dir: Path, symbol: str) -> pd.DataFrame | None:
     return pd.concat(frames, ignore_index=True).sort_values("date").reset_index(drop=True)
 
 
+def read_daily_range(
+    data_dir: Path,
+    symbol: str,
+    start: date,
+    end: date,
+) -> pd.DataFrame | None:
+    """只读取与窗口相交的年分区，并返回窗口内的日线。"""
+    if start > end:
+        raise ValueError("start 不能晚于 end")
+    frames = []
+    for year in range(start.year, end.year + 1):
+        path = _daily_path(data_dir, year, symbol)
+        if path.exists():
+            frames.append(pd.read_parquet(path))
+    if not frames:
+        return None
+    daily = pd.concat(frames, ignore_index=True)
+    days = pd.to_datetime(daily["date"], errors="coerce").dt.date
+    return daily.loc[(days >= start) & (days <= end)].sort_values("date").reset_index(drop=True)
+
+
 def last_close_before(
     data_dir: Path | str,
     symbol: str,

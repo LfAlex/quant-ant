@@ -1,0 +1,659 @@
+"""增量日线同步：单票与全市场并行共用同一套双源编排 + upsert 逻辑。
+
+并行路径每 worker 独立持有 SourceOrchestrator：baostock 登录态按进程隔离，
+切换日志写各自的 pid 子目录，避免多进程追加写竞争。
+"""
+
+from __future__ import annotations
+
+import multiprocessing as mp
+import os
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from quant.core.logger import logger
+from quant.data.ingestion.orchestrator import SourceOrchestrator
+from quant.data.store import read_daily, read_daily_range, store_daily
+
+OVERLAP_DAYS = 7
+
+_worker_orchestrator: SourceOrchestrator | None = None
+_worker_data_dir = Path("data")
+
+
+def _init_worker(data_dir: str, log_dir: str) -> None:
+    """Worker 初始化：独立适配器 + 独立切换日志目录。"""
+    global _worker_data_dir, _worker_orchestrator
+    _worker_orchestrator = SourceOrchestrator(log_dir=Path(log_dir) / f"switches-pid{os.getpid()}")
+    _worker_data_dir = Path(data_dir)
+
+
+def _sync_classified(
+    symbol: str,
+    start: date,
+    end: date,
+    data_dir: Path,
+    orchestrator: SourceOrchestrator,
+    expected_days: set[date] | None = None,
+) -> tuple[str, int, str]:
+    """同步单票并分类：ok / up-to-date / empty / error。"""
+    try:
+        if expected_days is not None:
+            return sync_symbol_exact(orchestrator, data_dir, symbol, start, end, expected_days)
+        existing = read_daily(data_dir, symbol)
+        up_to_date = (
+            existing is not None
+            and not existing.empty
+            and max(start, existing["date"].max()) >= end
+        )
+        written = sync_symbol(orchestrator, data_dir, symbol, start, end)
+        if written == 0:
+            return symbol, 0, "up-to-date" if up_to_date else "empty"
+        return symbol, written, "ok"
+    except Exception as exc:  # noqa: BLE001 - 单票失败不能带走全市场
+        return symbol, 0, f"error: {type(exc).__name__}: {exc}"
+
+
+def _pool_sync(args: tuple[str, date, date, str, set[date] | None]) -> tuple[str, int, str]:
+    symbol, start, end, data_dir_str, expected_days = args
+    if _worker_orchestrator is None:
+        raise RuntimeError("worker 未初始化：SourceOrchestrator 缺失")
+    return _sync_classified(
+        symbol, start, end, Path(data_dir_str), _worker_orchestrator, expected_days
+    )
+
+
+@dataclass
+class SyncSummary:
+    """一批标的的同步结果。"""
+
+    written: int = 0
+    ok: int = 0
+    up_to_date: int = 0
+    empty: int = 0
+    failures: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def attempted(self) -> int:
+        return self.ok + self.up_to_date + self.empty + len(self.failures)
+
+    def status_text(self) -> str:
+        return (
+            f"成功 {self.ok} / 已最新 {self.up_to_date} / 空数据 {self.empty} / "
+            f"失败 {len(self.failures)}（落库 {self.written} 行）"
+        )
+
+    def consume(self, symbol: str, written: int, status: str) -> None:
+        if status == "ok":
+            self.ok += 1
+            self.written += written
+        elif status == "up-to-date":
+            self.up_to_date += 1
+        elif status == "empty":
+            self.empty += 1
+        else:
+            self.failures[symbol] = status
+
+
+def sync_symbols_parallel(
+    data_dir: Path,
+    symbols: Sequence[str],
+    start: date,
+    end: date,
+    *,
+    workers: int = 1,
+    log_dir: Path = Path("logs"),
+    orchestrator: SourceOrchestrator | None = None,
+    progress_every: int = 1000,
+    on_progress: Callable[[int, int, SyncSummary], None] | None = None,
+    expected_by_symbol: Mapping[str, set[date]] | None = None,
+) -> SyncSummary:
+    """同步一批标的；传入预期交易日后只回补缺口，workers > 1 时复用进程池。
+
+    注入的 orchestrator 供串行路径测试使用，本批结束后会被关闭。
+    """
+    summary = SyncSummary()
+    total = len(symbols)
+    if on_progress is not None:
+        on_progress(0, total, summary)
+    if workers <= 1 or total <= 1:
+        orch = orchestrator or SourceOrchestrator(log_dir=log_dir)
+        try:
+            for index, symbol in enumerate(symbols, start=1):
+                expected_days = (
+                    expected_by_symbol.get(symbol, set())
+                    if expected_by_symbol is not None
+                    else None
+                )
+                item = _sync_classified(symbol, start, end, data_dir, orch, expected_days)
+                summary.consume(*item)
+                if item[2].startswith("error"):
+                    logger.error("{} 日线同步失败：{}", item[0], item[2])
+                if progress_every and index % progress_every == 0:
+                    logger.info("  日线同步进度 {}/{}", index, total)
+                if on_progress is not None and (
+                    index == total or (progress_every and index % progress_every == 0)
+                ):
+                    on_progress(index, total, summary)
+        finally:
+            orch.close()
+        return summary
+
+    tasks = [
+        (
+            symbol,
+            start,
+            end,
+            str(data_dir),
+            expected_by_symbol.get(symbol, set()) if expected_by_symbol is not None else None,
+        )
+        for symbol in symbols
+    ]
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(
+        processes=workers,
+        initializer=_init_worker,
+        initargs=(str(data_dir), str(log_dir)),
+    ) as pool:
+        for index, item in enumerate(pool.imap_unordered(_pool_sync, tasks), start=1):
+            summary.consume(*item)
+            if item[2].startswith("error"):
+                logger.error("{} 日线同步失败：{}", item[0], item[2])
+            if progress_every and index % progress_every == 0:
+                logger.info("  日线同步进度 {}/{}", index, total)
+            if on_progress is not None and (
+                index == total or (progress_every and index % progress_every == 0)
+            ):
+                on_progress(index, total, summary)
+    return summary
+
+
+def _read_covered_days(
+    data_dir: Path,
+    symbol: str,
+    start: date,
+    end: date,
+) -> set[date]:
+    existing = read_daily_range(data_dir, symbol, start, end)
+    if existing is None or existing.empty:
+        return set()
+    return set(pd.to_datetime(existing["date"], errors="coerce").dt.date)
+
+
+def _exact_details(
+    start: date,
+    end: date,
+    expected_days: set[date],
+    missing: set[date],
+    written: int,
+    remaining: set[date],
+) -> dict[str, int | str]:
+    return {
+        "window_start": start.isoformat(),
+        "window_end": end.isoformat(),
+        "expected_days": len(expected_days),
+        "missing_days": len(missing),
+        "written": written,
+        "remaining_days": len(remaining),
+    }
+
+
+def _missing_day_segments(expected_days: set[date], missing: set[date]) -> list[set[date]]:
+    """把缺口按相邻开市日分组，一次请求只覆盖同一连续缺失段。"""
+    segments: list[set[date]] = []
+    current: set[date] = set()
+    for day in sorted(expected_days):
+        if day in missing:
+            current.add(day)
+        elif current:
+            segments.append(current)
+            current = set()
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _sync_missing_days(
+    orchestrator: SourceOrchestrator,
+    data_dir: Path,
+    symbol: str,
+    start: date,
+    end: date,
+    expected_days: set[date],
+    missing: set[date] | None = None,
+) -> int:
+    """只抓取缺失开市日；分散缺口分段请求，合并后仅写一次 Parquet。"""
+    if missing is None:
+        missing = expected_days - _read_covered_days(data_dir, symbol, start, end)
+    frames: list[pd.DataFrame] = []
+    sources: set[str] = set()
+    for segment in _missing_day_segments(expected_days, missing):
+        segment_start, segment_end = min(segment), max(segment)
+        frame, source = orchestrator.fetch_daily(
+            symbol, segment_start, segment_end, expected_days=segment
+        )
+        if frame.empty:
+            continue
+        dates = pd.to_datetime(frame["date"], errors="coerce").dt.date
+        selected = frame.loc[dates.isin(segment)]
+        if not selected.empty:
+            frames.append(selected)
+            sources.add(source)
+    if not frames:
+        return 0
+    merged = pd.concat(frames, ignore_index=True)
+    total = store_daily(data_dir, symbol, merged)
+    logger.info(
+        "{} 缺口回补 {} 段/{} 个交易日，落库 {} 行，来源 {}",
+        symbol,
+        len(frames),
+        len(missing),
+        total,
+        "+".join(sorted(sources)),
+    )
+    return total
+
+
+def sync_symbol_exact(
+    orchestrator: SourceOrchestrator,
+    data_dir: Path,
+    symbol: str,
+    start: date,
+    end: date,
+    expected_days: set[date],
+    details: dict[str, int | str] | None = None,
+) -> tuple[str, int, str]:
+    """按预期开市日检查单票；仅回补缺失日期并复核。"""
+    missing = set(expected_days)
+    remaining = set(expected_days)
+    written = 0
+    try:
+        covered = _read_covered_days(data_dir, symbol, start, end)
+        missing = expected_days - covered
+        if missing:
+            written = _sync_missing_days(
+                orchestrator, data_dir, symbol, start, end, expected_days, missing
+            )
+            covered = _read_covered_days(data_dir, symbol, start, end)
+        remaining = expected_days - covered
+        logger.info(
+            "{} 日线精确检查：窗口 {} ~ {}，预期 {}，缺口 {}，补拉 {} 行，剩余缺口 {}",
+            symbol,
+            start,
+            end,
+            len(expected_days),
+            len(missing),
+            written,
+            len(remaining),
+        )
+        if details is not None:
+            details.update(_exact_details(start, end, expected_days, missing, written, remaining))
+        if remaining:
+            days = ", ".join(day.isoformat() for day in sorted(remaining))
+            return symbol, written, f"error: 回补后仍缺失 {len(remaining)} 个交易日：{days}"
+        return symbol, written, "ok" if missing else "up-to-date"
+    except Exception as exc:  # noqa: BLE001 - 单票失败不能阻断其它工作单元
+        if details is not None:
+            details.update(_exact_details(start, end, expected_days, missing, written, remaining))
+        logger.error(
+            "{} 日线精确检查失败：窗口 {} ~ {}，预期 {}，缺口 {}，补拉 {} 行，剩余缺口 {}，{}: {}",
+            symbol,
+            start,
+            end,
+            len(expected_days),
+            len(missing),
+            written,
+            len(remaining),
+            type(exc).__name__,
+            exc,
+        )
+        return symbol, 0, f"error: {type(exc).__name__}: {exc}"
+
+
+class ExactSyncCancelled(Exception):
+    """任务取消时停止派发并回收精确同步子进程。"""
+
+
+@dataclass
+class _ExactJob:
+    symbol: str
+    start: date
+    end: date
+    expected_days: set[date]
+    missing: set[date]
+    slot: int
+    process: mp.Process
+    connection: Any
+    deadline: float
+
+
+def _exact_fetch_worker(
+    data_dir: str,
+    log_dir: str,
+    symbol: str,
+    start: date,
+    end: date,
+    expected_days: set[date],
+    connection: Any,
+    *,
+    orchestrator: SourceOrchestrator | None = None,
+    close_connection: bool = True,
+) -> None:
+    owns_orchestrator = orchestrator is None
+    orchestrator = orchestrator or SourceOrchestrator(
+        log_dir=Path(log_dir) / f"switches-pid{os.getpid()}"
+    )
+    payload: tuple[str, int, str | None]
+    try:
+        written = _sync_missing_days(
+            orchestrator, Path(data_dir), symbol, start, end, expected_days
+        )
+        payload = ("ok", written, None)
+    except Exception as exc:  # noqa: BLE001 - 把单票双源失败回传父进程
+        payload = ("error", 0, f"{type(exc).__name__}: {exc}")
+    finally:
+        if owns_orchestrator:
+            orchestrator.close()
+    try:
+        connection.send(payload)
+    finally:
+        if close_connection:
+            connection.close()
+
+
+@dataclass
+class _ExactWorker:
+    process: mp.Process
+    connection: Any
+
+
+def _exact_persistent_worker(
+    data_dir: str,
+    log_dir: str,
+    connection: Any,
+    worker_target: Callable[..., None],
+) -> None:
+    """长期存活的单槽 worker；单票异常回传后继续，硬卡死由父进程替换。"""
+    orchestrator = SourceOrchestrator(log_dir=Path(log_dir) / f"switches-pid{os.getpid()}")
+    try:
+        while True:
+            try:
+                job = connection.recv()
+            except EOFError:
+                break
+            if job is None:
+                break
+            symbol, start, end, expected_days = job
+            worker_target(
+                data_dir,
+                log_dir,
+                symbol,
+                start,
+                end,
+                expected_days,
+                connection,
+                orchestrator=orchestrator,
+                close_connection=False,
+            )
+    finally:
+        orchestrator.close()
+        connection.close()
+
+
+def _start_exact_worker(
+    ctx: Any,
+    data_dir: Path,
+    log_dir: Path,
+    slot: int,
+    worker_target: Callable[..., None],
+) -> _ExactWorker:
+    parent_connection, child_connection = ctx.Pipe(duplex=True)
+    process = ctx.Process(
+        target=_exact_persistent_worker,
+        args=(str(data_dir), str(log_dir), child_connection, worker_target),
+        name=f"daily-exact-worker-{slot}",
+        daemon=True,
+    )
+    try:
+        process.start()
+    except Exception:
+        parent_connection.close()
+        child_connection.close()
+        raise
+    child_connection.close()
+    return _ExactWorker(process=process, connection=parent_connection)
+
+
+def _stop_exact_worker(worker: _ExactWorker, *, graceful: bool = False) -> None:
+    if graceful and worker.process.is_alive():
+        try:
+            worker.connection.send(None)
+            worker.process.join(timeout=2)
+        except (BrokenPipeError, EOFError, OSError, ValueError):
+            pass
+    if worker.process.is_alive():
+        worker.process.terminate()
+        worker.process.join(timeout=1)
+    if worker.process.is_alive():
+        worker.process.kill()
+        worker.process.join(timeout=1)
+    worker.connection.close()
+
+
+def _finish_exact_job(
+    data_dir: Path,
+    job: _ExactJob,
+    outcome: str,
+    written: int,
+    error: str | None,
+) -> tuple[tuple[str, int, str], dict[str, int | str]]:
+    try:
+        covered = _read_covered_days(data_dir, job.symbol, job.start, job.end)
+        remaining = job.expected_days - covered
+    except Exception as exc:  # noqa: BLE001 - 本地复核失败只归类当前票
+        remaining = job.missing
+        outcome, written = "error", 0
+        error = f"{type(exc).__name__}: {exc}"
+    details = _exact_details(job.start, job.end, job.expected_days, job.missing, written, remaining)
+    if outcome == "error":
+        return (job.symbol, written, f"error: {error}"), details
+    if remaining:
+        days = ", ".join(day.isoformat() for day in sorted(remaining))
+        status = f"error: 回补后仍缺失 {len(remaining)} 个交易日：{days}"
+        return (job.symbol, written, status), details
+    return (job.symbol, written, "ok"), details
+
+
+def iter_symbols_exact_parallel(
+    data_dir: Path,
+    symbols: Sequence[str],
+    start: date,
+    end: date,
+    expected_by_symbol: Mapping[str, set[date]],
+    *,
+    end_by_symbol: Mapping[str, date] | None = None,
+    workers: int = 2,
+    symbol_timeout_seconds: int = 120,
+    log_dir: Path = Path("logs"),
+    should_cancel: Callable[[], bool] | None = None,
+    on_start: Callable[[str], None] | None = None,
+    _worker_target: Callable[..., None] | None = None,
+) -> Iterator[tuple[tuple[str, int, str], dict[str, int | str]]]:
+    """有界执行精确补偿；缺口票复用可硬终止、可替换的持久 spawn worker。"""
+    if workers < 1 or workers > 4:
+        raise ValueError("workers 必须在 1～4 之间")
+    if symbol_timeout_seconds <= 0:
+        raise ValueError("symbol_timeout_seconds 必须大于 0")
+    active: dict[str, _ExactJob] = {}
+    worker_pool: list[_ExactWorker | None] = [None] * workers
+    ctx = mp.get_context("spawn")
+    symbol_list = list(symbols)
+    next_index = 0
+    completed = False
+
+    def cancelled() -> bool:
+        return should_cancel is not None and should_cancel()
+
+    try:
+        while next_index < len(symbol_list) or active:
+            if cancelled():
+                raise ExactSyncCancelled
+            while next_index < len(symbol_list) and len(active) < workers:
+                symbol = symbol_list[next_index]
+                next_index += 1
+                if on_start is not None:
+                    on_start(symbol)
+                symbol_end = end_by_symbol.get(symbol, end) if end_by_symbol else end
+                expected_days = set(expected_by_symbol[symbol])
+                try:
+                    covered = _read_covered_days(data_dir, symbol, start, symbol_end)
+                except Exception as exc:  # noqa: BLE001 - 本地读取失败不阻断其它票
+                    missing = set(expected_days)
+                    details = _exact_details(start, symbol_end, expected_days, missing, 0, missing)
+                    yield (symbol, 0, f"error: {type(exc).__name__}: {exc}"), details
+                    continue
+                missing = expected_days - covered
+                if not missing:
+                    details = _exact_details(start, symbol_end, expected_days, missing, 0, set())
+                    yield (symbol, 0, "up-to-date"), details
+                    continue
+
+                active_slots = {job.slot for job in active.values()}
+                slot = next(index for index in range(workers) if index not in active_slots)
+                worker = worker_pool[slot]
+                if worker is not None and not worker.process.is_alive():
+                    _stop_exact_worker(worker)
+                    worker_pool[slot] = None
+                    worker = None
+                if worker is None:
+                    try:
+                        worker = _start_exact_worker(
+                            ctx, data_dir, log_dir, slot, _worker_target or _exact_fetch_worker
+                        )
+                        worker_pool[slot] = worker
+                    except Exception as exc:  # noqa: BLE001 - 启动失败只归类当前票
+                        details = _exact_details(
+                            start, symbol_end, expected_days, missing, 0, missing
+                        )
+                        yield (symbol, 0, f"error: {type(exc).__name__}: {exc}"), details
+                        continue
+                try:
+                    worker.connection.send((symbol, start, symbol_end, expected_days))
+                except (BrokenPipeError, EOFError, OSError, ValueError) as exc:
+                    _stop_exact_worker(worker)
+                    worker_pool[slot] = None
+                    details = _exact_details(start, symbol_end, expected_days, missing, 0, missing)
+                    yield (symbol, 0, f"error: {type(exc).__name__}: {exc}"), details
+                    continue
+                active[symbol] = _ExactJob(
+                    symbol=symbol,
+                    start=start,
+                    end=symbol_end,
+                    expected_days=expected_days,
+                    missing=missing,
+                    slot=slot,
+                    process=worker.process,
+                    connection=worker.connection,
+                    deadline=time.monotonic() + symbol_timeout_seconds,
+                )
+
+            if not active:
+                continue
+            progressed = False
+            for symbol, job in list(active.items()):
+                outcome = "ok"
+                written = 0
+                error = None
+                finished = False
+                broken = False
+                if job.connection.poll():
+                    try:
+                        outcome, written, error = job.connection.recv()
+                        broken = not job.process.is_alive()
+                    except (EOFError, OSError, ValueError) as exc:
+                        outcome = "error"
+                        broken = True
+                        if isinstance(exc, EOFError) and not job.process.is_alive():
+                            error = (
+                                f"RuntimeError: 抓取进程异常退出（exitcode={job.process.exitcode}）"
+                            )
+                        else:
+                            error = f"{type(exc).__name__}: {exc}"
+                    finished = True
+                elif not job.process.is_alive():
+                    broken = True
+                    if job.connection.poll(0.05):
+                        try:
+                            outcome, written, error = job.connection.recv()
+                        except (EOFError, OSError, ValueError) as exc:
+                            outcome, error = "error", f"{type(exc).__name__}: {exc}"
+                    else:
+                        outcome = "error"
+                        error = f"RuntimeError: 抓取进程异常退出（exitcode={job.process.exitcode}）"
+                    finished = True
+                elif time.monotonic() >= job.deadline:
+                    outcome = "error"
+                    error = f"TimeoutError: 单票抓取超过 {symbol_timeout_seconds} 秒"
+                    finished = True
+                    broken = True
+                if not finished:
+                    continue
+                if broken:
+                    worker = worker_pool[job.slot]
+                    if worker is not None:
+                        _stop_exact_worker(worker)
+                        worker_pool[job.slot] = None
+                del active[symbol]
+                progressed = True
+                yield _finish_exact_job(data_dir, job, outcome, int(written), error)
+            if active and not progressed:
+                time.sleep(0.05)
+        completed = True
+    finally:
+        for worker in worker_pool:
+            if worker is not None:
+                _stop_exact_worker(worker, graceful=completed)
+
+
+def sync_symbol(
+    orchestrator: SourceOrchestrator,
+    data_dir: Path,
+    symbol: str,
+    start: date,
+    end: date,
+    *,
+    overlap_days: int = OVERLAP_DAYS,
+    force: bool = False,
+    expected_days: set[date] | None = None,
+) -> int:
+    """增量拉取一只股票并落库；force 时绕过本地最大日期检查。"""
+    existing = None if force else read_daily(data_dir, symbol)
+    if existing is not None and not existing.empty:
+        last = existing["date"].max()
+        fetch_from = max(start, last - timedelta(days=overlap_days))
+        if fetch_from >= end:
+            return 0
+    else:
+        fetch_from = start
+    if expected_days is None:
+        df, source = orchestrator.fetch_daily(symbol, fetch_from, end)
+    else:
+        df, source = orchestrator.fetch_daily(symbol, fetch_from, end, expected_days=expected_days)
+    if df.empty:
+        return 0
+    total = store_daily(data_dir, symbol, df)
+    logger.info(
+        "{} 落库 {} 行（{} ~ {}）来源 {}",
+        symbol,
+        total,
+        df["date"].min(),
+        df["date"].max(),
+        source,
+    )
+    return total

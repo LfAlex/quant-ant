@@ -2,11 +2,75 @@
 
 from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from psycopg.connection import Connection
+from psycopg.errors import UndefinedTable
 
 CAL_COLUMNS = pd.Index(["cal_date", "is_open"])
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def latest_trade_date(conn: Connection, on_or_before: date | None = None) -> date:
+    """返回参考日（默认上海当天）当日或之前最近的开市日。"""
+    reference = on_or_before or datetime.now(_SHANGHAI).date()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT max(cal_date) FROM trade_calendar WHERE is_open AND cal_date <= %s",
+                (reference,),
+            )
+            row = cur.fetchone()
+    except UndefinedTable as exc:
+        raise ValueError("交易日历表 trade_calendar 不存在，请先初始化交易日历") from exc
+    if row is None or row[0] is None:
+        raise ValueError(f"交易日历在 {reference} 及之前没有开市日，请先完善交易日历")
+    return row[0]
+
+
+def resolve_trade_date(conn: Connection, anchor: date, offset: int = 0) -> date:
+    """先把 anchor 对齐到最近开市日，再移动 offset 个开市日。"""
+    resolved = latest_trade_date(conn, anchor)
+    if offset == 0:
+        return resolved
+    comparison = ">" if offset > 0 else "<"
+    ordering = "ASC" if offset > 0 else "DESC"
+    steps = abs(offset)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT cal_date FROM trade_calendar
+            WHERE is_open AND cal_date {comparison} %s
+            ORDER BY cal_date {ordering} LIMIT %s
+            """,
+            (resolved, steps),
+        )
+        rows = cur.fetchall()
+    if len(rows) < steps:
+        raise ValueError(f"交易日历无法从 {resolved} 移动 {offset} 个开市日，请扩大日历覆盖范围")
+    return rows[-1][0]
+
+
+def open_days(conn: Connection, start: date, end: date) -> set[date]:
+    """返回闭区间内的开市日；区间没有交易日历覆盖时明确报错。"""
+    if start > end:
+        raise ValueError(f"交易日历区间无效：start={start} 晚于 end={end}")
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT cal_date, is_open FROM trade_calendar
+                WHERE cal_date BETWEEN %s AND %s ORDER BY cal_date
+                """,
+                (start, end),
+            )
+            rows = cur.fetchall()
+    except UndefinedTable as exc:
+        raise ValueError("交易日历表 trade_calendar 不存在，请先初始化交易日历") from exc
+    if not rows:
+        raise ValueError(f"交易日历未覆盖区间 {start} 至 {end}")
+    return {row[0] for row in rows if row[1]}
 
 
 def union_calendar(akshare_dates: list, baostock_df: pd.DataFrame) -> pd.DataFrame:

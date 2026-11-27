@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     clickhouse_user: str = "default"
     clickhouse_password: str | None = None
     clickhouse_minute_table: str = "minute_bar"
+    clickhouse_indicator_table: str = "indicator_daily"
     clickhouse_secure: bool = False
     redis_url: str | None = None
     minute_cache_ttl: int = 300
@@ -62,6 +63,27 @@ class Settings(BaseSettings):
     tavily_key: str | None = None
     news_lookback_days: int = 3
     news_max_items: int = 20
+    # 社区舆情（票 67）：默认全关；只采公开页面，不登录、不放账号凭证
+    social_platforms: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    social_crawl_enabled: bool = False
+    social_taoguba_qps: float = 0.5
+    social_ths_qps: float = 0.2
+    # 票 70：同花顺快路径接口需本地有头浏览器录制 XHR 后填入；留空走浏览器 DOM 兜底
+    social_ths_api_url: str | None = None
+    social_ths_headless: bool = True
+    social_ths_wait_selector: str | None = None
+    social_ths_browser_channel: str | None = "chrome"
+    social_crawl_window: str = "08:00-23:30"
+    social_symbols_limit: int = 60
+    social_pages: int = 3
+    social_lookback_days: int = 3
+
+    @field_validator("social_platforms", mode="before")
+    @classmethod
+    def _split_social_platforms(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [item.strip().lower() for item in value.split(",") if item.strip()]
+        return value
 
     @field_validator("news_providers", mode="before")
     @classmethod

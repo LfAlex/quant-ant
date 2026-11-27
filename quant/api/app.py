@@ -5,16 +5,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
-from datetime import date, datetime
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
+from uuid import UUID
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.websockets import WebSocketDisconnect
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from quant.agent.loop import Agent, AgentClosed, AgentNotFound
@@ -27,6 +30,8 @@ from quant.api.repository import (
 )
 from quant.api.schemas import (
     AgentChatRequest,
+    BacktestBatchCreateRequest,
+    BacktestDefinitionCreateRequest,
     BacktestReportResponse,
     BacktestRunRequest,
     BacktestRunsResponse,
@@ -40,12 +45,22 @@ from quant.api.schemas import (
     ErrorResponse,
     ExplainRequest,
     ExplanationResponse,
+    FactorCreateRequest,
     FactorICResponse,
     FactorLifecycleResponse,
     FactorRegistryResponse,
     FactorSummary,
+    FactorUpdateRequest,
     HealthResponse,
     HitTrackingResponse,
+    KlineTrainingActionRequest,
+    KlineTrainingBarPage,
+    KlineTrainingCareerResponse,
+    KlineTrainingChipDistribution,
+    KlineTrainingCreateRequest,
+    KlineTrainingFinishRequest,
+    KlineTrainingSessionResponse,
+    KlineTrainingSessionSummary,
     LimitUpReviewResponse,
     LineageReplayRequest,
     LineageReplayResponse,
@@ -66,17 +81,36 @@ from quant.api.schemas import (
     SentimentReviewResponse,
     SignalsResponse,
     StrategyDetail,
+    StrategyStatusRequest,
     StrategySummary,
     SymbolSearchHit,
+    TaskBatchResponse,
+    TaskCreateRequest,
+    TaskDefinitionBatchResponse,
+    TaskDefinitionCreateRequest,
+    TaskDefinitionMutationResponse,
+    TaskDefinitionResponse,
+    TaskDefinitionRunRequest,
+    TaskDefinitionUpdateRequest,
+    TaskLogResponse,
+    TaskRunResponse,
+    TaskWorkItemResponse,
     TcaSummaryResponse,
     TopTradersReviewResponse,
     VolumeReviewResponse,
     WatchlistAddRequest,
     WatchlistAddResponse,
+    WatchlistGroupDeleteRequest,
+    WatchlistGroupRequest,
     WatchlistImportRequest,
     WatchlistImportResponse,
     WatchlistResponse,
 )
+from quant.data.boards import STEPS as BOARD_STEPS
+from quant.data.calendar import latest_trade_date as calendar_latest_trade_date
+from quant.intraday.confirm import RealtimeSource, build_realtime_source
+from quant.intraday.stream import RealtimeHub
+from quant.kline_training import TrainingPeriod
 from quant.llm.explainer import Explainer
 from quant.notify import KINDS, NotifyMessage, NotifyRouter, build_router
 from quant.pipeline.service import (
@@ -87,9 +121,16 @@ from quant.pipeline.service import (
 )
 from quant.reporting.pdf import render_report_pdf
 from quant.reporting.report import REPORT_KINDS, ReportError
+from quant.stock_detail import StockNotFoundError
 from quant.strategy.config import StrategyConfigError, validate_strategy_config
 from quant.strategy.feasibility import ThresholdInfeasible
 from quant.strategy.store import VALID_STATUSES
+from quant.tasks.boards import execute_board_refresh, normalize_board_params
+from quant.tasks.definitions import PERIODIC_SCHEDULES, TaskDefinitionService
+from quant.tasks.dispatcher import TaskDispatcher
+from quant.tasks.ingest import execute_daily_ingest, normalize_ingest_params
+from quant.tasks.replay import execute_replay_ingest, normalize_replay_params
+from quant.tasks.service import TaskConflict, TaskNotFound, TaskService
 from quant.tca import PERIODS, TCA_SOURCES, TcaError
 
 API_HOST = "127.0.0.1"
@@ -109,6 +150,16 @@ def _repository_data_dir(repository: Any) -> Any:
     return None
 
 
+def _repository_task_service(repository: Any) -> TaskService | None:
+    """读取真实仓储的任务服务，避开 FakeRepository 的防御性 __getattr__。"""
+    instance_vars = getattr(repository, "__dict__", None)
+    if isinstance(instance_vars, dict):
+        service = instance_vars.get("task_service")
+        if service is not None:
+            return cast(TaskService, service)
+    return None
+
+
 def create_app(
     repo: Repository | None = None,
     *,
@@ -118,15 +169,91 @@ def create_app(
     notify_router: NotifyRouter | None = None,
     run_service: PipelineRunService | None = None,
     agent: Agent | None = None,
+    realtime_source: RealtimeSource | None = None,
+    realtime_hub: RealtimeHub | None = None,
 ) -> FastAPI:
     """构造应用；测试注入 FakeRepository，生产默认 PgRepository。"""
     repository = repo if repo is not None else PgRepository(data_dir=data_dir)
+    task_service = _repository_task_service(repository)
     cache_root = Path(_repository_data_dir(repository) or data_dir or "data") / "llm_cache"
     explainer_instance = explainer or Explainer(cache_dir=cache_root)
     service = run_service or PipelineRunService(
-        data_dir=_repository_data_dir(repository) or data_dir
+        data_dir=_repository_data_dir(repository) or data_dir,
+        task_service=task_service,
     )
+    if task_service is not None and service.task_service is None:
+        service.task_service = task_service
     agent_instance = agent or Agent(data_dir=_repository_data_dir(repository) or data_dir or "data")
+    if realtime_hub is None:
+        if realtime_source is None:
+            from quant.core.config import get_settings
+
+            realtime_source = build_realtime_source(get_settings())
+        realtime_hub = RealtimeHub(realtime_source)
+
+    dispatcher: TaskDispatcher | None = None
+    definition_service: TaskDefinitionService | None = None
+    repository_vars = getattr(repository, "__dict__", {})
+    connect_fn = repository_vars.get("_connect") if isinstance(repository_vars, dict) else None
+    if task_service is not None and callable(connect_fn):
+        definition_service = TaskDefinitionService(task_service, connect_fn=connect_fn)
+
+        def run_backtest_task(task: dict[str, Any]) -> None:
+            request = BacktestRunRequest.model_validate(task["params"])
+            overrides = request.model_dump(exclude={"strategy_id"}, exclude_none=True)
+            overrides.pop("confirm", None)
+            cast(Any, repository).submit_backtest(
+                request.strategy_id,
+                overrides,
+                existing_task_id=int(task["task_id"]),
+            )
+
+        def run_pipeline_task(task: dict[str, Any]) -> None:
+            request = PipelineRunStartRequest.model_validate(task["params"])
+            task_id = int(task["task_id"])
+            try:
+                service.start(
+                    request.trade_date,
+                    mode=request.mode,
+                    force=request.force,
+                    fund_flow_backfill_days=request.fund_flow_backfill_days,
+                    existing_task_id=task_id,
+                )
+            except RunInProgress as exc:
+                # 已有日终运行持锁时让出执行权，稍后重试，避免任务被判失败
+                task_service.requeue_later(
+                    task_id,
+                    delay_seconds=120,
+                    message=f"已有日终运行在执行，{exc}；120 秒后自动重试",
+                )
+
+        dispatcher = TaskDispatcher(
+            task_service,
+            {
+                "daily_ingest": lambda task: execute_daily_ingest(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    data_dir=Path(_repository_data_dir(repository) or data_dir or "data"),
+                    params=task["params"],
+                ),
+                "replay_ingest": lambda task: execute_replay_ingest(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    params=task["params"],
+                ),
+                "strategy_backtest": run_backtest_task,
+                "daily_pipeline": run_pipeline_task,
+                "board_refresh": lambda task: execute_board_refresh(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    params=task["params"],
+                ),
+            },
+            definition_service=definition_service,
+        )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -134,10 +261,32 @@ def create_app(
             try:
                 recovered = cast(Any, repository).recover_interrupted_backtests()
                 if recovered:
-                    logger.warning("服务重启：%d 个未完成回测已标记失败", recovered)
+                    logger.warning("服务重启：%d 个未完成回测运行记录已收口", recovered)
             except Exception:  # noqa: BLE001 - 恢复失败不阻塞启动
                 logger.exception("恢复中断回测失败")
-        yield
+        if callable(getattr(type(repository), "recover_interrupted_pipeline_runs", None)):
+            try:
+                recovered = cast(Any, repository).recover_interrupted_pipeline_runs()
+                if recovered:
+                    logger.warning("服务重启：%d 个已取消日终运行记录已收口", recovered)
+            except Exception:  # noqa: BLE001 - 恢复失败不阻塞启动
+                logger.exception("恢复中断日终运行记录失败")
+        if task_service is not None:
+            try:
+                recovered_tasks = task_service.recover_interrupted()
+                if recovered_tasks["requeued"] or recovered_tasks["cancelled"]:
+                    logger.warning("服务重启任务恢复：%s", recovered_tasks)
+            except Exception:  # noqa: BLE001 - 恢复失败不阻塞启动
+                logger.exception("恢复中断任务失败")
+        if dispatcher is not None:
+            dispatcher.start()
+        await realtime_hub.start()
+        try:
+            yield
+        finally:
+            if dispatcher is not None:
+                dispatcher.stop()
+            await realtime_hub.stop()
 
     app = FastAPI(
         title="quant-ant API",
@@ -147,7 +296,22 @@ def create_app(
     )
 
     _register_error_handlers(app)
-    _register_routes(app, repository, explainer_instance, notify_router, service, agent_instance)
+    _register_routes(
+        app,
+        repository,
+        explainer_instance,
+        realtime_hub,
+        notify_router,
+        service,
+        agent_instance,
+        task_service,
+        dispatcher,
+        definition_service=definition_service,
+        queue_pipeline_requests=run_service is None,
+    )
+    from quant.api.routers.social import router as social_router
+
+    app.include_router(social_router)
     _mount_frontend(app, static_dir)
     return app
 
@@ -157,6 +321,18 @@ def _register_error_handlers(app: FastAPI) -> None:
     async def _repository_error(_: Request, exc: RepositoryError) -> JSONResponse:
         status = 404 if isinstance(exc, NotFound) else 409 if isinstance(exc, Conflict) else 400
         return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+    @app.exception_handler(TaskNotFound)
+    async def _task_not_found(_: Request, exc: TaskNotFound) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+    @app.exception_handler(TaskConflict)
+    async def _task_conflict(_: Request, exc: TaskConflict) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(StockNotFoundError)
+    async def _stock_not_found(_: Request, exc: StockNotFoundError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": str(exc)})
 
     @app.exception_handler(StrategyConfigError)
     async def _config_error(_: Request, exc: StrategyConfigError) -> JSONResponse:
@@ -186,10 +362,25 @@ def _register_routes(
     app: FastAPI,
     repo: Repository,
     explainer: Explainer,
+    realtime_hub: RealtimeHub,
     notify_router: NotifyRouter | None = None,
     run_service: PipelineRunService | None = None,
     agent: Agent | None = None,
+    task_service: TaskService | None = None,
+    dispatcher: TaskDispatcher | None = None,
+    definition_service: TaskDefinitionService | None = None,
+    queue_pipeline_requests: bool = True,
 ) -> None:
+    def _tasks() -> TaskService:
+        if task_service is None:
+            raise HTTPException(status_code=503, detail="统一任务服务未初始化")
+        return task_service
+
+    def _definitions() -> TaskDefinitionService:
+        if definition_service is None:
+            raise HTTPException(status_code=503, detail="任务配置服务未初始化")
+        return definition_service
+
     def _router() -> NotifyRouter:
         if notify_router is not None:
             return notify_router
@@ -243,7 +434,7 @@ def _register_routes(
 
     @app.get("/api/signals", response_model=SignalsResponse)
     def get_signals(
-        strategy_id: Annotated[int, Query(gt=0)],
+        strategy_id: Annotated[int | None, Query(gt=0)] = None,
         trade_date: Annotated[date | None, Query(alias="date")] = None,
     ) -> SignalsResponse:
         return SignalsResponse(**repo.signals(strategy_id, trade_date))
@@ -263,11 +454,38 @@ def _register_routes(
     ) -> ConfirmResponse:
         return ConfirmResponse(**repo.confirm(trade_date, strategy_id))
 
+    @app.get("/api/industries", response_model=list[str])
+    def get_industries() -> list[str]:
+        return repo.list_industries()
+
     @app.get("/api/factors", response_model=list[FactorSummary])
     def get_factors(
         category: Annotated[str | None, Query()] = None,
+        q: Annotated[str | None, Query()] = None,
     ) -> list[FactorSummary]:
-        return [FactorSummary(**item) for item in repo.factors(category=category)]
+        search = q.strip() if q is not None else None
+        return [FactorSummary(**item) for item in repo.factors(category=category, q=search or None)]
+
+    @app.post("/api/factors", response_model=FactorSummary, status_code=201)
+    def create_factor(request: FactorCreateRequest) -> FactorSummary:
+        try:
+            return FactorSummary(**repo.create_factor(request.model_dump()))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.patch("/api/factors/{factor_id}", response_model=FactorSummary)
+    def update_factor(factor_id: int, request: FactorUpdateRequest) -> FactorSummary:
+        try:
+            return FactorSummary(
+                **repo.update_factor(factor_id, request.model_dump(exclude_unset=True))
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/factors/{factor_id}", status_code=204)
+    def delete_factor(factor_id: int) -> Response:
+        repo.delete_factor(factor_id)
+        return Response(status_code=204)
 
     @app.get("/api/factors/registry", response_model=FactorRegistryResponse)
     def get_factor_registry(
@@ -299,10 +517,19 @@ def _register_routes(
     @app.post(
         "/api/backtest/run",
         response_model=BacktestSubmitResponse,
+        response_model_exclude_none=True,
         status_code=202,
     )
     def submit_backtest(payload: BacktestRunRequest) -> BacktestSubmitResponse:
+        if task_service is not None:
+            task, _ = _create_task("strategy_backtest", payload.model_dump(exclude_none=True))
+            return BacktestSubmitResponse(status=task["status"], task_id=task["task_id"])
+        # 无任务表的测试/兼容仓储保留原直接提交行为；生产环境统一走队列。
         overrides = payload.model_dump(exclude={"strategy_id"}, exclude_none=True)
+        if not overrides.get("all_market"):
+            overrides.pop("all_market", None)
+        if not overrides.get("confirm"):
+            overrides.pop("confirm", None)
         try:
             result = repo.submit_backtest(payload.strategy_id, overrides)
         except ValueError as exc:
@@ -364,6 +591,38 @@ def _register_routes(
         _check_status(payload.status)
         cloned = repo.clone_strategy(strategy_id, payload.name, status=payload.status)
         return SavedStrategyResponse(**cloned)
+
+    @app.patch("/api/strategies/{strategy_id}/status", response_model=StrategyDetail)
+    def update_strategy_status(
+        strategy_id: int,
+        payload: StrategyStatusRequest,
+    ) -> StrategyDetail:
+        return StrategyDetail(**repo.update_strategy_status(strategy_id, payload.status))
+
+    @app.delete("/api/strategies/{strategy_id}", status_code=204, response_class=Response)
+    def delete_strategy(strategy_id: int) -> Response:
+        repo.delete_strategy(strategy_id)
+        return Response(status_code=204)
+
+    @app.get("/api/calendar/latest-trade-date")
+    def get_calendar_latest_trade_date(
+        on_or_before: Annotated[date | None, Query()] = None,
+    ) -> dict[str, str]:
+        connect_fn = getattr(repo, "_connect", None)
+        if not callable(connect_fn):
+            raise HTTPException(status_code=503, detail="交易日历服务未初始化")
+        conn = connect_fn()
+        try:
+            day = calendar_latest_trade_date(conn, on_or_before)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        finally:
+            conn.close()
+        return {"trade_date": day.isoformat()}
+
+    @app.get("/api/replay/latest-trade-date")
+    def get_latest_trade_date() -> dict[str, str]:
+        return {"trade_date": cast(Any, repo).latest_trade_date().isoformat()}
 
     @app.get("/api/replay/{trade_date}", response_model=ReplayResponse)
     def get_replay(trade_date: date) -> ReplayResponse:
@@ -455,15 +714,29 @@ def _register_routes(
 
     # ---- 工作台：运行监控（票 63；仅本机使用，无鉴权）----
 
-    @app.post("/api/pipeline/runs", response_model=PipelineRunStarted, status_code=202)
+    @app.post(
+        "/api/pipeline/runs",
+        response_model=PipelineRunStarted,
+        response_model_exclude_none=True,
+        status_code=202,
+    )
     def start_pipeline_run(request: PipelineRunStartRequest) -> PipelineRunStarted:
         if run_service is None:
             raise HTTPException(status_code=503, detail="运行服务未初始化")
+        if task_service is not None and queue_pipeline_requests:
+            task, _ = _create_task("daily_pipeline", request.model_dump(mode="json"))
+            return PipelineRunStarted(
+                trade_date=request.trade_date.isoformat(),
+                mode=request.mode,
+                status=task["status"],
+                task_id=task["task_id"],
+            )
         try:
             payload = run_service.start(
                 request.trade_date,
                 mode=request.mode,
                 force=request.force,
+                fund_flow_backfill_days=request.fund_flow_backfill_days,
             )
         except NonTradingDay as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -485,7 +758,620 @@ def _register_routes(
 
     @app.post("/api/pipeline/runs/{run_id}/abandon", response_model=PipelineRunSummary)
     def abandon_pipeline_run(run_id: int) -> PipelineRunSummary:
+        if run_service is not None and run_service.request_cancel(run_id):
+            return PipelineRunSummary(**repo.pipeline_run(run_id))
         return PipelineRunSummary(**repo.abandon_pipeline_run(run_id))
+
+    # ---- 统一任务中心 ----
+
+    def _run_at(value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("run_at 必须包含时区")
+        if value.astimezone(UTC) < datetime.now(UTC):
+            raise ValueError("计划执行时间不能早于当前时间")
+        return value
+
+    def _normalize_task(
+        template: str, params: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], str, int | None]:
+        progress_total: int | None = None
+        if template == "daily_ingest":
+            normalized = normalize_ingest_params(params)
+            name = (
+                "全市场日线拉取"
+                if normalized["all_market"]
+                else f"日线拉取（{len(normalized['symbols'])} 只）"
+            )
+            progress_total = None if normalized["all_market"] else len(normalized["symbols"])
+        elif template == "replay_ingest":
+            normalized = normalize_replay_params(params)
+            name = f"复盘数据准备（{normalized['start']} ~ {normalized['end']}）"
+        elif template == "strategy_backtest":
+            request = BacktestRunRequest.model_validate(params)
+            normalized = request.model_dump(exclude_none=True)
+            name = f"策略 {request.strategy_id} 回测"
+            progress_total = 1
+        elif template == "daily_pipeline":
+            request = PipelineRunStartRequest.model_validate(params)
+            normalized = request.model_dump(mode="json")
+            name = f"日终链路 {request.trade_date}"
+        elif template == "board_refresh":
+            normalized = normalize_board_params(params)
+            name = f"板块归属刷新（{normalized['snap_date']}）"
+            progress_total = len(BOARD_STEPS)
+        else:
+            raise ValueError(f"未知任务模板 {template!r}")
+        return normalized, name, progress_total
+
+    def _create_task(
+        template: str,
+        params: Mapping[str, Any],
+        *,
+        run_at: datetime | None = None,
+        idempotency_key: str | None = None,
+        parent_task_id: int | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        tasks = _tasks()
+        existing = tasks.find_idempotent(idempotency_key)
+        if existing is not None:
+            return existing, False
+        scheduled_at = _run_at(run_at)
+        normalized, name, progress_total = _normalize_task(template, params)
+        task = tasks.create(
+            name=name,
+            kind=template,
+            params=normalized,
+            progress_total=progress_total,
+            parent_task_id=parent_task_id,
+            run_at=scheduled_at,
+            idempotency_key=idempotency_key,
+        )
+        created = int(task["task_id"]) != int(existing["task_id"]) if existing else True
+        if created and parent_task_id is not None and template != "daily_pipeline":
+            tasks.copy_successful_work_items(int(task["task_id"]), parent_task_id)
+        if dispatcher is not None:
+            dispatcher.wake()
+        return task, created
+
+    def _task_http(*args: Any, **kwargs: Any) -> TaskRunResponse:
+        try:
+            task, _ = _create_task(*args, **kwargs)
+            return TaskRunResponse(**task)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    # ---- 持久任务配置：配置定义与执行记录分离 ----
+
+    @app.get("/api/task-definitions", response_model=list[TaskDefinitionResponse])
+    def list_task_definitions(
+        limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    ) -> list[TaskDefinitionResponse]:
+        return [TaskDefinitionResponse(**item) for item in _definitions().list(limit=limit)]
+
+    @app.post(
+        "/api/task-definitions",
+        response_model=TaskDefinitionMutationResponse,
+        status_code=202,
+    )
+    def create_task_definition(
+        request: TaskDefinitionCreateRequest,
+    ) -> TaskDefinitionMutationResponse:
+        try:
+            candidate = dict(request.params)
+            periodic = request.schedule_type in PERIODIC_SCHEDULES
+            if periodic:
+                placeholder = "2000-01-01"  # 仅用于校验周期模板，实际日期在物化时解析
+                if request.template in ("daily_ingest", "replay_ingest"):
+                    candidate.update(start=placeholder, end=placeholder)
+                else:
+                    candidate["trade_date"] = placeholder
+            normalized, _, _ = _normalize_task(request.template, candidate)
+            if periodic:
+                for key in ("start", "end", "trade_date"):
+                    normalized.pop(key, None)
+            options = request.model_dump(exclude={"name", "template", "params"})
+            definition, tasks = _definitions().create(
+                name=request.name,
+                kind=request.template,
+                params=normalized,
+                **options,
+            )
+            if tasks and dispatcher is not None:
+                dispatcher.wake()
+            return TaskDefinitionMutationResponse(
+                definition=TaskDefinitionResponse(**definition),
+                tasks=[TaskRunResponse(**task) for task in tasks],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/task-definitions/backtest",
+        response_model=TaskDefinitionBatchResponse,
+        status_code=202,
+    )
+    def create_backtest_definitions(
+        request: BacktestDefinitionCreateRequest,
+    ) -> TaskDefinitionBatchResponse:
+        try:
+            strategies = (
+                repo.list_strategies()
+                if request.all_strategies
+                else [{"strategy_id": request.strategy_id, "name": f"策略 {request.strategy_id}"}]
+            )
+            if not strategies:
+                raise ValueError("没有可回测的策略")
+            common = request.model_dump(
+                exclude={
+                    "all_strategies",
+                    "strategy_id",
+                    "run_at",
+                    "idempotency_key",
+                    "name",
+                    "schedule_type",
+                    "depends_on_definition_ids",
+                },
+                exclude_none=True,
+            )
+            definitions: list[TaskDefinitionResponse] = []
+            tasks: list[TaskRunResponse] = []
+            for strategy in strategies:
+                strategy_id = int(strategy["strategy_id"])
+                normalized, _, _ = _normalize_task(
+                    "strategy_backtest", {"strategy_id": strategy_id, **common}
+                )
+                definition, created_tasks = _definitions().create(
+                    name=f"{request.name.strip()} · {strategy.get('name') or strategy_id}",
+                    kind="strategy_backtest",
+                    params=normalized,
+                    schedule_type=request.schedule_type,
+                    run_at=request.run_at,
+                    depends_on_definition_ids=request.depends_on_definition_ids,
+                )
+                definitions.append(TaskDefinitionResponse(**definition))
+                tasks.extend(TaskRunResponse(**task) for task in created_tasks)
+            if tasks and dispatcher is not None:
+                dispatcher.wake()
+            return TaskDefinitionBatchResponse(
+                definitions=definitions, tasks=tasks, created=len(definitions)
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.patch(
+        "/api/task-definitions/{definition_id}",
+        response_model=TaskDefinitionResponse,
+    )
+    def update_task_definition(
+        definition_id: int, request: TaskDefinitionUpdateRequest
+    ) -> TaskDefinitionResponse:
+        try:
+            updates = request.model_dump(exclude_unset=True)
+            if request.params is not None:
+                current = _definitions().get(definition_id)
+                schedule_type = request.schedule_type or str(current["schedule_type"])
+                kind = str(current["kind"])
+                candidate = dict(request.params)
+                periodic = schedule_type in PERIODIC_SCHEDULES
+                if periodic:
+                    placeholder = "2000-01-01"
+                    if kind in ("daily_ingest", "replay_ingest"):
+                        candidate.update(start=placeholder, end=placeholder)
+                    else:
+                        candidate["trade_date"] = placeholder
+                normalized, _, _ = _normalize_task(kind, candidate)
+                if periodic:
+                    for key in ("start", "end", "trade_date"):
+                        normalized.pop(key, None)
+                updates["params"] = normalized
+            return TaskDefinitionResponse(**_definitions().update(definition_id, **updates))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.delete("/api/task-definitions/{definition_id}", status_code=204)
+    def delete_task_definition(definition_id: int) -> Response:
+        try:
+            _definitions().delete(definition_id)
+            return Response(status_code=204)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/task-definitions/{definition_id}/run",
+        response_model=TaskRunResponse,
+        status_code=202,
+    )
+    def run_task_definition(
+        definition_id: int, request: TaskDefinitionRunRequest | None = None
+    ) -> TaskRunResponse:
+        try:
+            task = _definitions().run_now(
+                definition_id, target_date=request.target_date if request else None
+            )
+            if dispatcher is not None:
+                dispatcher.wake()
+            return TaskRunResponse(**task)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/tasks", response_model=list[TaskRunResponse])
+    def list_tasks(
+        status: Annotated[str | None, Query()] = None,
+        kind: Annotated[str | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ) -> list[TaskRunResponse]:
+        return [
+            TaskRunResponse(**item) for item in _tasks().list(limit=limit, status=status, kind=kind)
+        ]
+
+    @app.post("/api/tasks", response_model=TaskRunResponse, status_code=202)
+    def create_task(request: TaskCreateRequest) -> TaskRunResponse:
+        return _task_http(
+            request.template,
+            request.params,
+            run_at=request.run_at,
+            idempotency_key=request.idempotency_key,
+        )
+
+    @app.post("/api/tasks/backtest", response_model=TaskBatchResponse, status_code=202)
+    def create_backtest_tasks(request: BacktestBatchCreateRequest) -> TaskBatchResponse:
+        try:
+            strategies = (
+                repo.list_strategies()
+                if request.all_strategies
+                else [{"strategy_id": request.strategy_id}]
+            )
+            if not strategies:
+                raise ValueError("没有可回测的策略")
+            common = request.model_dump(
+                exclude={"all_strategies", "strategy_id", "run_at", "idempotency_key"},
+                exclude_none=True,
+            )
+            created = 0
+            tasks: list[TaskRunResponse] = []
+            for strategy in strategies:
+                strategy_id = int(strategy["strategy_id"])
+                key = (
+                    f"{request.idempotency_key}:{strategy_id}" if request.idempotency_key else None
+                )
+                task, was_created = _create_task(
+                    "strategy_backtest",
+                    {"strategy_id": strategy_id, **common},
+                    run_at=request.run_at,
+                    idempotency_key=key,
+                )
+                created += int(was_created)
+                tasks.append(TaskRunResponse(**task))
+            return TaskBatchResponse(tasks=tasks, created=created, reused=len(tasks) - created)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/tasks/{task_id}", response_model=TaskRunResponse)
+    def get_task(task_id: int) -> TaskRunResponse:
+        return TaskRunResponse(**_tasks().get(task_id))
+
+    @app.get("/api/tasks/{task_id}/logs", response_model=list[TaskLogResponse])
+    def get_task_logs(
+        task_id: int,
+        limit: Annotated[int, Query(ge=1, le=2000)] = 500,
+    ) -> list[TaskLogResponse]:
+        return [TaskLogResponse(**item) for item in _tasks().logs(task_id, limit=limit)]
+
+    @app.get("/api/tasks/{task_id}/work-items", response_model=list[TaskWorkItemResponse])
+    def get_task_work_items(task_id: int) -> list[TaskWorkItemResponse]:
+        return [TaskWorkItemResponse(**item) for item in _tasks().work_items(task_id)]
+
+    @app.post("/api/tasks/{task_id}/pause", response_model=TaskRunResponse)
+    def pause_task(task_id: int) -> TaskRunResponse:
+        return TaskRunResponse(**_tasks().pause(task_id))
+
+    @app.post("/api/tasks/{task_id}/resume", response_model=TaskRunResponse)
+    def resume_task(task_id: int) -> TaskRunResponse:
+        task = _tasks().resume(task_id)
+        if dispatcher is not None:
+            dispatcher.wake()
+        return TaskRunResponse(**task)
+
+    @app.post("/api/tasks/{task_id}/cancel", response_model=TaskRunResponse)
+    def cancel_task(task_id: int) -> TaskRunResponse:
+        if run_service is not None:
+            return TaskRunResponse(**run_service.cancel_task(task_id))
+        return TaskRunResponse(**_tasks().cancel(task_id))
+
+    @app.delete("/api/tasks/{task_id}", status_code=204)
+    def delete_task(task_id: int) -> Response:
+        _tasks().delete(task_id)
+        return Response(status_code=204)
+
+    @app.post("/api/tasks/{task_id}/abandon", response_model=TaskRunResponse)
+    def abandon_task(task_id: int) -> TaskRunResponse:
+        if run_service is not None:
+            return TaskRunResponse(**run_service.abandon_task(task_id))
+        return TaskRunResponse(**_tasks().abandon(task_id))
+
+    @app.post("/api/tasks/{task_id}/retry", response_model=TaskRunResponse, status_code=202)
+    def retry_task(task_id: int) -> TaskRunResponse:
+        original = _tasks().get(task_id)
+        if original["status"] not in ("succeeded", "failed", "cancelled", "abandoned"):
+            raise HTTPException(status_code=409, detail="只有已结束任务可以重新执行")
+        tasks = _tasks()
+        idempotency_key = f"retry:{task_id}"
+        existing = tasks.find_idempotent(idempotency_key)
+        if existing is not None:
+            return TaskRunResponse(**existing)
+        try:
+            task = tasks.create(
+                name=str(original["name"]),
+                kind=str(original["kind"]),
+                params=original["params"],
+                progress_total=original["progress_total"],
+                parent_task_id=task_id,
+                idempotency_key=idempotency_key,
+                definition_id=original["definition_id"],
+                depends_on_definition_ids=original["depends_on_definition_ids"],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if original["kind"] != "daily_pipeline":
+            tasks.copy_successful_work_items(int(task["task_id"]), task_id)
+        if dispatcher is not None:
+            dispatcher.wake()
+        return TaskRunResponse(**task)
+
+    # ---- K 线双盲训练 ----
+
+    @app.get(
+        "/api/kline-training/career",
+        response_model=KlineTrainingCareerResponse,
+        response_model_exclude_none=True,
+    )
+    def get_kline_training_career() -> KlineTrainingCareerResponse:
+        return KlineTrainingCareerResponse(**repo.get_kline_training_career())
+
+    @app.post(
+        "/api/kline-training/sessions",
+        response_model=KlineTrainingSessionResponse,
+        response_model_exclude_none=True,
+        status_code=201,
+    )
+    def create_kline_training_session(
+        request: KlineTrainingCreateRequest | None = None,
+    ) -> KlineTrainingSessionResponse:
+        period = request.period if request is not None else "day"
+        total_bars = request.total_bars if request is not None else 150
+        return KlineTrainingSessionResponse(
+            **repo.create_kline_training(period=period, total_bars=total_bars)
+        )
+
+    @app.get(
+        "/api/kline-training/sessions",
+        response_model=list[KlineTrainingSessionSummary],
+        response_model_exclude_none=True,
+    )
+    def list_kline_training_sessions(
+        status: Annotated[Literal["active", "finished"] | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    ) -> list[KlineTrainingSessionSummary]:
+        return [
+            KlineTrainingSessionSummary(**item)
+            for item in repo.list_kline_training(status=status, limit=limit)
+        ]
+
+    @app.get(
+        "/api/kline-training/sessions/{session_id}",
+        response_model=KlineTrainingSessionResponse,
+        response_model_exclude_none=True,
+    )
+    def get_kline_training_session(
+        session_id: UUID,
+        period: Annotated[TrainingPeriod | None, Query()] = None,
+    ) -> KlineTrainingSessionResponse:
+        return KlineTrainingSessionResponse(
+            **repo.get_kline_training(str(session_id), period=period)
+        )
+
+    @app.get(
+        "/api/kline-training/sessions/{session_id}/bars",
+        response_model=KlineTrainingBarPage,
+        response_model_exclude_none=True,
+    )
+    def get_kline_training_bars(
+        session_id: UUID,
+        cursor: Annotated[int, Query(ge=-1)],
+        direction: Annotated[Literal["before", "after"], Query()],
+        limit: Annotated[int, Query(ge=1, le=200)] = 80,
+        period: Annotated[TrainingPeriod | None, Query()] = None,
+    ) -> KlineTrainingBarPage:
+        return KlineTrainingBarPage(
+            **repo.get_kline_training_bars(
+                str(session_id), cursor=cursor, direction=direction, limit=limit, period=period
+            )
+        )
+
+    @app.get(
+        "/api/kline-training/sessions/{session_id}/chip-distribution",
+        response_model=KlineTrainingChipDistribution,
+        response_model_exclude_none=True,
+    )
+    def get_kline_training_chips(
+        session_id: UUID,
+        cursor: Annotated[int, Query(ge=0)],
+        period: Annotated[TrainingPeriod, Query()] = "day",
+        window: Annotated[int, Query(ge=30, le=250)] = 120,
+    ) -> KlineTrainingChipDistribution:
+        return KlineTrainingChipDistribution(
+            **repo.get_kline_training_chips(
+                str(session_id), period=period, cursor=cursor, window=window
+            )
+        )
+
+    @app.post(
+        "/api/kline-training/sessions/{session_id}/actions",
+        response_model=KlineTrainingSessionResponse,
+        response_model_exclude_none=True,
+    )
+    def act_kline_training_session(
+        session_id: UUID, request: KlineTrainingActionRequest
+    ) -> KlineTrainingSessionResponse:
+        return KlineTrainingSessionResponse(
+            **repo.act_kline_training(
+                str(session_id),
+                request.action,
+                request.expected_revision,
+                period=request.period,
+                position=request.position,
+            )
+        )
+
+    @app.post(
+        "/api/kline-training/sessions/{session_id}/finish",
+        response_model=KlineTrainingSessionResponse,
+        response_model_exclude_none=True,
+    )
+    def finish_kline_training_session(
+        session_id: UUID, request: KlineTrainingFinishRequest
+    ) -> KlineTrainingSessionResponse:
+        return KlineTrainingSessionResponse(
+            **repo.finish_kline_training(str(session_id), request.expected_revision)
+        )
+
+    # ---- 个股行情 ----
+
+    @app.websocket("/ws/stocks/{symbol}/bars")
+    async def stock_bars(
+        websocket: WebSocket,
+        symbol: str,
+        view: Literal["kline", "intraday"] = "kline",
+        period: Literal["day", "week", "month"] = "day",
+        adjust: Literal["qfq", "hfq", "raw"] = "qfq",
+    ) -> None:
+        await websocket.accept()
+        if not realtime_hub.available:
+            await websocket.send_json(
+                {
+                    "type": "status",
+                    "seq": 0,
+                    "status": "unavailable",
+                    "reason": realtime_hub.reason or "实时行情源不可用",
+                }
+            )
+            await websocket.close()
+            return
+
+        queue = realtime_hub.subscribe(symbol, view=view, period=period, adjust=adjust)
+        snapshots: dict[str, dict[str, Any]] = {}
+
+        async def wait_for_disconnect() -> None:
+            while True:
+                event = await websocket.receive()
+                if event["type"] == "websocket.disconnect":
+                    return
+
+        disconnect_task = asyncio.create_task(wait_for_disconnect())
+        try:
+            await websocket.send_json(
+                {
+                    "type": "ready",
+                    "seq": 0,
+                    "symbol": symbol.upper(),
+                    "view": view,
+                    "period": period,
+                    "adjust": adjust,
+                }
+            )
+            while True:
+                message_task = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait(
+                    (message_task, disconnect_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect_task in done:
+                    message_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await message_task
+                    break
+                message = message_task.result()
+                if message.get("type") == "bar" and view == "kline":
+                    minute = message["bar"]
+                    snapshots[minute["time"]] = {
+                        "datetime": minute["time"],
+                        **{
+                            key: minute[key]
+                            for key in ("open", "high", "low", "close", "volume", "amount")
+                        },
+                    }
+                    try:
+                        calculated = await asyncio.to_thread(
+                            repo.stock_realtime_bars,
+                            symbol,
+                            list(snapshots.values()),
+                            period,
+                            adjust,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 单根失败保留连接与历史图
+                        message = {
+                            "type": "status",
+                            "seq": message["seq"],
+                            "status": "error",
+                            "reason": str(exc) or type(exc).__name__,
+                        }
+                    else:
+                        message = {**message, **calculated}
+                await websocket.send_json(message)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            realtime_hub.unsubscribe(symbol, queue)
+            disconnect_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await disconnect_task
+
+    @app.get("/api/stocks/{symbol}/overview")
+    def stock_overview(symbol: str) -> dict[str, Any]:
+        return repo.stock_overview(symbol)
+
+    @app.get("/api/stocks/{symbol}/kline")
+    def stock_kline(
+        symbol: str,
+        period: Annotated[
+            Literal["day", "week", "month", "year", "1", "5", "10", "15", "30", "60"], Query()
+        ] = "day",
+        adjust: Annotated[Literal["qfq", "hfq", "raw"], Query()] = "qfq",
+        limit: Annotated[int, Query(ge=30, le=1500)] = 250,
+        start: Annotated[date | None, Query()] = None,
+        end: Annotated[date | None, Query()] = None,
+    ) -> dict[str, Any]:
+        if start is not None and end is not None and start > end:
+            raise HTTPException(status_code=422, detail="起始日晚于结束日")
+        return repo.stock_kline(symbol, period, adjust, limit, start=start, end=end)
+
+    @app.get("/api/stocks/{symbol}/intraday")
+    def stock_intraday(symbol: str) -> dict[str, Any]:
+        return repo.stock_intraday(symbol)
+
+    @app.get("/api/stocks/{symbol}/chip-distribution")
+    def stock_chips(
+        symbol: str,
+        window: Annotated[int, Query(ge=30, le=250)] = 120,
+        end: date | None = None,
+    ) -> dict[str, Any]:
+        return repo.stock_chips(symbol, window, end)
+
+    @app.get("/api/stocks/{symbol}/fund-flow")
+    def stock_fund_flow(
+        symbol: str,
+        limit: Annotated[int, Query(ge=5, le=250)] = 120,
+    ) -> dict[str, Any]:
+        return repo.stock_fund_flow(symbol, limit)
+
+    @app.get("/api/stocks/{symbol}/f10")
+    def stock_f10(
+        symbol: str,
+        limit: Annotated[int, Query(ge=4, le=40)] = 12,
+    ) -> dict[str, Any]:
+        return repo.stock_f10(symbol, limit)
 
     # ---- 工作台：代码补全（票 63）----
 
@@ -506,29 +1392,72 @@ def _register_routes(
     @app.get("/api/watchlist", response_model=WatchlistResponse)
     def get_watchlist(
         trade_date: Annotated[date | None, Query()] = None,
+        group_id: Annotated[int | None, Query(gt=0)] = None,
     ) -> WatchlistResponse:
-        return WatchlistResponse(**repo.watchlist(trade_date))
+        payload = (
+            repo.watchlist(trade_date) if group_id is None else repo.watchlist(trade_date, group_id)
+        )
+        return WatchlistResponse(**payload)
 
     @app.post("/api/watchlist", response_model=WatchlistAddResponse)
     def add_watchlist(request: WatchlistAddRequest) -> WatchlistAddResponse:
         try:
-            return WatchlistAddResponse(**repo.watchlist_add(request.symbol, request.note))
+            payload = (
+                repo.watchlist_add(request.symbol, request.note)
+                if request.group_id is None
+                else repo.watchlist_add(request.symbol, request.note, request.group_id)
+            )
+            return WatchlistAddResponse(**payload)
         except NotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.delete("/api/watchlist/{symbol}")
-    def remove_watchlist(symbol: str) -> dict[str, Any]:
+    def remove_watchlist(
+        symbol: str,
+        group_id: Annotated[int | None, Query(gt=0)] = None,
+    ) -> dict[str, Any]:
         try:
-            return repo.watchlist_remove(symbol)
+            return (
+                repo.watchlist_remove(symbol)
+                if group_id is None
+                else repo.watchlist_remove(symbol, group_id)
+            )
         except NotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/watchlist/import", response_model=WatchlistImportResponse)
     def import_watchlist(request: WatchlistImportRequest) -> WatchlistImportResponse:
         try:
-            return WatchlistImportResponse(**repo.watchlist_import(request.text))
+            payload = (
+                repo.watchlist_import(request.text)
+                if request.group_id is None
+                else repo.watchlist_import(request.text, request.group_id)
+            )
+            return WatchlistImportResponse(**payload)
         except NotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/watchlist/groups")
+    def watchlist_groups() -> list[dict[str, Any]]:
+        return repo.watchlist_groups()  # type: ignore[attr-defined]
+
+    @app.post("/api/watchlist/groups", status_code=201)
+    def create_watchlist_group(request: WatchlistGroupRequest) -> dict[str, Any]:
+        return repo.watchlist_group_create(request.name.strip())  # type: ignore[attr-defined]
+
+    @app.post("/api/watchlist/groups/{group_id}/rename")
+    def rename_watchlist_group(group_id: int, request: WatchlistGroupRequest) -> dict[str, Any]:
+        return repo.watchlist_group_rename(group_id, request.name.strip())  # type: ignore[attr-defined]
+
+    @app.post("/api/watchlist/groups/{group_id}/delete")
+    def delete_watchlist_group(
+        group_id: int, request: WatchlistGroupDeleteRequest
+    ) -> dict[str, Any]:
+        return repo.watchlist_group_delete(group_id, request.action)  # type: ignore[attr-defined]
+
+    @app.get("/api/watchlist/membership/{symbol}")
+    def watchlist_membership(symbol: str) -> list[dict[str, Any]]:
+        return repo.watchlist_membership(symbol)  # type: ignore[attr-defined]
 
     # ---- 工作台：报告索引（票 63；须在 /api/reports/{kind} 之前注册）----
 
@@ -668,7 +1597,12 @@ def _mount_frontend(app: FastAPI, static_dir: Path | str | None) -> None:
 
 
 class _SPAStaticFiles(StaticFiles):
-    """静态资源 + History 路由回退（非 API 的无扩展名路径返回 index.html）。"""
+    """静态资源 + History 路由回退（非 API 的无扩展名路径返回 index.html）。
+
+    缓存策略必须显式声明：index.html 走 no-cache（每次回源校验），
+    assets 下是内容哈希文件名，可以长缓存。缺少 Cache-Control 时浏览器会按
+    启发式缓存 index.html，导致前端改了代码、服务也重启了，页面却还是旧的。
+    """
 
     async def get_response(self, path: str, scope: Any) -> Response:
         try:
@@ -676,12 +1610,24 @@ class _SPAStaticFiles(StaticFiles):
         except StarletteHTTPException as exc:
             if exc.status_code != 404 or not self._is_spa_path(path):
                 raise
-            return await super().get_response("index.html", scope)
+            return _with_cache_headers(
+                await super().get_response("index.html", scope), "index.html"
+            )
         if response.status_code == 404 and self._is_spa_path(path):
-            return await super().get_response("index.html", scope)
-        return response
+            return _with_cache_headers(
+                await super().get_response("index.html", scope), "index.html"
+            )
+        return _with_cache_headers(response, path)
 
     @staticmethod
     def _is_spa_path(path: str) -> bool:
         normalized = path.lstrip("/")
         return not normalized.startswith("api/") and "." not in Path(normalized).name
+
+
+def _with_cache_headers(response: Response, resolved_path: str) -> Response:
+    if resolved_path.lstrip("/").startswith("assets/"):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    else:
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response

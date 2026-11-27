@@ -29,13 +29,18 @@ from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.pipeline.backend import DefaultBackend
 from quant.pipeline.daily import (
+    STATUS_CANCELLED,
     STATUS_FAILED,
     STATUS_RUNNING,
+    STEP_NAMES,
     DailyPipeline,
     PipelineResult,
     PipelineSettings,
+    StepResult,
+    normalize_fund_flow_backfill_days,
 )
 from quant.pipeline.notify import DingTalkNotifier
+from quant.tasks.service import TaskConflict, TaskService
 
 # 常量取 "qpln" 的 ASCII；只在本应用内约定，不与事件回补等其它锁冲突
 LOCK_KEY = 0x71706C6E
@@ -74,12 +79,16 @@ class PipelineRunService:
         runner: Runner | None = None,
         data_dir: Path | str | None = None,
         lock_key: int = LOCK_KEY,
+        task_service: TaskService | None = None,
     ) -> None:
         self._connect = connect_fn
         self._runner = runner
         self.data_dir = data_dir
         self.lock_key = lock_key
+        self.task_service = task_service
         self._threads: dict[int, threading.Thread] = {}
+        self._thread_tasks: dict[int, int] = {}
+        self._cancel_events: dict[int, threading.Event] = {}
 
     # ---- 触发 ----
 
@@ -89,9 +98,16 @@ class PipelineRunService:
         *,
         mode: str = "manual",
         force: bool = False,
+        fund_flow_backfill_days: int = 0,
+        parent_task_id: int | None = None,
+        existing_task_id: int | None = None,
     ) -> dict[str, Any]:
         if mode not in MODES:
             raise PipelineStartError(f"未知 mode {mode!r}，可选：{list(MODES)}")
+        try:
+            fund_flow_backfill_days = normalize_fund_flow_backfill_days(fund_flow_backfill_days)
+        except ValueError as exc:
+            raise PipelineStartError(str(exc)) from exc
         conn = self._connect()
         try:
             if not force and not is_trading_day(conn, trade_date):
@@ -99,6 +115,31 @@ class PipelineRunService:
             if not _try_lock(conn, self.lock_key):
                 raise RunInProgress("已有日终运行在执行（advisory lock 被占用）")
             run_id = _create_run(conn, trade_date, mode)
+            task_id: int | None = existing_task_id
+            if self.task_service is not None and self.task_service.available(conn):
+                if existing_task_id is not None:
+                    self.task_service.bind_source(existing_task_id, "pipeline_run", run_id)
+                    self.task_service.progress(
+                        existing_task_id, 0, total=len(STEP_NAMES), message="日终链路开始执行"
+                    )
+                else:
+                    task = self.task_service.create(
+                        name=f"日终链路 {trade_date}",
+                        kind="daily_pipeline",
+                        status="running",
+                        params={
+                            "trade_date": trade_date,
+                            "mode": mode,
+                            "force": force,
+                            "fund_flow_backfill_days": fund_flow_backfill_days,
+                        },
+                        progress_total=len(STEP_NAMES),
+                        source_type="pipeline_run",
+                        source_id=None if parent_task_id is not None else run_id,
+                        parent_task_id=parent_task_id,
+                        conn=conn,
+                    )
+                    task_id = int(task["task_id"])
             conn.commit()
         except Exception:
             _safe_unlock(conn, self.lock_key)
@@ -107,15 +148,24 @@ class PipelineRunService:
 
         thread = threading.Thread(
             target=self._execute,
-            args=(conn, run_id, trade_date, mode),
+            args=(conn, run_id, trade_date, mode, task_id, fund_flow_backfill_days),
             name=f"pipeline-run-{run_id}",
             daemon=True,
         )
         self._threads[run_id] = thread
+        self._cancel_events[run_id] = threading.Event()
+        if task_id is not None:
+            self._thread_tasks[run_id] = task_id
         thread.start()
-        return jsonable(
-            {"run_id": run_id, "trade_date": trade_date, "mode": mode, "status": STATUS_RUNNING}
-        )
+        payload = {
+            "run_id": run_id,
+            "trade_date": trade_date,
+            "mode": mode,
+            "status": STATUS_RUNNING,
+        }
+        if task_id is not None:
+            payload["task_id"] = task_id
+        return jsonable(payload)
 
     def wait_for(self, run_id: int, timeout: float = DEFAULT_WAIT_SECONDS) -> bool:
         """测试/脚本等待后台线程结束；超时返回 False（不杀线程）。"""
@@ -127,35 +177,165 @@ class PipelineRunService:
 
     # ---- 后台执行 ----
 
-    def _execute(self, conn: Connection, run_id: int, trade_date: date, mode: str) -> None:
+    def _execute(
+        self,
+        conn: Connection,
+        run_id: int,
+        trade_date: date,
+        mode: str,
+        task_id: int | None,
+        fund_flow_backfill_days: int = 0,
+    ) -> None:
         try:
             result = (
                 self._runner(trade_date, mode)
                 if self._runner
-                else self._run_default(trade_date, mode)
+                else self._run_default(trade_date, mode, task_id, fund_flow_backfill_days)
             )
             if result is not None:
                 _finish_run(conn, run_id, result)
                 conn.commit()
+                self._sync_task_result(task_id, result)
         except Exception as exc:  # noqa: BLE001 - 后台线程不能把异常丢给调用方
             logger.exception("Web 触发的日终运行 {} 异常：{}", run_id, exc)
+            error = f"{type(exc).__name__}: {exc}"
             try:
-                _fail_run(conn, run_id, f"{type(exc).__name__}: {exc}")
+                _fail_run(conn, run_id, error)
                 conn.commit()
             except Exception:  # noqa: BLE001 - 连失败都写不进去时只能留日志
                 logger.exception("运行 {} 的 failed 状态写入失败", run_id)
+            if task_id is not None and self.task_service is not None:
+                try:
+                    self.task_service.fail(task_id, error)
+                except Exception:  # noqa: BLE001
+                    logger.exception("任务 {} 的 failed 状态写入失败", task_id)
         finally:
             _safe_unlock(conn, self.lock_key)
             conn.close()
             self._threads.pop(run_id, None)
+            self._thread_tasks.pop(run_id, None)
+            self._cancel_events.pop(run_id, None)
 
-    def _run_default(self, trade_date: date, mode: str) -> PipelineResult:
+    def request_cancel(self, run_id: int) -> bool:
+        """活跃运行进入 cancelling；不再伪装成已终止的 abandoned。"""
+        thread = self._threads.get(run_id)
+        if thread is None or not thread.is_alive():
+            return False
+        event = self._cancel_events.setdefault(run_id, threading.Event())
+        event.set()
+        task_id = self._thread_tasks.get(run_id)
+        if self.task_service is not None and task_id is not None:
+            self.task_service.cancel(task_id)
+        return True
+
+    def cancel_task(self, task_id: int) -> dict[str, Any]:
+        if self.task_service is None:
+            raise TaskConflict("任务中心不可用")
+        task = self.task_service.get(task_id)
+        run_id = self._active_run_for_task(task)
+        if run_id is not None:
+            event = self._cancel_events.setdefault(run_id, threading.Event())
+            event.set()
+        return self.task_service.cancel(task_id)
+
+    def abandon_task(self, task_id: int) -> dict[str, Any]:
+        if self.task_service is None:
+            raise TaskConflict("任务中心不可用")
+        task = self.task_service.get(task_id)
+        run_id = self._active_run_for_task(task)
+        if run_id is not None:
+            self.request_cancel(run_id)
+            return self.task_service.get(task_id)
+        return self.task_service.abandon(task_id)
+
+    def _active_run_for_task(self, task: dict[str, Any]) -> int | None:
+        if task.get("kind") != "daily_pipeline" or task.get("source_type") != "pipeline_run":
+            return None
+        run_id = task.get("source_id")
+        if run_id is None:
+            return None
+        thread = self._threads.get(int(run_id))
+        return int(run_id) if thread is not None and thread.is_alive() else None
+
+    def _should_cancel(self, task_id: int | None) -> bool:
+        if task_id is not None:
+            for run_id, mapped_task_id in self._thread_tasks.items():
+                if mapped_task_id == task_id:
+                    event = self._cancel_events.get(run_id)
+                    if event is not None and event.is_set():
+                        return True
+        return bool(
+            self.task_service is not None
+            and task_id is not None
+            and self.task_service.should_cancel(task_id)
+        )
+
+    def _sync_task_result(self, task_id: int | None, result: PipelineResult) -> None:
+        if task_id is None or self.task_service is None:
+            return
+        payload = {"run_id": result.run_id, "status": result.status}
+        try:
+            if result.status == STATUS_CANCELLED:
+                self.task_service.cancelled(task_id, payload)
+            elif result.ok:
+                self.task_service.succeed(task_id, payload)
+            else:
+                self.task_service.fail(task_id, result.error or "日终链路失败")
+        except Exception:  # noqa: BLE001 - 统一任务状态失败不改变原运行结果
+            logger.exception("任务 {} 的终态写入失败", task_id)
+
+    def _run_default(
+        self,
+        trade_date: date,
+        mode: str,
+        task_id: int | None = None,
+        fund_flow_backfill_days: int = 0,
+    ) -> PipelineResult:
         settings = get_settings()
         pipeline_settings = PipelineSettings(
             alert_webhook_url=settings.dingtalk_webhook_url,
             strategy_webhooks=settings.strategy_webhooks,
+            fund_flow_backfill_days=fund_flow_backfill_days,
         )
         conn = self._connect()
+        tasks = self.task_service
+        daily_sync_reuse = (
+            tasks.find_reusable_daily_ingest(task_id, trade_date)
+            if task_id is not None and tasks is not None
+            else None
+        )
+        if daily_sync_reuse is None and task_id is not None and tasks is not None:
+            daily_sync_reuse = tasks.find_partial_daily_ingest(task_id, trade_date)
+            if daily_sync_reuse is not None:
+                daily_sync_reuse["partial"] = True
+                tasks.copy_successful_work_items(task_id, int(daily_sync_reuse["root_task_id"]))
+        alt_completed_channels: set[str] = set()
+        if task_id is not None and tasks is not None:
+            alt_completed_channels = {
+                str(item["unit_key"]).removeprefix("alt:")
+                for item in tasks.work_items(task_id)
+                if str(item.get("unit_key", "")).startswith("alt:")
+                and item.get("status") in {"succeeded", "skipped"}
+            }
+        on_ingest_progress: Callable[[str], None] | None = None
+        on_alt_work_item: Callable[[str, str, int | None, str | None], None] | None = None
+        if task_id is not None and tasks is not None:
+
+            def on_ingest_progress(message: str) -> None:
+                tasks.progress(task_id, 0, total=12, message=message)
+
+            def on_alt_work_item(
+                channel: str, status: str, row_count: int | None, error: str | None
+            ) -> None:
+                tasks.record_work_item(
+                    task_id,
+                    f"alt:{channel}",
+                    channel,
+                    status,
+                    row_count=row_count,
+                    error=error,
+                )
+
         try:
             from quant.notify import build_router
 
@@ -165,7 +345,24 @@ class PipelineRunService:
                 Path(self.data_dir or settings.data_dir),
                 pipeline_settings,
                 notify_router=router,
+                daily_sync_reuse=daily_sync_reuse,
+                on_ingest_progress=on_ingest_progress,
+                alt_completed_channels=alt_completed_channels,
+                on_alt_work_item=on_alt_work_item,
             )
+
+            def parallel_backend_factory() -> DefaultBackend:
+                branch_conn = self._connect()
+                try:
+                    return DefaultBackend(
+                        branch_conn,
+                        Path(self.data_dir or settings.data_dir),
+                        pipeline_settings,
+                    )
+                except Exception:
+                    branch_conn.close()
+                    raise
+
             pipeline = DailyPipeline(
                 backend,
                 pipeline_settings,
@@ -173,8 +370,32 @@ class PipelineRunService:
                 notifier=DingTalkNotifier(),
                 notify_router=router,
                 log_dir=Path("logs") / "pipeline",
+                parallel_backend_factory=parallel_backend_factory,
             )
-            result = pipeline.run(trade_date, mode=mode)
+
+            def should_cancel() -> bool:
+                return self._should_cancel(task_id)
+
+            on_step: Callable[[int, int, StepResult], None] | None = None
+            if task_id is not None and tasks is not None:
+
+                def report_step(current: int, total: int, step: StepResult) -> None:
+                    tasks.progress(
+                        task_id,
+                        current,
+                        total=total,
+                        message=f"步骤 {step.name}：{step.status}",
+                        detail=step.to_dict(),
+                    )
+
+                on_step = report_step
+
+            result = pipeline.run(
+                trade_date,
+                mode=mode,
+                should_cancel=should_cancel,
+                on_step=on_step,
+            )
             conn.commit()
             return result
         except Exception:

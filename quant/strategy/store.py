@@ -226,6 +226,13 @@ def set_strategy_status(
         return cur.rowcount > 0
 
 
+def delete_strategy(conn: Connection, strategy_id: int) -> bool:
+    """按 ID 删除单个策略版本，不影响同名其他版本。"""
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM strategy_config WHERE strategy_id = %s", (strategy_id,))
+        return cur.rowcount > 0
+
+
 @dataclass(frozen=True)
 class BoardWrite:
     """一次榜单整集替换的实测写量（票 57）。

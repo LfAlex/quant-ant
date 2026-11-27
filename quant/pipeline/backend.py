@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -21,11 +21,16 @@ from quant.core.config import get_settings
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.data.adjust import AdjustmentEngine
+from quant.data.calendar import open_days
 from quant.data.events import load_events
 from quant.data.index_members import load_index_daily
-from quant.data.ingestion.alt_refresh import AltRefreshSettings, refresh_alt_data
+from quant.data.ingestion.alt_refresh import (
+    AltRefreshCancelled,
+    AltRefreshSettings,
+    refresh_alt_data,
+)
 from quant.data.ingestion.cross_validation import run_cross_validation
-from quant.data.ingestion.daily_sync import sync_symbols_parallel
+from quant.data.ingestion.daily_sync import SyncSummary, sync_symbols_parallel
 from quant.data.news.gate import GATE_FAIL, news_freshness
 from quant.data.news.providers import build_providers
 from quant.data.news.runner import run_news_ingest
@@ -52,6 +57,7 @@ from quant.strategy.engine import ConfigurableStrategy, Signal
 from quant.strategy.store import StoredStrategy, list_strategies, save_signals
 
 _GROWTH_PREFIXES = ("300", "301", "688", "689")
+_LONG_PRICE_CACHE_ATTR = "_quant_default_backend_long_price_cache"
 _SNAPSHOT_SCHEMA = pd.Index(
     [
         "strategy_id",
@@ -97,35 +103,111 @@ class DefaultBackend:
         *,
         log_dir: Path | None = None,
         notify_router: NotifyRouter | None = None,
+        daily_sync_reuse: dict[str, Any] | None = None,
+        on_ingest_progress: Callable[[str], None] | None = None,
+        alt_completed_channels: set[str] | None = None,
+        on_alt_work_item: Callable[[str, str, int | None, str | None], None] | None = None,
     ) -> None:
         self.conn = conn
         self.data_dir = Path(data_dir)
         self.settings = settings or PipelineSettings()
         self.log_dir = Path(log_dir) if log_dir is not None else Path("logs")
         self.notify_router = notify_router
+        self.daily_sync_reuse = daily_sync_reuse
+        self.on_ingest_progress = on_ingest_progress
+        self.alt_completed_channels = alt_completed_channels or set()
+        self.on_alt_work_item = on_alt_work_item
         self._daily_index_cache: dict[str, list[Path]] | None = None
+
+    def commit(self) -> None:
+        self.conn.commit()
+
+    def rollback(self) -> None:
+        self.conn.rollback()
+
+    def close(self) -> None:
+        self.conn.close()
 
     # ---- 1. 双源拉当日数据 ----
 
     def ingest(self, ctx: PipelineContext) -> dict[str, Any]:
+        # 日线分区和行情都可能在 ingest 中更新；重试也不能沿用上一轮读取结果。
+        self._daily_index_cache = None
+        if hasattr(ctx, _LONG_PRICE_CACHE_ATTR):
+            delattr(ctx, _LONG_PRICE_CACHE_ATTR)
         infos = self._trading_symbols(ctx.trade_date)
         ctx.symbols = [info.symbol for info in infos]
         if not infos:
             raise RuntimeError("股票池为空（stock 表无可交易日标的）")
 
-        summary = sync_symbols_parallel(
-            self.data_dir,
-            ctx.symbols,
-            ctx.trade_date - timedelta(days=7),
-            ctx.trade_date,
-            workers=self.settings.daily_sync_workers,
-            log_dir=self.log_dir,
-        )
+        reused = self.daily_sync_reuse
+        partial_reuse = reused is not None and reused.get("partial") is True
+        if reused is not None and not partial_reuse:
+            result = reused["result"]
+            summary = SyncSummary(
+                written=int(result["written"]),
+                ok=int(result["ok"]),
+                up_to_date=int(result["up_to_date"]),
+                empty=int(result["empty"]),
+                failures=dict(result["failures"]),
+            )
+            if self.on_ingest_progress is not None:
+                self.on_ingest_progress(f"复用前置任务 #{reused['task_id']}，跳过全市场日线抓取")
+        else:
+            result = reused["result"] if reused is not None else {}
+            summary = SyncSummary(
+                written=int(result.get("written", 0)),
+                ok=int(result.get("ok", 0)),
+                up_to_date=int(result.get("up_to_date", 0)),
+                empty=int(result.get("empty", 0)),
+            )
+            previous_failures = result.get("failures", {})
+            symbols_to_sync = (
+                [symbol for symbol in ctx.symbols if symbol in previous_failures]
+                if partial_reuse
+                else list(ctx.symbols)
+            )
+            if partial_reuse and self.on_ingest_progress is not None:
+                self.on_ingest_progress(
+                    f"复用前置任务 #{reused['task_id']} 的成功单元，"
+                    f"仅补拉 {len(symbols_to_sync)} 只失败标的"
+                )
+
+            def report_sync_progress(done: int, total: int, current: SyncSummary) -> None:
+                if self.on_ingest_progress is not None:
+                    self.on_ingest_progress(f"日线同步 {done}/{total}：{current.status_text()}")
+
+            if symbols_to_sync:
+                sync_start = ctx.trade_date - timedelta(days=7)
+                expected_by_symbol = self._daily_expected_days(infos, sync_start, ctx.trade_date)
+                synced = sync_symbols_parallel(
+                    self.data_dir,
+                    symbols_to_sync,
+                    sync_start,
+                    ctx.trade_date,
+                    workers=self.settings.daily_sync_workers,
+                    log_dir=self.log_dir,
+                    progress_every=100,
+                    on_progress=report_sync_progress,
+                    expected_by_symbol=expected_by_symbol,
+                )
+                if partial_reuse:
+                    summary.written += synced.written
+                    summary.ok += synced.ok
+                    summary.up_to_date += synced.up_to_date
+                    summary.empty += synced.empty
+                    summary.failures = synced.failures
+                else:
+                    summary = synced
         failures = summary.failures
         if len(failures) == len(ctx.symbols):
             raise RuntimeError(f"全部 {len(ctx.symbols)} 只股票拉取失败")
 
+        if self.on_ingest_progress is not None:
+            self.on_ingest_progress("另类数据刷新中")
         alt = self._refresh_alt(ctx, ctx.symbols, failures)
+        if self.on_ingest_progress is not None:
+            self.on_ingest_progress("另类数据刷新完成")
         detail: dict[str, Any] = {
             "symbols": len(ctx.symbols),
             "written": summary.written,
@@ -135,6 +217,9 @@ class DefaultBackend:
             "empty": summary.empty,
             "failed": len(failures),
             "failures": dict(list(failures.items())[:20]),
+            "daily_sync_reused": reused is not None,
+            "daily_sync_partial_reuse": partial_reuse,
+            "reused_task_id": reused["task_id"] if reused is not None else None,
             "alt": alt,
         }
         if alt.get("failures"):
@@ -152,12 +237,24 @@ class DefaultBackend:
             return {"skipped": True}
         settings = AltRefreshSettings(
             symbol_limit=self.settings.alt_symbol_limit,
+            fund_flow_backfill_days=self.settings.fund_flow_backfill_days,
             per_symbol_timeout=self.settings.alt_per_symbol_timeout,
             marker_path=self.data_dir / "alt_refresh_marker.json",
         )
         try:
-            result = refresh_alt_data(self.conn, ctx.trade_date, symbols, settings=settings)
+            result = refresh_alt_data(
+                self.conn,
+                ctx.trade_date,
+                symbols,
+                settings=settings,
+                should_cancel=ctx.should_cancel,
+                completed_channels=self.alt_completed_channels,
+                on_work_item=self.on_alt_work_item,
+                on_progress=self.on_ingest_progress,
+            )
             self.conn.commit()
+        except AltRefreshCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001 - 整体另类刷新失败不阻断日线主链路
             failures["alt:refresh"] = f"{type(exc).__name__}: {exc}"
             logger.warning("另类数据整体刷新失败：{}", exc)
@@ -250,7 +347,7 @@ class DefaultBackend:
             ]
         )
         start = min(ctx.recompute_dates) - timedelta(days=lookback)
-        data = self._build_factor_data(ctx.symbols, start, ctx.trade_date)
+        data = self._build_factor_data(ctx.symbols, start, ctx.trade_date, ctx=ctx)
         engine = LocalFactorEngine(self.conn)
         input_hash = _factor_data_hash(data)
 
@@ -319,15 +416,25 @@ class DefaultBackend:
         config: StrategyConfig,
         start: date,
         end: date,
+        symbols: Sequence[str] | None = None,
     ) -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """准备一次策略回测所需的因子面板、截面元数据、行情与基准。"""
-        symbols = self._backtest_symbols(start, end)
-        if not symbols:
+        requested_symbols = list(symbols) if symbols is not None else None
+        universe = (
+            self._backtest_symbols(start, end)
+            if requested_symbols is None
+            else self._backtest_symbols(start, end, requested_symbols)
+        )
+        if not universe:
+            if requested_symbols is not None:
+                raise ValueError("指定股票在回测区间内不存在、尚未上市或已退市，无法回测")
             raise RuntimeError("股票池为空，无法回测")
         panels = self._load_panels(config, start, end)
-        bars = self._load_long_prices(symbols, start, end)
-        meta = self._build_meta(symbols, start, end, long=bars)
+        bars = self._load_long_prices(universe, start, end)
+        meta = self._build_meta(universe, start, end, long=bars)
         if meta.empty:
+            if requested_symbols is not None:
+                raise ValueError(f"指定股票在 {start}~{end} 无有效行情数据，无法回测")
             raise ValueError(f"{start}~{end} 缺少行情数据，无法回测")
         benchmark = load_index_daily(self.data_dir, config.backtest.benchmark)
         if benchmark is None or benchmark.empty:
@@ -336,20 +443,48 @@ class DefaultBackend:
             )
         return panels, meta, to_qfq_bars(bars), benchmark
 
-    def _backtest_symbols(self, start: date, end: date) -> list[str]:
+    def _backtest_symbols(
+        self,
+        start: date,
+        end: date,
+        symbols: Sequence[str] | None = None,
+    ) -> list[str]:
         """回测股票池：区间结束前已上市、且未在区间开始前退市的标的。"""
-        with self.conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT s.symbol
-                FROM stock s
-                LEFT JOIN delisting_info d ON d.symbol = s.symbol
-                WHERE s.list_date <= %s
-                  AND (d.delist_date IS NULL OR d.delist_date > %s)
-                ORDER BY s.symbol
-                """,
-                (end, start),
+        requested: list[str] | None = None
+        if symbols is not None:
+            requested = list(
+                dict.fromkeys(
+                    str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()
+                )
             )
+            if not requested:
+                raise ValueError("回测股票范围为空，请指定至少一只股票")
+        with self.conn.cursor() as cur:
+            if requested is None:
+                cur.execute(
+                    """
+                    SELECT s.symbol
+                    FROM stock s
+                    LEFT JOIN delisting_info d ON d.symbol = s.symbol
+                    WHERE s.list_date <= %s
+                      AND (d.delist_date IS NULL OR d.delist_date > %s)
+                    ORDER BY s.symbol
+                    """,
+                    (end, start),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT s.symbol
+                    FROM stock s
+                    LEFT JOIN delisting_info d ON d.symbol = s.symbol
+                    WHERE s.list_date <= %s
+                      AND (d.delist_date IS NULL OR d.delist_date > %s)
+                      AND s.symbol = ANY(%s)
+                    ORDER BY s.symbol
+                    """,
+                    (end, start, requested),
+                )
             return [str(row[0]) for row in cur.fetchall()]
 
     # ---- 5. 策略打分 ----
@@ -361,7 +496,7 @@ class DefaultBackend:
             return {"strategies": 0, "signals": 0}
 
         start = ctx.trade_date - timedelta(days=self.settings.factor_lookback_days)
-        meta = self._build_meta(ctx.symbols, start, ctx.trade_date)
+        meta = self._build_meta(ctx.symbols, start, ctx.trade_date, ctx=ctx)
         if meta.empty:
             raise ValueError(f"缺少 {ctx.trade_date} 之前的行情数据，无法构建截面")
         if ctx.trade_date not in set(meta.index.get_level_values("trade_date")):
@@ -370,12 +505,13 @@ class DefaultBackend:
         counts: dict[str, int] = {}
         failures: dict[str, str] = {}
         unavailable: dict[str, list[str]] = {}
+        panel_cache: dict[tuple[str, date, date], pd.DataFrame] = {}
         for item in configs:
             name = item.config.name
             ctx.filter_unavailable.pop(item.strategy_id, None)
             strategy: ConfigurableStrategy | None = None
             try:
-                panels = self._load_panels(item.config, start, ctx.trade_date)
+                panels = self._load_panels(item.config, start, ctx.trade_date, cache=panel_cache)
                 strategy = ConfigurableStrategy(item.config, factor_panels=panels, meta=meta)
                 generated = strategy.generate_signals(ctx.trade_date)
             except Exception as exc:  # noqa: BLE001 - 单策略失败出空榜
@@ -475,7 +611,7 @@ class DefaultBackend:
             item.config.confirm.lookback_days for item in configs if item.config.confirm
         )
         start = ctx.trade_date - timedelta(days=max_lookback * 2 + 30)
-        long = self._load_long_prices(ctx.symbols, start, ctx.trade_date)
+        long = self._load_long_prices(ctx.symbols, start, ctx.trade_date, ctx=ctx)
         if long.empty:
             return {"skipped": True, "reason": "缺少行情数据", "warn": True}
 
@@ -601,6 +737,34 @@ class DefaultBackend:
 
     # ---- 内部：股票池与数据组装 ----
 
+    def _daily_expected_days(
+        self, infos: Sequence[_SymbolInfo], start: date, end: date
+    ) -> dict[str, set[date]]:
+        """按交易日历和上市/退市边界确定每票必须存在的日线日期。"""
+        days = open_days(self.conn, start, end)
+        symbols = [info.symbol for info in infos]
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.symbol, s.list_date, d.delist_date
+                FROM stock s
+                LEFT JOIN delisting_info d ON d.symbol = s.symbol
+                WHERE s.symbol = ANY(%s)
+                """,
+                (symbols,),
+            )
+            rows = cur.fetchall()
+        metadata = {str(row[0]): (row[1], row[2]) for row in rows}
+        return {
+            info.symbol: {
+                day
+                for day in days
+                if day >= metadata[info.symbol][0]
+                and (metadata[info.symbol][1] is None or day < metadata[info.symbol][1])
+            }
+            for info in infos
+        }
+
     def _trading_symbols(self, trade_date: date) -> list[_SymbolInfo]:
         with self.conn.cursor() as cur:
             cur.execute(
@@ -670,7 +834,34 @@ class DefaultBackend:
                 kept.append(path)
         return kept
 
-    def _load_long_prices(self, symbols: Sequence[str], start: date, end: date) -> pd.DataFrame:
+    @staticmethod
+    def _context_long_price_cache(
+        ctx: PipelineContext,
+    ) -> dict[tuple[tuple[str, ...], date, date], pd.DataFrame]:
+        cache = getattr(ctx, _LONG_PRICE_CACHE_ATTR, None)
+        if cache is None:
+            cache = {}
+            setattr(ctx, _LONG_PRICE_CACHE_ATTR, cache)
+        return cast(dict[tuple[tuple[str, ...], date, date], pd.DataFrame], cache)
+
+    def _load_long_prices(
+        self,
+        symbols: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        ctx: PipelineContext | None = None,
+    ) -> pd.DataFrame:
+        if ctx is None:
+            return self._read_long_prices(symbols, start, end)
+        cache = self._context_long_price_cache(ctx)
+        key = (tuple(symbols), start, end)
+        if key not in cache:
+            cache[key] = self._read_long_prices(symbols, start, end)
+        # 各步骤拿到独立副本，调用方的列改写不会污染后续 signals / confirm。
+        return cache[key].copy()
+
+    def _read_long_prices(self, symbols: Sequence[str], start: date, end: date) -> pd.DataFrame:
         engine = AdjustmentEngine(load_events(self.conn))
         index = self._daily_index()
         pending = [(symbol, self._window_paths(index.get(symbol, []), start)) for symbol in symbols]
@@ -702,8 +893,15 @@ class DefaultBackend:
             return pd.DataFrame()
         return cast(pd.DataFrame, pd.concat(frames, ignore_index=True))
 
-    def _build_factor_data(self, symbols: Sequence[str], start: date, end: date) -> FactorData:
-        long = self._load_long_prices(symbols, start, end)
+    def _build_factor_data(
+        self,
+        symbols: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        ctx: PipelineContext | None = None,
+    ) -> FactorData:
+        long = self._load_long_prices(symbols, start, end, ctx=ctx)
         if long.empty:
             return FactorData()
 
@@ -754,13 +952,14 @@ class DefaultBackend:
         end: date,
         *,
         long: pd.DataFrame | None = None,
+        ctx: PipelineContext | None = None,
     ) -> pd.DataFrame:
         if long is None:
-            long = self._load_long_prices(symbols, start, end)
+            long = self._load_long_prices(symbols, start, end, ctx=ctx)
         if long.empty:
             return pd.DataFrame()
 
-        boards = self._board_map([info.symbol for info in self._trading_symbols(end)])
+        boards = {info.symbol: info.board for info in self._trading_symbols(end)}
         frame = cast(
             pd.DataFrame,
             long[["date", "symbol", "close", "volume", "amount", "turnover_rate"]].copy(),
@@ -783,13 +982,11 @@ class DefaultBackend:
         else:
             frame["tradestatus"] = 1
 
-        ratio = cast(
-            pd.Series,
-            frame.apply(
-                lambda row: self._limit_ratio(str(row["symbol"]), bool(row["is_st"])),
-                axis=1,
-            ),
-        )
+        symbol_text = frame["symbol"].astype(str)
+        ratio = pd.Series(np.where(frame["is_st"], 0.05, 0.10), index=frame.index, dtype=float)
+        ratio.loc[symbol_text.str.startswith(_GROWTH_PREFIXES)] = 0.20
+        suffix = symbol_text.str.extract(r"^[^.]*\.(.*)$", expand=False).fillna("")
+        ratio.loc[suffix.str.upper().eq("BJ")] = 0.30
         prev = cast(pd.Series, pd.to_numeric(frame["pre_close"], errors="coerce"))
         close = cast(pd.Series, pd.to_numeric(frame["close"], errors="coerce"))
         frame["limit_up"] = close >= (prev * (1 + ratio)).round(2) - 0.001
@@ -841,15 +1038,27 @@ class DefaultBackend:
         return cast(pd.DataFrame, meta.sort_index())
 
     def _load_panels(
-        self, config: StrategyConfig, start: date, end: date
+        self,
+        config: StrategyConfig,
+        start: date,
+        end: date,
+        *,
+        cache: dict[tuple[str, date, date], pd.DataFrame] | None = None,
     ) -> dict[str, pd.DataFrame]:
         constraints = list(config.filters.factor_min) + list(config.filters.factor_max)
         required = list(dict.fromkeys([*config.factor_names, *constraints]))
         panels: dict[str, pd.DataFrame] = {}
         for name in required:
+            key = (name, start, end)
+            if cache is not None and key in cache:
+                panels[name] = cache[key].copy()
+                continue
             frame = load_factor_values(self.data_dir, name, start=start, end=end)
             if frame.empty:
                 raise ValueError(f"因子 {name} 在 {start}~{end} 无落盘值")
+            if cache is not None:
+                cache[key] = frame
+                frame = frame.copy()
             panels[name] = frame
         return panels
 
@@ -1042,7 +1251,8 @@ class DefaultBackend:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT symbol, sw_name, effective_date
+                -- 因子侧沿用一级行业口径（parent_name），避免分组过碎影响中性化
+                SELECT symbol, COALESCE(parent_name, sw_name) AS sw_name, effective_date
                 FROM sw_industry_map
                 WHERE symbol = ANY(%s) AND effective_date <= %s
                 ORDER BY symbol, effective_date
