@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Alert,
-  AutoComplete,
   Button,
   Card,
   Col,
@@ -13,15 +12,18 @@ import {
   Input,
   InputNumber,
   Modal,
+  Popconfirm,
   Row,
   Select,
   Space,
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from "antd";
+import { QuestionCircleOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
 import { api, errorText } from "../api.js";
 import LineageModal from "../components/LineageModal.jsx";
@@ -33,6 +35,25 @@ const STATUS_OPTIONS = [
 ];
 
 const STATUS_COLORS = { draft: "default", active: "success", retired: "warning" };
+
+export function strategyStatusRequest(strategyId, status) {
+  return {
+    path: `/api/strategies/${strategyId}/status`,
+    body: { status },
+  };
+}
+
+export function strategyDeleteUrl(strategyId) {
+  return `/api/strategies/${strategyId}`;
+}
+
+export function strategyStatusText(status) {
+  return status === "active" ? "已激活" : "未激活";
+}
+
+export function strategyStatusLabel(status) {
+  return `${strategyStatusText(status)}（${status}）`;
+}
 
 const BOARD_OPTIONS = ["主板", "创业板", "科创板", "北交所"].map((value) => ({
   value,
@@ -50,14 +71,44 @@ const DEAL_OPTIONS = [
   { value: "current_bar", label: "当根 K 线" },
 ];
 
-const PREPROCESS_OPTIONS = [
-  "winsorize",
-  "zscore",
-  "negate",
-  "fill_nan_median",
-  "neutralize_industry",
-  "neutralize_size",
-].map((value) => ({ value, label: value }));
+export const PREPROCESS_OPTIONS = [
+  { value: "winsorize", label: "MAD 去极值" },
+  { value: "zscore", label: "Z-score 标准化" },
+  { value: "negate", label: "取反" },
+  { value: "fill_nan_median", label: "截面中位数填充" },
+  { value: "neutralize_industry", label: "行业中性化" },
+  { value: "neutralize_size", label: "市值中性化" },
+];
+
+const PREPROCESS_HELP = (
+  <div style={{ maxWidth: 430 }}>
+    <div>在每个交易日截面上，按所选先后顺序处理当前因子，处理后再按权重合成分数。</div>
+    <div style={{ marginTop: 6 }}>用于去极值、统一量纲、调整方向、填补缺失及剔除行业/市值影响；不会修改原始行情，也不是股票池过滤。</div>
+    <div style={{ marginTop: 6 }}>例如：MAD 去极值 → Z-score 标准化 → 行业中性化。顺序会影响结果。</div>
+  </div>
+);
+
+export function strategyFactorOptions(factors) {
+  return factors.map((factor) => ({
+    value: factor.name,
+    label: `${factor.display_name}（${factor.name}） · ${factor.category}`,
+  }));
+}
+
+export function strategyFactorFilterOption(input, option) {
+  return String(option?.label ?? option?.value ?? "")
+    .toLowerCase()
+    .includes(input.trim().toLowerCase());
+}
+
+export function strategyIndustryOptions(industries, ...selectedGroups) {
+  const names = [industries, ...selectedGroups]
+    .flatMap((group) => Array.isArray(group) ? group : [])
+    .filter(Boolean);
+  return [...new Set(names)]
+    .sort((left, right) => left.localeCompare(right, "zh-CN"))
+    .map((value) => ({ value, label: value }));
+}
 
 function defaultConfig(name = "新策略") {
   return {
@@ -108,7 +159,7 @@ function cleanObject(value) {
   return value;
 }
 
-function configFromForm(values) {
+export function configFromForm(values) {
   const filters = values.filters || {};
   const selection = values.selection || {};
   const backtest = values.backtest || {};
@@ -212,32 +263,56 @@ export default function StrategyPage() {
   const [saveErrors, setSaveErrors] = useState(null);
   const [saving, setSaving] = useState(false);
   const [factors, setFactors] = useState([]);
+  const [industries, setIndustries] = useState([]);
   const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneId, setCloneId] = useState(null);
   const [cloneName, setCloneName] = useState("");
   const [cloning, setCloning] = useState(false);
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [listLoading, setListLoading] = useState(false);
+  const [rowActionId, setRowActionId] = useState(null);
+  const [editorOpen, setEditorOpen] = useState(false);
 
   const factorsValue = Form.useWatch("factors", form) || [];
+  const industryExcludeValue = Form.useWatch(["filters", "industry_exclude"], form) || [];
+  const industryIncludeValue = Form.useWatch(["filters", "industry_include"], form) || [];
+  const industryOptions = useMemo(
+    () => strategyIndustryOptions(industries, industryExcludeValue, industryIncludeValue),
+    [industries, industryExcludeValue, industryIncludeValue]
+  );
   const weightTotal = useMemo(
     () => factorsValue.reduce((total, item) => total + (Number(item?.weight) || 0), 0),
     [factorsValue]
   );
 
-  const loadStrategies = async (selectId) => {
-    const rows = await api.get("/api/strategies");
-    setStrategies(rows);
-    return rows;
+  const loadStrategies = async () => {
+    setListLoading(true);
+    try {
+      const rows = await api.get("/api/strategies");
+      setStrategies(rows);
+      return rows;
+    } finally {
+      setListLoading(false);
+    }
+  };
+
+  const refreshStrategies = async () => {
+    try {
+      await loadStrategies();
+    } catch (error) {
+      message.error(`刷新策略列表失败：${errorText(error)}`);
+    }
   };
 
   useEffect(() => {
     Promise.all([loadStrategies(), api.get("/api/factors")])
-      .then(([rows, factorRows]) => {
+      .then(([, factorRows]) => {
         setFactors(factorRows);
-        const preferred = rows.find((row) => row.status === "active") || rows[0];
-        if (preferred) {
-          selectStrategy(preferred.strategy_id);
-        }
       })
       .catch((error) => message.error(`初始化失败：${errorText(error)}`));
+    api.get("/api/industries")
+      .then(setIndustries)
+      .catch((error) => message.warning(`行业列表加载失败：${errorText(error)}`));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -255,6 +330,7 @@ export default function StrategyPage() {
       setStatus(data.status);
       setSaveErrors(null);
       applyConfig(data.config);
+      setEditorOpen(true);
     } catch (error) {
       message.error(`加载策略失败：${errorText(error)}`);
     }
@@ -307,6 +383,17 @@ export default function StrategyPage() {
     setStatus("draft");
     setSaveErrors(null);
     applyConfig(config);
+    setEditorOpen(true);
+  };
+
+  const closeEditor = () => {
+    setEditorOpen(false);
+    setCurrentId(null);
+    setDetail(null);
+    setStatus("draft");
+    setSaveErrors(null);
+    form.resetFields();
+    applyConfig(defaultConfig());
   };
 
   const buildPayload = () => {
@@ -332,17 +419,13 @@ export default function StrategyPage() {
           payload,
           { status }
         );
-        setDetail(saved);
-        setStatus(saved.status);
-        applyConfig(saved.config);
         message.success(`已保存 ${saved.name} v${saved.version}`);
       } else {
         const saved = await api.post("/api/strategies", payload, { status });
         message.success(`已创建 ${saved.name} v${saved.version}`);
-        await loadStrategies();
-        await selectStrategy(saved.strategy_id);
       }
-      await loadStrategies();
+      closeEditor();
+      await refreshStrategies();
     } catch (error) {
       if (error instanceof Error && Array.isArray(error.payload?.detail)) {
         setSaveErrors(error.payload.detail);
@@ -355,20 +438,31 @@ export default function StrategyPage() {
     }
   };
 
+  const openClone = (row) => {
+    const strategyId = row?.strategy_id ?? currentId;
+    if (!strategyId) {
+      return;
+    }
+    setCloneId(strategyId);
+    setCloneName(`${row?.name ?? detail?.name ?? "策略"}-副本`);
+    setCloneOpen(true);
+  };
+
   const handleClone = async () => {
-    if (!currentId || !cloneName.trim()) {
+    if (!cloneId || !cloneName.trim()) {
       return;
     }
     setCloning(true);
     try {
-      const cloned = await api.post(`/api/strategies/${currentId}/clone`, {
+      const cloned = await api.post(`/api/strategies/${cloneId}/clone`, {
         name: cloneName.trim(),
         status: "draft",
       });
       message.success(`已克隆为 ${cloned.name} v${cloned.version}`);
       setCloneOpen(false);
+      setCloneId(null);
       setCloneName("");
-      await loadStrategies();
+      await refreshStrategies();
       await selectStrategy(cloned.strategy_id);
     } catch (error) {
       message.error(`克隆失败：${errorText(error)}`);
@@ -377,13 +471,159 @@ export default function StrategyPage() {
     }
   };
 
-  const factorOptions = factors.map((factor) => ({
-    value: factor.name,
-    label: `${factor.name} · ${factor.category}`,
-  }));
+  const handleRowStatus = async (row) => {
+    const nextStatus = row.status === "active" ? "retired" : "active";
+    const request = strategyStatusRequest(row.strategy_id, nextStatus);
+    setRowActionId(row.strategy_id);
+    try {
+      const updated = await api.patch(request.path, request.body);
+      if (currentId === row.strategy_id) {
+        setDetail(updated);
+        setStatus(updated.status);
+      }
+      await loadStrategies();
+      message.success(
+        `${updated.name} v${updated.version}已${nextStatus === "active" ? "激活" : "停用"}`
+      );
+    } catch (error) {
+      message.error(`状态更新失败：${errorText(error)}`);
+    } finally {
+      setRowActionId(null);
+    }
+  };
+
+  const handleDelete = async (row) => {
+    setRowActionId(row.strategy_id);
+    try {
+      await api.del(strategyDeleteUrl(row.strategy_id));
+      message.success(`已删除 ${row.name} v${row.version}`);
+      if (currentId === row.strategy_id) {
+        closeEditor();
+      }
+      await refreshStrategies();
+    } catch (error) {
+      message.error(`删除失败：${errorText(error)}`);
+    } finally {
+      setRowActionId(null);
+    }
+  };
+
+  const filteredStrategies = useMemo(
+    () => strategies.filter((row) => {
+      if (statusFilter === "all") {
+        return true;
+      }
+      if (statusFilter === "inactive") {
+        return row.status !== "active";
+      }
+      return row.status === statusFilter;
+    }),
+    [statusFilter, strategies]
+  );
+
+  const factorOptions = strategyFactorOptions(factors);
 
   return (
     <div className="page-stack">
+      <Card
+        title="策略配置列表"
+        extra={
+          <Space wrap>
+            <Select
+              value={statusFilter}
+              onChange={setStatusFilter}
+              style={{ width: 120 }}
+              options={[
+                { value: "all", label: "全部状态" },
+                { value: "active", label: "已激活" },
+                { value: "inactive", label: "未激活" },
+              ]}
+            />
+            <Button onClick={refreshStrategies} loading={listLoading}>刷新</Button>
+            <Button type="primary" onClick={createNew}>新增策略配置</Button>
+          </Space>
+        }
+      >
+        <Table
+          rowKey="strategy_id"
+          loading={listLoading}
+          dataSource={filteredStrategies}
+          scroll={{ x: 1180 }}
+          pagination={{ pageSize: 10, showTotal: (total) => `共 ${total} 个版本` }}
+          locale={{ emptyText: <Empty description="暂无符合条件的策略配置" /> }}
+          columns={[
+            { title: "策略名", dataIndex: "name", width: 180, fixed: "left" },
+            { title: "版本", dataIndex: "version", width: 80, render: (value) => `v${value}` },
+            {
+              title: "状态",
+              dataIndex: "status",
+              width: 160,
+              render: (value) => (
+                <Tag color={STATUS_COLORS[value] || "default"}>{strategyStatusLabel(value)}</Tag>
+              ),
+            },
+            {
+              title: "配置哈希",
+              dataIndex: "config_hash",
+              width: 150,
+              render: (value) => value?.slice(0, 12) || "-",
+            },
+            {
+              title: "操作",
+              key: "actions",
+              width: 570,
+              fixed: "right",
+              render: (_, row) => (
+                <Space size={0} wrap>
+                  <Button type="link" size="small" onClick={() => selectStrategy(row.strategy_id)}>
+                    编辑/查看
+                  </Button>
+                  <Button type="link" size="small" onClick={() => openClone(row)}>克隆</Button>
+                  <Button
+                    type="link"
+                    size="small"
+                    onClick={() => navigate(`/backtest?strategy=${row.strategy_id}`)}
+                  >
+                    回测
+                  </Button>
+                  <LineageModal strategyId={row.strategy_id} />
+                  <Popconfirm
+                    title={row.status === "active" ? "确认停用该策略版本？" : "确认激活该策略版本？"}
+                    description={row.status === "active" ? "停用不会删除历史数据。" : "激活前将执行策略可满足性检查。"}
+                    onConfirm={() => handleRowStatus(row)}
+                    okButtonProps={{ loading: rowActionId === row.strategy_id }}
+                  >
+                    <Button type="link" size="small">
+                      {row.status === "active" ? "停用" : "激活"}
+                    </Button>
+                  </Popconfirm>
+                  <Popconfirm
+                    title="确认删除该策略版本？"
+                    description="仅删除当前版本；存在任务或研究历史引用时将被拒绝。"
+                    onConfirm={() => handleDelete(row)}
+                    okButtonProps={{ danger: true, loading: rowActionId === row.strategy_id }}
+                    okText="删除"
+                  >
+                    <Button type="link" size="small" danger>删除</Button>
+                  </Popconfirm>
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </Card>
+
+      <Modal
+        title={detail ? `策略配置 · ${detail.name} v${detail.version}` : "新增策略配置"}
+        open={editorOpen}
+        onCancel={closeEditor}
+        footer={null}
+        width={1400}
+        maskClosable={!saving}
+        closable={!saving}
+        keyboard={!saving}
+      >
+        <div className="page-stack">
       <Card>
         <div className="toolbar">
           <Select
@@ -400,10 +640,7 @@ export default function StrategyPage() {
           <Space wrap>
             <Button onClick={createNew}>新建</Button>
             <Button
-              onClick={() => {
-                setCloneName(currentId ? `${detail?.name || "策略"}-副本` : "");
-                setCloneOpen(true);
-              }}
+              onClick={() => openClone()}
               disabled={!currentId}
             >
               克隆
@@ -479,7 +716,14 @@ export default function StrategyPage() {
                 </Col>
               </Row>
 
-              <Divider orientation="left">因子权重</Divider>
+              <Divider orientation="left">
+                <Space size={6}>
+                  <span>因子权重与预处理</span>
+                  <Tooltip title={PREPROCESS_HELP} placement="topLeft">
+                    <QuestionCircleOutlined aria-label="预处理流水线说明" style={{ color: "#1677ff", cursor: "help" }} />
+                  </Tooltip>
+                </Space>
+              </Divider>
               <Form.List name="factors">
                 {(fields, { add, remove }) => (
                   <div className="page-stack">
@@ -491,14 +735,11 @@ export default function StrategyPage() {
                             rules={[{ required: true, message: "选择因子" }]}
                             style={{ marginBottom: 8 }}
                           >
-                            <AutoComplete
-                              placeholder="因子名（可从库中选择或输入）"
+                            <Select
+                              showSearch
+                              placeholder="选择因子（中英文搜索）"
                               options={factorOptions}
-                              filterOption={(input, option) =>
-                                String(option?.label ?? option?.value ?? "")
-                                  .toLowerCase()
-                                  .includes(input.toLowerCase())
-                              }
+                              filterOption={strategyFactorFilterOption}
                             />
                           </Form.Item>
                         </Col>
@@ -597,7 +838,13 @@ export default function StrategyPage() {
                     name={["filters", "industry_exclude"]}
                     label="排除行业"
                   >
-                    <Select mode="tags" placeholder="输入行业名后回车" />
+                    <Select
+                      mode="multiple"
+                      showSearch
+                      optionFilterProp="label"
+                      options={industryOptions}
+                      placeholder="请选择或搜索行业"
+                    />
                   </Form.Item>
                 </Col>
                 <Col xs={24} md={12}>
@@ -605,7 +852,13 @@ export default function StrategyPage() {
                     name={["filters", "industry_include"]}
                     label="仅限行业（空 = 不限）"
                   >
-                    <Select mode="tags" placeholder="输入行业名后回车" />
+                    <Select
+                      mode="multiple"
+                      showSearch
+                      optionFilterProp="label"
+                      options={industryOptions}
+                      placeholder="请选择或搜索行业"
+                    />
                   </Form.Item>
                 </Col>
                 <Col xs={24} md={12}>
@@ -727,11 +980,16 @@ export default function StrategyPage() {
           ) : null}
         </Col>
       </Row>
+        </div>
+      </Modal>
 
       <Modal
         title="克隆策略"
         open={cloneOpen}
-        onCancel={() => setCloneOpen(false)}
+        onCancel={() => {
+          setCloneOpen(false);
+          setCloneId(null);
+        }}
         onOk={handleClone}
         confirmLoading={cloning}
         okText="克隆"

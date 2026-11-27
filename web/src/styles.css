@@ -112,3 +112,36 @@ body,
   gap: 12px;
   flex-wrap: wrap;
 }
+
+.stock-link {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.stock-link-name {
+  font-weight: 600;
+}
+
+.stock-link-code {
+  color: #68738a;
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 12px;
+}
+
+.stock-search-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 450px;
+}
+
+.selected-stock-list {
+  margin-top: 10px;
+}
+
+.curve-chart-note {
+  margin: 0 0 8px;
+}

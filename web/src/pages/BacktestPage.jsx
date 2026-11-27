@@ -1,18 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import {
   Alert,
   Button,
   Card,
   Col,
-  DatePicker,
   Descriptions,
   Empty,
-  Form,
-  InputNumber,
   Row,
   Select,
   Space,
+  Spin,
   Statistic,
   Table,
   Tag,
@@ -20,16 +18,28 @@ import {
   message,
 } from "antd";
 import dayjs from "dayjs";
-import { DownloadOutlined } from "@ant-design/icons";
+import { ArrowLeftOutlined, DownloadOutlined, PlusOutlined } from "@ant-design/icons";
 import EChart from "../components/EChart.jsx";
 import LineageModal from "../components/LineageModal.jsx";
-import { api, compactParams, downloadPdf, errorText } from "../api.js";
+import StockLink from "../components/StockLink.jsx";
+import { api, downloadPdf, errorText } from "../api.js";
 
 const STATUS_COLORS = {
   running: "processing",
   done: "success",
   failed: "error",
 };
+
+const STATUS_LABELS = {
+  running: "执行中",
+  done: "已完成",
+  failed: "失败",
+};
+
+const STATUS_OPTIONS = Object.entries(STATUS_LABELS).map(([value, label]) => ({
+  value,
+  label,
+}));
 
 const CHECK_COLORS = {
   pass: "success",
@@ -43,23 +53,26 @@ const REBALANCE_OPTIONS = [
   { value: "monthly", label: "每月" },
 ];
 
-const DEAL_OPTIONS = [
-  { value: "T1_open", label: "T+1 开盘" },
-  { value: "current_bar", label: "当根 K 线" },
-];
-
-function pct(value, digits = 2) {
+export function pct(value, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return "-";
   }
   return `${(Number(value) * 100).toFixed(digits)}%`;
 }
 
-function num(value, digits = 4) {
+export function num(value, digits = 4) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return "-";
   }
   return Number(value).toFixed(digits);
+}
+
+export function filterBacktestRuns(runs, { strategyId, status } = {}) {
+  return runs.filter(
+    (run) =>
+      (!strategyId || run.strategy_id === strategyId) &&
+      (!status || run.status === status)
+  );
 }
 
 function drawdownSeries(nav) {
@@ -171,19 +184,21 @@ function ValidationPanel({ validation }) {
 }
 
 export default function BacktestPage() {
-  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const { runId } = useParams();
   const [strategies, setStrategies] = useState([]);
   const [runs, setRuns] = useState([]);
   const [report, setReport] = useState(null);
-  const [selectedRunId, setSelectedRunId] = useState(null);
-  const [submitLoading, setSubmitLoading] = useState(false);
+  const [strategyFilter, setStrategyFilter] = useState();
+  const [statusFilter, setStatusFilter] = useState();
   const [loadingRuns, setLoadingRuns] = useState(false);
+  const [runsError, setRunsError] = useState(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState(null);
   const [reportDownloading, setReportDownloading] = useState(null);
-  const [form] = Form.useForm();
-  const pollTimer = useRef(null);
-  const pendingRun = useRef(null);
+  const reportRequest = useRef(0);
 
-  const strategyId = Form.useWatch("strategy_id", form);
+  const isDetail = Boolean(runId);
 
   const handleReport = async (kind) => {
     setReportDownloading(kind);
@@ -200,175 +215,103 @@ export default function BacktestPage() {
     }
   };
 
-  const loadReport = useCallback((runId) => {
-    if (!runId) {
-      setReport(null);
-      return Promise.resolve(null);
+  const loadReport = useCallback(async (targetRunId, { silent = false } = {}) => {
+    const requestId = ++reportRequest.current;
+    if (!silent) {
+      setReportLoading(true);
+      setReportError(null);
     }
-    return api
-      .get(`/api/backtest/${runId}/report`)
-      .then((payload) => {
-        const trades = (payload.trades || []).map((row, index) => ({
-          ...row,
-          key: `${row.trade_date}-${row.symbol}-${row.side}-${index}`,
-        }));
-        setReport({ ...payload, trades });
-        return payload;
-      })
-      .catch((error) => {
-        message.error(`加载回测报告失败：${errorText(error)}`);
+    try {
+      const payload = await api.get(`/api/backtest/${targetRunId}/report`);
+      if (requestId !== reportRequest.current) {
         return null;
-      });
+      }
+      const trades = (payload.trades || []).map((row, index) => ({
+        ...row,
+        key: `${row.trade_date}-${row.symbol}-${row.side}-${index}`,
+      }));
+      setReport({ ...payload, trades });
+      setReportError(null);
+      return payload;
+    } catch (error) {
+      if (requestId === reportRequest.current) {
+        setReportError(errorText(error));
+      }
+      return null;
+    } finally {
+      if (requestId === reportRequest.current) {
+        setReportLoading(false);
+      }
+    }
   }, []);
 
-  const loadRuns = useCallback(
-    (targetStrategy) => {
-      if (!targetStrategy) {
-        setRuns([]);
-        return Promise.resolve([]);
-      }
+  const loadRuns = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
       setLoadingRuns(true);
-      return api
-        .get("/api/backtest/runs", compactParams({ strategy_id: targetStrategy, limit: 50 }))
-        .then((payload) => {
-          setRuns(payload.runs);
-          return payload.runs;
-        })
-        .catch((error) => {
-          message.error(`加载回测记录失败：${errorText(error)}`);
-          return [];
-        })
-        .finally(() => setLoadingRuns(false));
-    },
-    []
-  );
+      setRunsError(null);
+    }
+    try {
+      const payload = await api.get("/api/backtest/runs", { limit: 200 });
+      setRuns(payload.runs || []);
+      setRunsError(null);
+      return payload.runs || [];
+    } catch (error) {
+      setRunsError(errorText(error));
+      return [];
+    } finally {
+      if (!silent) {
+        setLoadingRuns(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     api
       .get("/api/strategies")
-      .then((rows) => {
-        setStrategies(rows);
-        const fromQuery = Number(searchParams.get("strategy"));
-        const preferred =
-          rows.find((row) => row.strategy_id === fromQuery) ||
-          rows.find((row) => row.status === "active") ||
-          rows[0];
-        if (preferred) {
-          form.setFieldValue("strategy_id", preferred.strategy_id);
-        }
-      })
+      .then((rows) => setStrategies(rows || []))
       .catch((error) => message.error(`加载策略失败：${errorText(error)}`));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    if (!strategyId) {
-      return;
+    if (!isDetail) {
+      loadRuns();
     }
-    let cancelled = false;
-    api
-      .get(`/api/strategies/${strategyId}`)
-      .then((detail) => {
-        if (cancelled) {
-          return;
-        }
-        const backtest = detail.config?.backtest || {};
-        form.setFieldsValue({
-          range:
-            backtest.start && backtest.end
-              ? [dayjs(backtest.start), dayjs(backtest.end)]
-              : undefined,
-          rebalance: "monthly",
-          fee: backtest.fee,
-          stamp: backtest.stamp,
-          slippage: backtest.slippage,
-          participation_cap: backtest.participation_cap,
-          initial_cash: backtest.initial_cash,
-          deal: backtest.deal,
-        });
-      })
-      .catch((error) => message.error(`加载策略详情失败：${errorText(error)}`));
-    loadRuns(strategyId).then((rows) => {
-      const latest = rows[0];
-      if (latest && latest.status === "done") {
-        setSelectedRunId(latest.run_id);
-        loadReport(latest.run_id);
-      }
-    });
+  }, [isDetail, loadRuns]);
+
+  useEffect(() => {
+    if (!runId) {
+      return undefined;
+    }
+    setReport(null);
+    loadReport(runId);
     return () => {
-      cancelled = true;
+      reportRequest.current += 1;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [strategyId]);
+  }, [loadReport, runId]);
 
   const running = runs.some((run) => run.status === "running");
 
   useEffect(() => {
-    if (!running || !strategyId) {
+    if (isDetail || !running) {
       return undefined;
     }
-    pollTimer.current = window.setInterval(() => {
-      loadRuns(strategyId).then((rows) => {
-        const pendingId = pendingRun.current;
-        if (pendingId) {
-          const finished = rows.find(
-            (run) => run.run_id === pendingId && run.status !== "running"
-          );
-          if (finished) {
-            pendingRun.current = null;
-            setSelectedRunId(finished.run_id);
-            loadReport(finished.run_id);
-          }
-        }
-        if (selectedRunId) {
-          const current = rows.find((run) => run.run_id === selectedRunId);
-          if (current && current.status !== "running") {
-            loadReport(selectedRunId);
-          }
-        }
-      });
+    const timer = window.setInterval(() => {
+      loadRuns({ silent: true });
     }, 2500);
-    return () => {
-      window.clearInterval(pollTimer.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running, strategyId, selectedRunId]);
+    return () => window.clearInterval(timer);
+  }, [isDetail, loadRuns, running]);
+
+  const reportRunning = report?.run?.status === "running";
 
   useEffect(() => {
-    loadReport(selectedRunId);
-  }, [loadReport, selectedRunId]);
-
-  const handleSubmit = async (values) => {
-    setSubmitLoading(true);
-    const range = values.range || [];
-    const payload = {
-      strategy_id: values.strategy_id,
-      rebalance: values.rebalance,
-      fee: values.fee,
-      stamp: values.stamp,
-      slippage: values.slippage,
-      participation_cap: values.participation_cap,
-      initial_cash: values.initial_cash,
-      deal: values.deal,
-    };
-    if (range[0]) {
-      payload.start = range[0].format("YYYY-MM-DD");
+    if (!runId || !reportRunning) {
+      return undefined;
     }
-    if (range[1]) {
-      payload.end = range[1].format("YYYY-MM-DD");
-    }
-    try {
-      const submitted = await api.post("/api/backtest/run", payload);
-      message.success(`回测 #${submitted.run_id} 已提交，正在后台执行`);
-      pendingRun.current = submitted.run_id;
-      setReport(null);
-      await loadRuns(values.strategy_id);
-    } catch (error) {
-      message.error(`提交回测失败：${errorText(error)}`);
-    } finally {
-      setSubmitLoading(false);
-    }
-  };
+    const timer = window.setInterval(() => {
+      loadReport(runId, { silent: true });
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [loadReport, reportRunning, runId]);
 
   const navOption = useMemo(() => {
     const nav = report?.nav ?? [];
@@ -427,20 +370,45 @@ export default function BacktestPage() {
     };
   }, [report]);
 
+  const filteredRuns = useMemo(
+    () => filterBacktestRuns(runs, { strategyId: strategyFilter, status: statusFilter }),
+    [runs, statusFilter, strategyFilter]
+  );
+
+  const openRun = (record) => navigate(`/backtest/${record.run_id}`);
+
   const runColumns = [
-    { title: "Run", dataIndex: "run_id", width: 70 },
+    { title: "Run", dataIndex: "run_id", width: 80, render: (value) => `#${value}` },
+    {
+      title: "策略",
+      dataIndex: "strategy_name",
+      width: 220,
+      render: (value, record) => (
+        <Button type="link" style={{ padding: 0 }} onClick={() => openRun(record)}>
+          {value || `策略 ${record.strategy_id}`}
+        </Button>
+      ),
+    },
     {
       title: "状态",
       dataIndex: "status",
-      width: 96,
-      render: (value) => <Tag color={STATUS_COLORS[value] || "default"}>{value}</Tag>,
+      width: 90,
+      render: (value) => (
+        <Tag color={STATUS_COLORS[value] || "default"}>{STATUS_LABELS[value] || value}</Tag>
+      ),
     },
     {
-      title: "区间",
+      title: "回测区间",
       dataIndex: "params",
-      width: 200,
+      width: 205,
       render: (params) =>
         params?.start && params?.end ? `${params.start} ~ ${params.end}` : "-",
+    },
+    {
+      title: "调仓",
+      dataIndex: ["params", "rebalance"],
+      width: 80,
+      render: (value) => REBALANCE_OPTIONS.find((item) => item.value === value)?.label || value || "-",
     },
     {
       title: "总收益",
@@ -449,27 +417,56 @@ export default function BacktestPage() {
       render: (value) => pct(value),
     },
     {
-      title: "夏普",
-      dataIndex: ["metrics", "sharpe_ratio"],
-      width: 90,
-      render: (value) => num(value, 2),
+      title: "年化收益",
+      dataIndex: ["metrics", "annualized_return"],
+      width: 100,
+      render: (value) => pct(value),
     },
     {
-      title: "回撤",
+      title: "最大回撤",
       dataIndex: ["metrics", "max_drawdown"],
       width: 100,
       render: (value) => pct(value),
     },
     {
+      title: "夏普",
+      dataIndex: ["metrics", "sharpe_ratio"],
+      width: 85,
+      render: (value) => num(value, 3),
+    },
+    {
+      title: "成交笔数",
+      dataIndex: ["metrics", "n_trades"],
+      width: 100,
+      render: (value, record) => num(value ?? record.metrics?.fills, 0),
+    },
+    {
       title: "创建时间",
       dataIndex: "created_at",
+      width: 155,
       render: (value) => (value ? dayjs(value).format("YYYY-MM-DD HH:mm") : "-"),
+    },
+    {
+      title: "操作",
+      key: "action",
+      fixed: "right",
+      width: 100,
+      render: (_, record) => (
+        <Button type="link" size="small" onClick={() => openRun(record)}>
+          查看详情
+        </Button>
+      ),
     },
   ];
 
   const tradeColumns = [
     { title: "日期", dataIndex: "trade_date", width: 110 },
-    { title: "代码", dataIndex: "symbol", width: 110 },
+    {
+      title: "股票",
+      dataIndex: "symbol",
+      width: 180,
+      render: (value) => <StockLink symbol={value} />,
+    },
     { title: "方向", dataIndex: "side", width: 70 },
     { title: "数量", dataIndex: "quantity", width: 90 },
     { title: "价格", dataIndex: "price", width: 100 },
@@ -479,151 +476,129 @@ export default function BacktestPage() {
   const metrics = report?.metrics || {};
   const run = report?.run;
 
+  if (!isDetail) {
+    return (
+      <div className="page-stack">
+        {strategies.length === 0 ? (
+          <Alert
+            type="info"
+            showIcon
+            message="还没有策略"
+            description="先到「策略配置」创建并保存策略，再提交回测。"
+          />
+        ) : null}
+
+        <Card
+          title="回测记录"
+          extra={
+            <Space wrap>
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                onClick={() => {
+                  const targetStrategy =
+                    strategyFilter ||
+                    strategies.find((row) => row.status === "active")?.strategy_id ||
+                    strategies[0]?.strategy_id;
+                  navigate(
+                    `/workbench?template=strategy_backtest${targetStrategy ? `&strategy=${targetStrategy}` : ""}`
+                  );
+                }}
+                disabled={strategies.length === 0}
+              >
+                新建回测
+              </Button>
+              <Button onClick={() => loadRuns()} loading={loadingRuns}>
+                刷新
+              </Button>
+            </Space>
+          }
+        >
+          <Space wrap style={{ marginBottom: 16 }}>
+            <Select
+              allowClear
+              placeholder="全部策略"
+              style={{ width: 260 }}
+              value={strategyFilter}
+              onChange={setStrategyFilter}
+              options={strategies.map((row) => ({
+                value: row.strategy_id,
+                label: row.name,
+              }))}
+            />
+            <Select
+              allowClear
+              placeholder="全部状态"
+              style={{ width: 140 }}
+              value={statusFilter}
+              onChange={setStatusFilter}
+              options={STATUS_OPTIONS}
+            />
+            <Typography.Text type="secondary">展示最近 200 条记录</Typography.Text>
+          </Space>
+          {runsError ? (
+            <Alert
+              type="error"
+              showIcon
+              message="加载回测记录失败"
+              description={runsError}
+              action={<Button onClick={() => loadRuns()}>重试</Button>}
+              style={{ marginBottom: 16 }}
+            />
+          ) : null}
+          <Table
+            size="small"
+            rowKey="run_id"
+            loading={loadingRuns}
+            dataSource={filteredRuns}
+            columns={runColumns}
+            scroll={{ x: 1500 }}
+            pagination={{
+              pageSize: 10,
+              showSizeChanger: false,
+              showTotal: (total) => `共 ${total} 条`,
+            }}
+            locale={{
+              emptyText: (
+                <Empty description={runs.length === 0 ? "尚无回测记录" : "当前筛选条件下无记录"} />
+              ),
+            }}
+          />
+        </Card>
+
+      </div>
+    );
+  }
+
   return (
     <div className="page-stack">
-      <Card title="提交回测">
-        <Form
-          form={form}
-          layout="vertical"
-          onFinish={handleSubmit}
-          initialValues={{ rebalance: "monthly" }}
-        >
-          <Row gutter={16}>
-            <Col xs={24} md={8} xl={6}>
-              <Form.Item
-                name="strategy_id"
-                label="策略"
-                rules={[{ required: true, message: "请选择策略" }]}
-              >
-                <Select
-                  placeholder="选择策略"
-                  options={strategies.map((row) => ({
-                    value: row.strategy_id,
-                    label: `${row.name} v${row.version} · ${row.status}`,
-                  }))}
-                  notFoundContent={<Empty description="尚无策略，请到配置台创建" />}
-                />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={10} xl={6}>
-              <Form.Item name="range" label="回测区间">
-                <DatePicker.RangePicker allowEmpty={[true, true]} style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6} xl={3}>
-              <Form.Item name="rebalance" label="调仓频率">
-                <Select options={REBALANCE_OPTIONS} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6} xl={3}>
-              <Form.Item name="deal" label="成交价">
-                <Select allowClear options={DEAL_OPTIONS} placeholder="策略默认" />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6} xl={3}>
-              <Form.Item name="fee" label="佣金">
-                <InputNumber min={0} max={0.01} step={0.0001} style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6} xl={3}>
-              <Form.Item name="stamp" label="印花税">
-                <InputNumber min={0} max={0.01} step={0.0001} style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6} xl={3}>
-              <Form.Item name="slippage" label="滑点">
-                <InputNumber min={0} max={0.1} step={0.0005} style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6} xl={3}>
-              <Form.Item name="participation_cap" label="成交占比上限">
-                <InputNumber min={0} max={1} step={0.01} style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6} xl={3}>
-              <Form.Item name="initial_cash" label="初始资金">
-                <InputNumber min={1} step={10000} style={{ width: "100%" }} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} xl={6}>
-              <Form.Item label=" ">
-                <Space>
-                  <Button type="primary" htmlType="submit" loading={submitLoading}>
-                    提交回测
-                  </Button>
-                  <Typography.Text type="secondary">留空则使用策略配置默认值</Typography.Text>
-                </Space>
-              </Form.Item>
-            </Col>
-          </Row>
-        </Form>
-      </Card>
-
-      {strategies.length === 0 ? (
+      <div>
+        <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/backtest")}>
+          返回回测列表
+        </Button>
+      </div>
+      {reportError ? (
+        <Alert
+          type="error"
+          showIcon
+          message={`加载回测 #${runId} 失败`}
+          description={reportError}
+          action={<Button onClick={() => loadReport(runId)}>重试</Button>}
+        />
+      ) : null}
+      {reportLoading && !report ? (
+        <Card>
+          <Spin style={{ display: "block", padding: 48, textAlign: "center" }} />
+        </Card>
+      ) : null}
+      {run?.status === "running" ? (
         <Alert
           type="info"
           showIcon
-          message="还没有策略"
-          description="先到「策略配置」创建并保存策略，再提交回测。"
+          message={`回测 #${run.run_id} 正在执行`}
+          description="页面会自动刷新，完成后展示绩效指标、净值曲线和成交明细。"
         />
       ) : null}
-
-      <Card
-        title="回测记录"
-        extra={
-          <Space wrap>
-            <Button
-              size="small"
-              icon={<DownloadOutlined />}
-              loading={reportDownloading === "weekly"}
-              onClick={() => handleReport("weekly")}
-            >
-              周报 PDF
-            </Button>
-            <Button
-              size="small"
-              icon={<DownloadOutlined />}
-              loading={reportDownloading === "monthly"}
-              onClick={() => handleReport("monthly")}
-            >
-              月报 PDF
-            </Button>
-            <Button
-              size="small"
-              onClick={() => loadRuns(strategyId)}
-              loading={loadingRuns}
-              disabled={!strategyId}
-            >
-              刷新
-            </Button>
-          </Space>
-        }
-      >
-        <Table
-          size="small"
-          rowKey="run_id"
-          loading={loadingRuns}
-          dataSource={runs}
-          columns={runColumns}
-          pagination={{ pageSize: 8, showSizeChanger: false }}
-          onRow={(record) => ({
-            onClick: () => {
-              if (record.status === "running") {
-                message.info(`回测 #${record.run_id} 仍在执行`);
-                return;
-              }
-              setSelectedRunId(record.run_id);
-            },
-            style: {
-              cursor: "pointer",
-              background:
-                record.run_id === selectedRunId ? "rgba(47, 111, 237, 0.06)" : undefined,
-            },
-          })}
-          locale={{ emptyText: <Empty description="尚无回测记录" /> }}
-        />
-      </Card>
-
       {run?.status === "failed" ? (
         <Alert
           type="error"
@@ -633,17 +608,35 @@ export default function BacktestPage() {
         />
       ) : null}
 
-      {report ? (
+      {report && run?.status === "done" ? (
         <>
           <Card
             title={`回测报告 #${run?.run_id ?? ""}`}
             extra={
               <Space wrap>
-                <Tag color={STATUS_COLORS[run?.status] || "default"}>{run?.status}</Tag>
+                <Tag color={STATUS_COLORS[run?.status] || "default"}>
+                  {STATUS_LABELS[run?.status] || run?.status}
+                </Tag>
                 <Typography.Text type="secondary">
                   {run?.params?.start} ~ {run?.params?.end} ·{" "}
                   {run?.params?.rebalance || "-"} 调仓
                 </Typography.Text>
+                <Button
+                  size="small"
+                  icon={<DownloadOutlined />}
+                  loading={reportDownloading === "weekly"}
+                  onClick={() => handleReport("weekly")}
+                >
+                  周报 PDF
+                </Button>
+                <Button
+                  size="small"
+                  icon={<DownloadOutlined />}
+                  loading={reportDownloading === "monthly"}
+                  onClick={() => handleReport("monthly")}
+                >
+                  月报 PDF
+                </Button>
                 <LineageModal strategyId={run?.strategy_id} />
               </Space>
             }

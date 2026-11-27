@@ -47,8 +47,19 @@ async function request(path, { method = "GET", body, params } = {}) {
 export const api = {
   get: (path, params) => request(path, { params }),
   post: (path, body, params) => request(path, { method: "POST", body, params }),
+  patch: (path, body, params) => request(path, { method: "PATCH", body, params }),
   del: (path) => request(path, { method: "DELETE" }),
 };
+
+// 票 71：社区舆情只读端点。采集走脚本与调度，前端不触发写入。
+export const socialAuthors = (params) => api.get("/api/social/authors", params);
+export const socialAuthorDetail = (platform, authorId, params) =>
+  api.get(`/api/social/authors/${platform}/${authorId}`, params);
+export const socialStockPosts = (symbol, params) =>
+  api.get(`/api/social/stock/${symbol}/posts`, params);
+export const socialStockHeat = (symbol, params) =>
+  api.get(`/api/social/stock/${symbol}/heat`, params);
+export const socialRuns = (params) => api.get("/api/social/runs", params);
 
 export async function downloadPdf(path, { params, filename } = {}) {
   const response = await fetch(buildUrl(path, params));

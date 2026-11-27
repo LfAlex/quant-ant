@@ -1,21 +1,28 @@
 import { useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  Alert,
+  Button,
   Card,
   Col,
   DatePicker,
+  Dropdown,
   Empty,
   Row,
+  Segmented,
   Select,
   Space,
   Statistic,
   Table,
+  Tabs,
   Tag,
   Typography,
   message,
 } from "antd";
 import EChart from "../components/EChart.jsx";
+import StockLink from "../components/StockLink.jsx";
+import StockSearch from "../components/StockSearch.jsx";
+import StockKLineChart from "../components/StockKLineChart.jsx";
+import { IntradayChart } from "./StockDetailPage.jsx";
 import { api, compactParams, errorText } from "../api.js";
 
 const TAG_COLORS = {
@@ -37,6 +44,99 @@ const HIT_COLORS = {
   no_entry: "warning",
   no_data: "default",
 };
+
+const MARKET_INDEXES = [
+  { symbol: "000001.SH", name: "上证指数" },
+  { symbol: "399001.SZ", name: "深证成指" },
+  { symbol: "000688.SH", name: "科创50" },
+  { symbol: "399006.SZ", name: "创业板指" },
+  { symbol: "899050.BJ", name: "北证50" },
+];
+
+// 用模块级常量保持引用稳定，避免每次渲染都重建图表指标
+const INDEX_INDICATORS = {
+  ma: true, boll: false, volume: true, macd: true, kdj: false, rsi: false,
+};
+
+const INDEX_PERIODS = [
+  { value: "intraday", label: "分时" },
+  { value: "day", label: "日 K" },
+  { value: "week", label: "周 K" },
+  { value: "month", label: "月 K" },
+  { value: "year", label: "年 K" },
+];
+
+const MINUTE_PERIODS = ["1", "5", "10", "15", "30", "60"];
+
+function MarketIndexPanel() {
+  const [symbol, setSymbol] = useState(MARKET_INDEXES[0].symbol);
+  const [period, setPeriod] = useState("intraday");
+  const [payload, setPayload] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const minute = MINUTE_PERIODS.includes(period);
+
+  useEffect(() => {
+    if (period !== "intraday") return undefined;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    api.get(`/api/stocks/${encodeURIComponent(symbol)}/intraday`)
+      .then((data) => {
+        if (!cancelled) setPayload(data);
+      })
+      .catch((reason) => {
+        if (!cancelled) setError(errorText(reason));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [period, symbol]);
+
+  return (
+    <Card title="大盘指数">
+      {/* 先选指数，再选周期：指数决定了数据可用范围，顺序不能反 */}
+      <Tabs
+        activeKey={symbol}
+        onChange={setSymbol}
+        items={MARKET_INDEXES.map((item) => ({ key: item.symbol, label: item.name }))}
+      />
+      <Space wrap style={{ marginBottom: 12 }}>
+        <Segmented
+          value={minute ? "" : period}
+          onChange={setPeriod}
+          options={INDEX_PERIODS}
+        />
+        <Dropdown
+          trigger={["hover"]}
+          menu={{
+            items: MINUTE_PERIODS.map((value) => ({ key: value, label: `${value} 分钟` })),
+            selectedKeys: minute ? [period] : [],
+            onClick: ({ key }) => setPeriod(key),
+          }}
+        >
+          <Button type={minute ? "primary" : "default"}>
+            {minute ? `${period} 分钟` : "分钟 K"}
+          </Button>
+        </Dropdown>
+      </Space>
+      {period === "intraday" ? (
+        <IntradayChart payload={payload} loading={loading} error={error} />
+      ) : (
+        <StockKLineChart
+          symbol={symbol}
+          period={period}
+          adjust="raw"
+          realtime={false}
+          indicators={INDEX_INDICATORS}
+        />
+      )}
+    </Card>
+  );
+}
 
 function pct(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
@@ -99,6 +199,7 @@ function ConfirmCell({ item }) {
 }
 
 export default function SignalsPage() {
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const symbolParam = searchParams.get("symbol");
   const [strategies, setStrategies] = useState([]);
@@ -120,10 +221,6 @@ export default function SignalsPage() {
           return;
         }
         setStrategies(rows);
-        const preferred = rows.find((row) => row.status === "active") || rows[0];
-        if (preferred) {
-          setStrategyId(preferred.strategy_id);
-        }
       })
       .catch((error) => message.error(`加载策略失败：${errorText(error)}`));
     return () => {
@@ -132,17 +229,14 @@ export default function SignalsPage() {
   }, []);
 
   useEffect(() => {
-    if (!strategyId) {
-      setPayload(null);
-      setHitTracking(null);
-      return undefined;
-    }
     let cancelled = false;
     setLoading(true);
     const dateParam = tradeDate ? tradeDate.format("YYYY-MM-DD") : undefined;
     Promise.all([
       api.get("/api/signals", compactParams({ strategy_id: strategyId, date: dateParam })),
-      api.get("/api/signals/hit-tracking", { strategy_id: strategyId }),
+      strategyId
+        ? api.get("/api/signals/hit-tracking", { strategy_id: strategyId })
+        : Promise.resolve(null),
     ])
       .then(([signalsPayload, tracking]) => {
         if (cancelled) {
@@ -241,13 +335,13 @@ export default function SignalsPage() {
     };
   }, [selected]);
 
-  const columns = [
+  const strategyColumns = [
     { title: "#", dataIndex: "rank", width: 56 },
     {
-      title: "代码",
+      title: "股票",
       dataIndex: "symbol",
-      width: 120,
-      render: (value) => <Typography.Text strong>{value}</Typography.Text>,
+      width: 180,
+      render: (value, record) => <StockLink symbol={value} name={record.name} />,
     },
     {
       title: "分数",
@@ -289,6 +383,35 @@ export default function SignalsPage() {
     },
   ];
 
+  const allStockColumns = [
+    {
+      title: "股票",
+      dataIndex: "symbol",
+      width: 180,
+      render: (value, record) => <StockLink symbol={value} name={record.name} />,
+    },
+    { title: "板块", dataIndex: "board", width: 110, render: (value) => value || "-" },
+    {
+      title: "概念题材",
+      dataIndex: "concepts",
+      render: (values) => values?.length ? (
+        <div className="tag-list">
+          {values.map((value) => <Tag key={value} color="blue">{value}</Tag>)}
+        </div>
+      ) : <Typography.Text type="secondary">暂无归属</Typography.Text>,
+    },
+    {
+      title: "主力净流入",
+      dataIndex: "main_net_amount",
+      width: 140,
+      render: (value) => value === null || value === undefined
+        ? "-"
+        : `${(Number(value) / 1e8).toFixed(2)} 亿`,
+      sorter: (a, b) => (a.main_net_amount ?? 0) - (b.main_net_amount ?? 0),
+    },
+  ];
+  const columns = strategyId ? strategyColumns : allStockColumns;
+
   const trackingColumns = [
     {
       title: "持有窗",
@@ -312,11 +435,16 @@ export default function SignalsPage() {
     <div className="page-stack">
       <Card>
         <div className="toolbar">
+          <StockSearch
+            width={320}
+            onSelect={(hit) => navigate(`/stocks/${encodeURIComponent(hit.symbol)}`)}
+          />
           <Select
             style={{ minWidth: 280 }}
-            placeholder="选择策略"
+            placeholder="全部个股（不选策略）"
             value={strategyId ?? undefined}
             onChange={setStrategyId}
+            allowClear
             options={strategies.map((row) => ({
               value: row.strategy_id,
               label: `${row.name} v${row.version} · ${row.status}`,
@@ -335,18 +463,11 @@ export default function SignalsPage() {
         </div>
       </Card>
 
-      {strategies.length === 0 ? (
-        <Alert
-          type="info"
-          showIcon
-          message="还没有策略"
-          description="先到「策略配置」创建并激活策略，日终链路出榜后这里会显示 TopN。"
-        />
-      ) : null}
+      <MarketIndexPanel />
 
       <div className="stat-grid">
         <Card>
-          <Statistic title="入榜股票" value={signals.length} suffix="只" />
+          <Statistic title={strategyId ? "入榜股票" : "全部个股"} value={signals.length} suffix="只" />
         </Card>
         <Card>
           <Statistic
@@ -387,12 +508,14 @@ export default function SignalsPage() {
       </div>
 
       <Row gutter={[16, 16]}>
-        <Col xs={24} xl={15}>
+        <Col xs={24} xl={strategyId ? 15 : 24}>
           <Card
-            title="选股榜单"
+            title={strategyId ? "选股榜单" : "全部个股"}
             extra={
               <Typography.Text type="secondary">
-                {selected ? `已选 ${selected.symbol}` : "点击行查看因子贡献"}
+                {strategyId
+                  ? (selected ? `已选 ${selected.name} ${selected.symbol}` : "点击行查看因子贡献")
+                  : `共 ${signals.length} 只`}
               </Typography.Text>
             }
           >
@@ -415,6 +538,7 @@ export default function SignalsPage() {
             />
           </Card>
         </Col>
+        {strategyId ? (
         <Col xs={24} xl={9}>
           <Card title="因子贡献雷达">
             {radarOption ? (
@@ -422,9 +546,9 @@ export default function SignalsPage() {
             ) : (
               <Empty description="选择一只股票查看雷达" />
             )}
-            {selected ? (
+            {selected && strategyId ? (
               <Space direction="vertical" size={4} style={{ width: "100%" }}>
-                <Typography.Text strong>{selected.symbol}</Typography.Text>
+                <StockLink symbol={selected.symbol} name={selected.name} />
                 <Typography.Text type="secondary">
                   综合分 {Number(selected.score).toFixed(4)} · 权重 {pct(selected.weight)}
                 </Typography.Text>
@@ -438,8 +562,10 @@ export default function SignalsPage() {
             ) : null}
           </Card>
         </Col>
+        ) : null}
       </Row>
 
+      {strategyId ? (
       <Card title="事后胜率追踪（按持有窗）">
         <Table
           size="small"
@@ -450,6 +576,7 @@ export default function SignalsPage() {
           locale={{ emptyText: <Empty description="尚无回填记录" /> }}
         />
       </Card>
+      ) : null}
     </div>
   );
 }

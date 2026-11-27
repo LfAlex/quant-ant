@@ -20,6 +20,8 @@ import {
 } from "antd";
 import dayjs from "dayjs";
 import { api, errorText } from "../api.js";
+import useLatestTradeDate from "../hooks/useLatestTradeDate.js";
+import StockLink from "../components/StockLink.jsx";
 
 const CONCLUSION_COLORS = { 关注: "success", 观望: "default", 回避: "error" };
 const TREND_COLORS = { 多头: "red", 震荡: "blue", 空头: "green", 未知: "default" };
@@ -257,8 +259,7 @@ function CardBlock({ card, llm }) {
       title={
         <Space wrap>
           <Tag color={CONCLUSION_COLORS[card.conclusion] || "default"}>{card.conclusion}</Tag>
-          <Typography.Text strong>{card.symbol}</Typography.Text>
-          <Typography.Text>{card.name || "未提供"}</Typography.Text>
+          <StockLink symbol={card.symbol} name={card.name} />
           <Tag>{card.board || "未提供"}</Tag>
           <Tag color={TREND_COLORS[card.trend] || "default"}>{card.trend}</Tag>
           {card.strategy_name ? (
@@ -379,7 +380,7 @@ function CardBlock({ card, llm }) {
 export default function DecisionPage() {
   const [searchParams] = useSearchParams();
   const dateParam = searchParams.get("date");
-  const [tradeDate, setTradeDate] = useState(() => (dateParam ? dayjs(dateParam) : dayjs()));
+  const { tradeDate, setTradeDate, error: calendarError } = useLatestTradeDate(dateParam);
   const [payload, setPayload] = useState(null);
   const [llmBySymbol, setLlmBySymbol] = useState({});
   const [history, setHistory] = useState([]);
@@ -485,13 +486,14 @@ export default function DecisionPage() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      {calendarError ? <Alert type="error" showIcon message="无法确定最近交易日" description={calendarError} /> : null}
       <Space wrap>
         <Typography.Title level={4} style={{ margin: 0 }}>
           决策仪表盘
         </Typography.Title>
         <DatePicker
           value={tradeDate}
-          onChange={(value) => setTradeDate(value || dayjs())}
+          onChange={(value) => value && setTradeDate(value)}
           allowClear={false}
         />
         <Select
