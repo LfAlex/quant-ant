@@ -19,6 +19,7 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.logger import logger
+from quant.data.lhb_scope import LHB_NET_AMOUNT_SQL
 from quant.data.news.base import SHANGHAI
 from quant.reporting.decision import DecisionSettings, load_decision
 
@@ -368,7 +369,8 @@ def _trader_items(
 ) -> list[EvidenceItem]:
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT sum(net_amount) FROM top_traders WHERE trade_date = %s AND symbol = %s",
+            "SELECT " + LHB_NET_AMOUNT_SQL + " FROM top_traders "
+            "WHERE trade_date = %s AND symbol = %s",
             (trade_date, symbol),
         )
         row = cur.fetchone()

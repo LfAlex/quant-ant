@@ -222,7 +222,7 @@ def _price_panel(days: int = 30) -> pd.DataFrame:
 def test_discover_factory_factors_all_importable():
     specs = discover_factor_specs()
 
-    assert len(specs) == 34
+    assert len(specs) == 87
     names = {spec.name for spec in specs}
     assert {
         "momentum_20",
@@ -238,6 +238,53 @@ def test_discover_factory_factors_all_importable():
         "lhb_net",
         "limit_up_status",
         "main_net_flow_5d",
+        "chan_third_buy",
+        "chan_bi_direction",
+        "chan_zhongshu_position",
+        "ma_spread_5_10_20",
+        "ma_bull_alignment",
+        "bias_20",
+        "above_ma250",
+        "ma250_rising",
+        "atr_pct_14",
+        "boll_bw_20",
+        "donchian_breakout_20",
+        "donchian_breakdown_10",
+        "kv_prev5",
+        "vwap_dev_pct",
+        "rps_20",
+        "swing_high",
+        "swing_low",
+        "box_state",
+        "gap_up",
+        "n_pattern",
+        "weekly_hist_pos",
+        "weekly_ma30_above",
+        "ema13_dev_pct",
+        "day_rsi_below_50",
+        "macd_bottom_divergence",
+        "macd_top_divergence",
+        "price_low_volume_shrink",
+        "emotion_score",
+        "limit_premium_y1",
+        "limit_premium_y2",
+        "first_board_success",
+        "s19_pullback_signal",
+        "s21_retest_confirm",
+        "s24_yearline_break",
+        "s25_shrink_pullback",
+        "s28_ma_expansion",
+        "s20_box_breakout",
+        "s34_box_reversion",
+        "s38_turtle_20_10",
+        "s26_oversold_rebound",
+        "s27_gap_reclaim",
+        "s30_triple_screen",
+        "s33_divergence",
+        "s10_second_wave",
+        "s15_n_pattern",
+        "s35_dow_confirm",
+        "s37_chip_concentration",
     } <= names
 
     for spec in specs:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import date
 from pathlib import Path
@@ -13,6 +14,7 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.logger import logger
+from quant.data.bazi import compute_bazi
 
 DAILY_COLUMNS = [
     "date",
@@ -32,7 +34,7 @@ DAILY_COLUMNS = [
 
 
 def store_stock_list(conn: Connection, stocks: pd.DataFrame) -> int:
-    rows = list(
+    records = list(
         zip(
             stocks["symbol"],
             stocks["name"],
@@ -42,14 +44,47 @@ def store_stock_list(conn: Connection, stocks: pd.DataFrame) -> int:
             strict=True,
         )
     )
+    symbols = [record[0] for record in records]
+    existing: dict[str, tuple[date | None, bool]] = {}
+    if symbols:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT symbol, list_date, (bazi IS NOT NULL) FROM stock WHERE symbol = ANY(%s)",
+                (symbols,),
+            )
+            existing = {str(row[0]): (row[1], bool(row[2])) for row in cur.fetchall()}
+    rows = []
+    for symbol, name, exchange, board, list_date in records:
+        # 八字只在首次入库或上市日变更时计算，日终同步不重复换算全市场。
+        bazi: dict[str, object] | None = None
+        prev = existing.get(str(symbol))
+        if list_date is not None and (prev is None or prev[0] != list_date or not prev[1]):
+            try:
+                bazi = compute_bazi(list_date)
+            except Exception as exc:  # noqa: BLE001 - 单只失败不阻断列表入库
+                logger.warning("八字计算失败 {}（上市 {}）：{}", symbol, list_date, exc)
+        rows.append(
+            (
+                symbol,
+                name,
+                exchange,
+                board,
+                list_date,
+                bazi["lunar_date"] if bazi else None,
+                json.dumps(bazi, ensure_ascii=False) if bazi else None,
+            )
+        )
     with conn.cursor() as cur:
         cur.executemany(
             """
-            INSERT INTO stock (symbol, name, exchange, board, list_date)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO stock
+              (symbol, name, exchange, board, list_date, list_lunar, bazi)
+            VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
             ON CONFLICT (symbol) DO UPDATE SET
               name = EXCLUDED.name, exchange = EXCLUDED.exchange,
-              board = EXCLUDED.board, list_date = EXCLUDED.list_date
+              board = EXCLUDED.board, list_date = EXCLUDED.list_date,
+              list_lunar = COALESCE(EXCLUDED.list_lunar, stock.list_lunar),
+              bazi = COALESCE(EXCLUDED.bazi, stock.bazi)
             """,
             rows,
         )

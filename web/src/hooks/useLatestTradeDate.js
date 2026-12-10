@@ -3,7 +3,7 @@ import dayjs from "dayjs";
 import { message } from "antd";
 import { api, errorText } from "../api.js";
 
-export default function useLatestTradeDate(preferredDate) {
+export default function useLatestTradeDate(preferredDate, { dataOnly = false } = {}) {
   const preferred = preferredDate && dayjs(preferredDate).isValid()
     ? dayjs(preferredDate)
     : null;
@@ -19,7 +19,9 @@ export default function useLatestTradeDate(preferredDate) {
   useEffect(() => {
     if (preferred) return undefined;
     let cancelled = false;
-    api.get("/api/calendar/latest-trade-date")
+    // dataOnly：最近一个有数据的交易日，避开开盘前日历已到今天、数据尚未采集的空档。
+    const endpoint = dataOnly ? "/api/calendar/latest-data-date" : "/api/calendar/latest-trade-date";
+    api.get(endpoint)
       .then((payload) => {
         if (cancelled || userSelected.current) return;
         const latest = dayjs(payload?.trade_date);

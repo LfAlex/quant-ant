@@ -1,4 +1,8 @@
-"""自选股多分组存储；同一股票可同时属于多个分组。"""
+"""自选股多分组存储；同一股票可同时属于多个分组。
+
+2026-11 起分组带 owner_id（个人数据隔离）。owner_id=None 表示系统/存量口径
+（库中 owner_id IS NULL 的行），脚本与测试沿用旧参数即可。
+"""
 
 from __future__ import annotations
 
@@ -11,44 +15,55 @@ from psycopg.connection import Connection
 DEFAULT_GROUP_NAME = "默认分组"
 
 
-def default_group_id(conn: Connection) -> int:
+def default_group_id(conn: Connection, owner_id: int | None = None) -> int:
     with conn.cursor() as cur:
         cur.execute(
-            """
-            INSERT INTO watchlist_group (name, is_default) VALUES (%s, true)
-            ON CONFLICT (name) DO UPDATE SET is_default = true
-            RETURNING group_id
-            """,
-            (DEFAULT_GROUP_NAME,),
+            "SELECT group_id FROM watchlist_group "
+            "WHERE owner_id IS NOT DISTINCT FROM %s AND is_default "
+            "ORDER BY group_id LIMIT 1",
+            (owner_id,),
         )
         row = cur.fetchone()
+        if row is None:
+            cur.execute(
+                "INSERT INTO watchlist_group (name, is_default, owner_id) "
+                "VALUES (%s, true, %s) RETURNING group_id",
+                (DEFAULT_GROUP_NAME, owner_id),
+            )
+            row = cur.fetchone()
     if row is None:
         raise RuntimeError("默认自选分组初始化失败")
     return int(row[0])
 
 
-def _group_id(conn: Connection, group_id: int | None) -> int:
+def _group_id(conn: Connection, group_id: int | None, owner_id: int | None = None) -> int:
     if group_id is None:
-        return default_group_id(conn)
+        return default_group_id(conn, owner_id)
     with conn.cursor() as cur:
-        cur.execute("SELECT group_id FROM watchlist_group WHERE group_id = %s", (group_id,))
+        cur.execute(
+            "SELECT group_id FROM watchlist_group "
+            "WHERE group_id = %s AND owner_id IS NOT DISTINCT FROM %s",
+            (group_id, owner_id),
+        )
         row = cur.fetchone()
     if row is None:
         raise ValueError(f"自选分组不存在：{group_id}")
     return int(group_id)
 
 
-def list_groups(conn: Connection) -> list[dict[str, Any]]:
-    default_group_id(conn)
+def list_groups(conn: Connection, owner_id: int | None = None) -> list[dict[str, Any]]:
+    default_group_id(conn, owner_id)
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT g.group_id, g.name, g.is_default, g.created_at, count(w.symbol)
             FROM watchlist_group g
             LEFT JOIN watchlist_item w ON w.group_id = g.group_id
+            WHERE g.owner_id IS NOT DISTINCT FROM %s
             GROUP BY g.group_id, g.name, g.is_default, g.created_at
             ORDER BY g.is_default DESC, g.created_at, g.group_id
-            """
+            """,
+            (owner_id,),
         )
         rows = cur.fetchall()
     return [
@@ -63,14 +78,19 @@ def list_groups(conn: Connection) -> list[dict[str, Any]]:
     ]
 
 
-def create_group(conn: Connection, name: str) -> dict[str, Any]:
+def create_group(
+    conn: Connection,
+    name: str,
+    owner_id: int | None = None,
+) -> dict[str, Any]:
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("分组名称不能为空")
     with conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO watchlist_group (name) VALUES (%s) RETURNING group_id, created_at",
-            (cleaned,),
+            "INSERT INTO watchlist_group (name, owner_id) VALUES (%s, %s) "
+            "RETURNING group_id, created_at",
+            (cleaned, owner_id),
         )
         row = cur.fetchone()
     if row is None:
@@ -84,12 +104,21 @@ def create_group(conn: Connection, name: str) -> dict[str, Any]:
     }
 
 
-def rename_group(conn: Connection, group_id: int, name: str) -> dict[str, Any]:
+def rename_group(
+    conn: Connection,
+    group_id: int,
+    name: str,
+    owner_id: int | None = None,
+) -> dict[str, Any]:
     cleaned = name.strip()
     if not cleaned:
         raise ValueError("分组名称不能为空")
     with conn.cursor() as cur:
-        cur.execute("SELECT is_default FROM watchlist_group WHERE group_id = %s", (group_id,))
+        cur.execute(
+            "SELECT is_default FROM watchlist_group "
+            "WHERE group_id = %s AND owner_id IS NOT DISTINCT FROM %s",
+            (group_id, owner_id),
+        )
         row = cur.fetchone()
         if row is None:
             raise ValueError(f"自选分组不存在：{group_id}")
@@ -99,14 +128,23 @@ def rename_group(conn: Connection, group_id: int, name: str) -> dict[str, Any]:
             "UPDATE watchlist_group SET name = %s WHERE group_id = %s",
             (cleaned, group_id),
         )
-    return next(item for item in list_groups(conn) if item["group_id"] == group_id)
+    return next(item for item in list_groups(conn, owner_id) if item["group_id"] == group_id)
 
 
-def delete_group(conn: Connection, group_id: int, action: str = "move") -> dict[str, Any]:
+def delete_group(
+    conn: Connection,
+    group_id: int,
+    action: str = "move",
+    owner_id: int | None = None,
+) -> dict[str, Any]:
     if action not in {"move", "remove"}:
         raise ValueError("删除分组 action 仅支持 move/remove")
     with conn.cursor() as cur:
-        cur.execute("SELECT is_default FROM watchlist_group WHERE group_id = %s", (group_id,))
+        cur.execute(
+            "SELECT is_default FROM watchlist_group "
+            "WHERE group_id = %s AND owner_id IS NOT DISTINCT FROM %s",
+            (group_id, owner_id),
+        )
         row = cur.fetchone()
         if row is None:
             raise ValueError(f"自选分组不存在：{group_id}")
@@ -114,7 +152,7 @@ def delete_group(conn: Connection, group_id: int, action: str = "move") -> dict[
             raise ValueError("默认分组不可删除")
         moved = 0
         if action == "move":
-            target = default_group_id(conn)
+            target = default_group_id(conn, owner_id)
             cur.execute(
                 """
                 INSERT INTO watchlist_item (group_id, symbol, note, created_at, updated_at)
@@ -129,17 +167,22 @@ def delete_group(conn: Connection, group_id: int, action: str = "move") -> dict[
     return {"group_id": int(group_id), "deleted": True, "action": action, "moved": moved}
 
 
-def membership(conn: Connection, symbol: str) -> list[dict[str, Any]]:
-    default_group_id(conn)
+def membership(
+    conn: Connection,
+    symbol: str,
+    owner_id: int | None = None,
+) -> list[dict[str, Any]]:
+    default_group_id(conn, owner_id)
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT g.group_id, g.name, g.is_default, w.note, w.created_at, w.updated_at
             FROM watchlist_group g
             LEFT JOIN watchlist_item w ON w.group_id = g.group_id AND w.symbol = %s
+            WHERE g.owner_id IS NOT DISTINCT FROM %s
             ORDER BY g.is_default DESC, g.created_at, g.group_id
             """,
-            (symbol,),
+            (symbol, owner_id),
         )
         rows = cur.fetchall()
     return [
@@ -156,8 +199,12 @@ def membership(conn: Connection, symbol: str) -> list[dict[str, Any]]:
     ]
 
 
-def list_items(conn: Connection, group_id: int | None = None) -> list[dict[str, Any]]:
-    resolved = _group_id(conn, group_id)
+def list_items(
+    conn: Connection,
+    group_id: int | None = None,
+    owner_id: int | None = None,
+) -> list[dict[str, Any]]:
+    resolved = _group_id(conn, group_id, owner_id)
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -175,8 +222,13 @@ def list_items(conn: Connection, group_id: int | None = None) -> list[dict[str, 
     return [_item(row) for row in rows]
 
 
-def get_item(conn: Connection, symbol: str, group_id: int | None = None) -> dict[str, Any] | None:
-    resolved = _group_id(conn, group_id)
+def get_item(
+    conn: Connection,
+    symbol: str,
+    group_id: int | None = None,
+    owner_id: int | None = None,
+) -> dict[str, Any] | None:
+    resolved = _group_id(conn, group_id, owner_id)
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -198,9 +250,10 @@ def add_item(
     symbol: str,
     note: str | None = None,
     group_id: int | None = None,
+    owner_id: int | None = None,
 ) -> dict[str, Any]:
     """添加或更新备注；`note=None` 保留旧备注，`note=""` 清空。"""
-    resolved = _group_id(conn, group_id)
+    resolved = _group_id(conn, group_id, owner_id)
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -214,7 +267,11 @@ def add_item(
             (resolved, symbol, note, note is not None),
         )
         row = cur.fetchone()
-    item = get_item(conn, symbol, resolved) or {"symbol": symbol, "name": "", "board": None}
+    item = get_item(conn, symbol, resolved, owner_id) or {
+        "symbol": symbol,
+        "name": "",
+        "board": None,
+    }
     item["note"] = row[0]
     item["created"] = bool(row[1])
     return item
@@ -224,9 +281,10 @@ def add_many(
     conn: Connection,
     symbols: Sequence[str],
     group_id: int | None = None,
+    owner_id: int | None = None,
 ) -> dict[str, list[str]]:
     """批量添加到指定分组，保持输入顺序且不覆盖备注。"""
-    resolved = _group_id(conn, group_id)
+    resolved = _group_id(conn, group_id, owner_id)
     ordered = list(dict.fromkeys(symbols))
     if not ordered:
         return {"added": [], "existing": []}
@@ -251,8 +309,13 @@ def add_many(
     }
 
 
-def remove_item(conn: Connection, symbol: str, group_id: int | None = None) -> bool:
-    resolved = _group_id(conn, group_id)
+def remove_item(
+    conn: Connection,
+    symbol: str,
+    group_id: int | None = None,
+    owner_id: int | None = None,
+) -> bool:
+    resolved = _group_id(conn, group_id, owner_id)
     with conn.cursor() as cur:
         cur.execute(
             "DELETE FROM watchlist_item WHERE group_id = %s AND symbol = %s RETURNING 1",

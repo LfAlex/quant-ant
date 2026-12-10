@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS stock (
   exchange     varchar(4)  NOT NULL,      -- SH/SZ/BJ
   board        varchar(16) NOT NULL,      -- 主板/创业板/科创板/北交所
   list_date    date NOT NULL,
+  list_lunar   text,                      -- 上市日期对应农历
+  bazi         jsonb,                     -- 上市日 09:00 四柱
   created_at   timestamptz DEFAULT now()
 );
 
@@ -227,17 +229,37 @@ CREATE TABLE IF NOT EXISTS margin_trading_detail (
   PRIMARY KEY (trade_date, symbol)
 );
 
+-- 同一股票同一交易日可能命中多张榜（日换手 / 连续三日累计等），按
+-- (trade_date, symbol, reason) 区分；reason_scope 供聚合时选择单日代表榜。
 CREATE TABLE IF NOT EXISTS top_traders (
   trade_date    date NOT NULL,
   symbol        varchar(16) NOT NULL,
-  reason        varchar(64),               -- 上榜原因
-  seat_name     varchar(128) NOT NULL,     -- 席位名称
-  buy_amount    numeric(20,2),             -- 买入额
-  sell_amount   numeric(20,2),             -- 卖出额
-  net_amount    numeric(20,2),             -- 净买额
+  reason        varchar(64) NOT NULL DEFAULT '',  -- 上榜原因
+  seat_name     varchar(128) NOT NULL,            -- 席位名称
+  buy_amount    numeric(20,2),                    -- 买入额
+  sell_amount   numeric(20,2),                    -- 卖出额
+  net_amount    numeric(20,2),                    -- 净买额
+  reason_scope  varchar(16) NOT NULL DEFAULT '单日',
   source        varchar(16),
-  PRIMARY KEY (trade_date, symbol, seat_name)
+  PRIMARY KEY (trade_date, symbol, reason, seat_name)
 );
+
+-- 席位明细历史补采断点：只在补采台账里记录进度，不改写 top_traders 汇总行。
+CREATE TABLE IF NOT EXISTS lhb_seat_backfill (
+  trade_date  date NOT NULL,
+  symbol      varchar(16) NOT NULL,
+  status      varchar(16) NOT NULL,        -- done / no_seat / error
+  seat_count  integer NOT NULL DEFAULT 0,
+  attempts    integer NOT NULL DEFAULT 0,
+  last_error  text,
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (trade_date, symbol),
+  CONSTRAINT lhb_seat_backfill_status_check
+    CHECK (status IN ('done', 'no_seat', 'error'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_lhb_seat_backfill_status
+  ON lhb_seat_backfill (status);
 
 CREATE TABLE IF NOT EXISTS alt_data_coverage (
   trade_date    date NOT NULL,
@@ -335,6 +357,11 @@ CREATE TABLE IF NOT EXISTS strategy_config (
   UNIQUE (name, version)
 );
 
+-- 同名策略只能有一个 active 版本（下游按名字取配置，多版本并行会让信号漂移）
+CREATE UNIQUE INDEX IF NOT EXISTS uq_strategy_config_active_name
+  ON strategy_config (name)
+  WHERE status = 'active';
+
 CREATE TABLE IF NOT EXISTS strategy_signal (
   id           bigserial PRIMARY KEY,
   strategy_id  integer REFERENCES strategy_config(strategy_id),
@@ -370,6 +397,7 @@ CREATE TABLE IF NOT EXISTS backtest_run (
   status       varchar(16) NOT NULL,      -- pending/running/done/failed
   result_path  varchar(256),              -- parquet ref
   metrics      jsonb,
+  error        text,
   created_at   timestamptz DEFAULT now()
 );
 
@@ -408,7 +436,7 @@ CREATE TABLE IF NOT EXISTS task_definition (
   created_at         timestamptz NOT NULL DEFAULT now(),
   updated_at         timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT task_definition_kind_check CHECK (kind IN
-    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh')),
+    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh', 'index_refresh', 'social_ingest', 'social_watch', 'walk_forward')),
   CONSTRAINT task_definition_schedule_check CHECK
     (schedule_type IN ('now', 'once', 'daily', 'weekly', 'monthly')),
   CONSTRAINT task_definition_periodic_kind_check CHECK
@@ -454,7 +482,7 @@ CREATE TABLE IF NOT EXISTS task_run (
   finished_at         timestamptz,
   updated_at          timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT task_run_kind_check CHECK (kind IN
-    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh')),
+    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh', 'index_refresh', 'social_ingest', 'social_watch', 'walk_forward')),
   CONSTRAINT task_run_status_check CHECK (status IN
     ('queued', 'paused', 'running', 'succeeded', 'failed', 'cancelling', 'cancelled', 'abandoned')),
   UNIQUE (source_type, source_id)
@@ -681,6 +709,20 @@ CREATE TABLE IF NOT EXISTS decision_report (
   generated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- 决策报告历史快照：内容变化时保留旧版本，最新版本仍写 decision_report
+CREATE TABLE IF NOT EXISTS decision_report_history (
+  history_id   bigserial PRIMARY KEY,
+  trade_date   date NOT NULL,
+  payload      jsonb NOT NULL,
+  content_hash varchar(64) NOT NULL,
+  code_version varchar(64),
+  generated_at timestamptz NOT NULL,
+  saved_at     timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (trade_date, content_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_decision_history_date
+  ON decision_report_history (trade_date DESC, saved_at DESC);
+
 -- 新闻/公告层（票 62）：PIT 以 published_at 为准，跨源按 dedupe_hash 唯一
 CREATE TABLE IF NOT EXISTS news_item (
   news_id      bigserial PRIMARY KEY,
@@ -863,6 +905,20 @@ CREATE TABLE IF NOT EXISTS kline_training_action (
   UNIQUE (session_id, action_seq)
 );
 
+-- K 线画线：个股按 标的|周期|复权，训练按 会话|周期；两类 scope_type 互不读取。
+CREATE TABLE IF NOT EXISTS kline_drawing (
+  drawing_id  bigserial PRIMARY KEY,
+  owner_key   varchar(64) NOT NULL,
+  scope_type  varchar(16) NOT NULL,
+  scope_key   varchar(200) NOT NULL,
+  drawings    jsonb NOT NULL DEFAULT '[]'::jsonb,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT kline_drawing_scope_uniq UNIQUE (owner_key, scope_type, scope_key)
+);
+CREATE INDEX IF NOT EXISTS idx_kline_drawing_scope
+  ON kline_drawing(scope_type, scope_key);
+
 -- 跨局生涯账户：每局结束按净收益率结算，账本保留重置前后余额。
 CREATE TABLE IF NOT EXISTS kline_training_career_account (
   owner_key          varchar(64) PRIMARY KEY,
@@ -917,11 +973,94 @@ CREATE TABLE IF NOT EXISTS social_post (
   is_pinned    boolean NOT NULL DEFAULT false,
   content_hash varchar(64) NOT NULL,
   raw          jsonb NOT NULL DEFAULT '{}'::jsonb,
+  images       jsonb NOT NULL DEFAULT '[]'::jsonb,
   code_version varchar(64),
   UNIQUE (platform, post_id)
 );
 CREATE INDEX IF NOT EXISTS idx_social_post_symbol_pub ON social_post (symbol, published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_social_post_author_pub ON social_post (author_id, published_at DESC);
+
+-- 个股热榜名次（跨股票不可比）；评论与热门话题分表存储。
+ALTER TABLE social_post ADD COLUMN IF NOT EXISTS hot_rank integer;
+ALTER TABLE social_post ADD COLUMN IF NOT EXISTS images jsonb NOT NULL DEFAULT '[]'::jsonb;
+
+-- 票 72：正文补采状态；ok 之后列表层摘要不再覆盖正文。
+ALTER TABLE social_post ADD COLUMN IF NOT EXISTS detail_status varchar(16);
+ALTER TABLE social_post ADD COLUMN IF NOT EXISTS detail_fetched_at timestamptz;
+ALTER TABLE social_post ADD COLUMN IF NOT EXISTS detail_error text;
+
+-- 一帖多股（票 72）：source=attr 平台原生标签 / tag 正文 $股票$ 标签 / title 标题匹配。
+-- 低置信 title 只用于页面检索，不进入因子计算。
+CREATE TABLE IF NOT EXISTS social_post_symbol (
+  platform   varchar(16) NOT NULL,
+  post_id    varchar(64) NOT NULL,
+  symbol     varchar(16) NOT NULL,
+  confidence real NOT NULL DEFAULT 1.0,
+  source     varchar(16) NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (platform, post_id, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_social_post_symbol_symbol
+  ON social_post_symbol (symbol, created_at DESC);
+
+-- LLM 帖子观点抽取（票 72）：与 llm_analysis（按票/日决策卡）分离，
+-- 避免社交帖观点污染个股当日“最新分析”；quote 必须能在正文中逐字回查。
+CREATE TABLE IF NOT EXISTS social_post_analysis (
+  platform          varchar(16) NOT NULL,
+  post_id           varchar(64) NOT NULL,
+  model             varchar(64) NOT NULL,
+  content_hash      varchar(64) NOT NULL,
+  prompt_hash       varchar(64) NOT NULL DEFAULT '',
+  status            varchar(24) NOT NULL,
+  stance            varchar(8),
+  horizon           varchar(8),
+  theme             varchar(64),
+  quote             text,
+  error             text,
+  latency_ms        integer,
+  prompt_tokens     integer,
+  completion_tokens integer,
+  code_version      varchar(64),
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (platform, post_id, model, content_hash)
+);
+
+CREATE TABLE IF NOT EXISTS social_post_comment (
+  id              bigserial PRIMARY KEY,
+  platform        varchar(16) NOT NULL,
+  post_id         varchar(64) NOT NULL,
+  comment_key     varchar(96) NOT NULL,
+  comment_id      varchar(64),
+  root_id         varchar(64),
+  author_id       varchar(64) NOT NULL,
+  author_name     text,
+  content         text NOT NULL,
+  published_at    timestamptz,
+  reply_count     integer,
+  like_count      integer,
+  is_author_reply boolean NOT NULL DEFAULT false,
+  raw             jsonb NOT NULL DEFAULT '{}'::jsonb,
+  crawled_at      timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (platform, post_id, comment_key)
+);
+CREATE INDEX IF NOT EXISTS idx_social_post_comment_lookup
+  ON social_post_comment (platform, post_id, published_at DESC NULLS LAST, id);
+
+CREATE TABLE IF NOT EXISTS social_stock_topic (
+  id          bigserial PRIMARY KEY,
+  platform    varchar(16) NOT NULL,
+  symbol      varchar(16) NOT NULL,
+  topic_date  date NOT NULL,
+  topic_type  varchar(16) NOT NULL,
+  title       text NOT NULL,
+  talk_num    integer,
+  jump_url    text,
+  extra       jsonb NOT NULL DEFAULT '{}'::jsonb,
+  crawled_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (platform, symbol, topic_date, topic_type, title)
+);
+CREATE INDEX IF NOT EXISTS idx_social_stock_topic_lookup
+  ON social_stock_topic (platform, symbol, topic_date DESC);
 
 CREATE TABLE IF NOT EXISTS social_author (
   id            bigserial PRIMARY KEY,
@@ -986,6 +1125,70 @@ CREATE TABLE IF NOT EXISTS social_fetch_attempt (
   attempted_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (platform, target_kind, target_id, biz_date)
 );
+-- 平台公开人气个股榜：热度口径按平台/榜单隔离，不能跨站比绝对值。
+CREATE TABLE IF NOT EXISTS social_stock_rank (
+  id          bigserial PRIMARY KEY,
+  platform    varchar(16) NOT NULL,
+  board       varchar(24) NOT NULL,
+  rank_date   date NOT NULL,
+  symbol      varchar(16) NOT NULL,
+  name        text,
+  rank        integer NOT NULL,
+  heat        double precision,
+  change_pct  double precision,
+  rank_change integer,
+  concepts    jsonb NOT NULL DEFAULT '[]'::jsonb,
+  extra       jsonb NOT NULL DEFAULT '{}'::jsonb,
+  crawled_at  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (platform, board, rank_date, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_social_stock_rank_lookup
+  ON social_stock_rank (platform, board, rank_date, rank);
+
+-- 作者关注/持仓个股：focus=在个股吧发帖，holding=正文明确表达持仓意图。
+CREATE TABLE IF NOT EXISTS social_author_stock (
+  platform    varchar(16) NOT NULL,
+  author_id   varchar(64) NOT NULL,
+  symbol      varchar(16) NOT NULL,
+  signal      varchar(16) NOT NULL,
+  first_seen  date NOT NULL,
+  last_seen   date NOT NULL,
+  hits        integer NOT NULL DEFAULT 1,
+  evidence    jsonb NOT NULL DEFAULT '[]'::jsonb,
+  PRIMARY KEY (platform, author_id, symbol, signal)
+);
+CREATE INDEX IF NOT EXISTS idx_social_author_stock_symbol
+  ON social_author_stock (symbol, last_seen DESC);
+
+-- 社区采集股票宇宙：last_selected 超过保留期（交易日）即移除。
+CREATE TABLE IF NOT EXISTS social_universe (
+  symbol         varchar(16) PRIMARY KEY,
+  first_selected date NOT NULL,
+  last_selected  date NOT NULL,
+  sources        jsonb NOT NULL DEFAULT '[]'::jsonb,
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_social_universe_last_selected
+  ON social_universe (last_selected);
+
+-- 博主发言监听：首次检查只落基线，之后只提醒库里没有的帖子。
+CREATE TABLE IF NOT EXISTS social_watch (
+  platform        varchar(16) NOT NULL,
+  author_id       varchar(64) NOT NULL,
+  author_name     text NOT NULL DEFAULT '',
+  profile_url     text NOT NULL DEFAULT '',
+  baseline_at     timestamptz,
+  last_checked_at timestamptz,
+  last_new_at     timestamptz,
+  last_status     varchar(16),
+  last_error      text,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (platform, author_id)
+);
+CREATE INDEX IF NOT EXISTS idx_social_watch_new
+  ON social_watch (last_new_at DESC NULLS LAST);
+
 -- === end P7 ===
 
 COMMIT;

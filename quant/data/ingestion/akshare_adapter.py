@@ -455,6 +455,8 @@ class AkShareAdapter:
         """全市场当日资金流 → [trade_date, symbol, main_net_amount, source]。
 
         主源东财排行，失败切同花顺即时排行（同花顺净额为全单净额口径）。
+        同花顺接口只有「即时」快照，无法按历史日期取数；历史日期一律拒绝，
+        否则会把当前快照写到过去日期（曾造成 9-11 月连续数十天同一数值）。
         """
         try:
             df = self._call(ak.stock_individual_fund_flow_rank, indicator="今日")
@@ -462,6 +464,8 @@ class AkShareAdapter:
                 return parse_fund_flow_rank(df, trade_date, "akshare_em")
         except Exception as exc:  # noqa: BLE001 - 主源失败切备源
             logger.warning("东财资金流排行失败（{}），切同花顺", exc)
+        if trade_date != date.today():
+            raise RuntimeError(f"同花顺即时资金流只能用于当日，拒绝写入历史日期 {trade_date}")
         df = self._call(ak.stock_fund_flow_individual, symbol="即时")
         return parse_fund_flow_rank(df, trade_date, "akshare_ths")
 

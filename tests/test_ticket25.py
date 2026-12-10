@@ -115,7 +115,11 @@ class FakeRepository:
         self.calls.append(("list_industries", None))
         return list(self.industry_rows)
 
-    def list_strategies(self, status: str | None = None) -> list[dict[str, Any]]:
+    def list_strategies(
+        self,
+        status: str | None = None,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         self.calls.append(("list_strategies", status))
         rows = [item for item in self.strategies if status is None or item["status"] == status]
         return [
@@ -123,13 +127,18 @@ class FakeRepository:
             for item in rows
         ]
 
-    def get_strategy(self, strategy_id: int) -> dict[str, Any]:
+    def get_strategy(self, strategy_id: int, owner_id: int | None = None) -> dict[str, Any]:
         for item in self.strategies:
             if item["strategy_id"] == strategy_id:
                 return dict(item)
         raise NotFound(f"策略 {strategy_id} 不存在")
 
-    def create_strategy(self, data: dict[str, Any], status: str = "draft") -> dict[str, Any]:
+    def create_strategy(
+        self,
+        data: dict[str, Any],
+        status: str = "draft",
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         self.calls.append(("create_strategy", (data.get("name"), status)))
         return {
             "strategy_id": 8,
@@ -144,6 +153,7 @@ class FakeRepository:
         strategy_id: int,
         data: dict[str, Any],
         status: str | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         self.calls.append(("save_strategy", (strategy_id, status)))
         stored = self.get_strategy(strategy_id)
@@ -154,7 +164,11 @@ class FakeRepository:
         return stored
 
     def clone_strategy(
-        self, strategy_id: int, new_name: str, status: str = "draft"
+        self,
+        strategy_id: int,
+        new_name: str,
+        status: str = "draft",
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         self.calls.append(("clone_strategy", (strategy_id, new_name, status)))
         self.get_strategy(strategy_id)
@@ -166,7 +180,12 @@ class FakeRepository:
             "created": True,
         }
 
-    def update_strategy_status(self, strategy_id: int, status: str) -> dict[str, Any]:
+    def update_strategy_status(
+        self,
+        strategy_id: int,
+        status: str,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         self.calls.append(("update_strategy_status", (strategy_id, status)))
         stored = self.get_strategy(strategy_id)
         for item in self.strategies:
@@ -174,14 +193,19 @@ class FakeRepository:
                 item["status"] = status
         return {**stored, "status": status}
 
-    def delete_strategy(self, strategy_id: int) -> None:
+    def delete_strategy(self, strategy_id: int, owner_id: int | None = None) -> None:
         self.calls.append(("delete_strategy", strategy_id))
         self.get_strategy(strategy_id)
         if self.delete_error is not None:
             raise self.delete_error
         self.strategies = [item for item in self.strategies if item["strategy_id"] != strategy_id]
 
-    def signals(self, strategy_id: int | None, trade_date: date | None = None) -> dict[str, Any]:
+    def signals(
+        self,
+        strategy_id: int | None,
+        trade_date: date | None = None,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         self.calls.append(("signals", (strategy_id, trade_date)))
         if strategy_id is None:
             return {
@@ -257,13 +281,19 @@ class FakeRepository:
         }
 
     def list_backtest_runs(
-        self, strategy_id: int | None = None, limit: int = 50
+        self,
+        strategy_id: int | None = None,
+        limit: int = 50,
+        owner_id: int | None = None,
     ) -> list[dict[str, Any]]:
         self.calls.append(("list_backtest_runs", (strategy_id, limit)))
         return [dict(item) for item in self.runs]
 
     def submit_backtest(
-        self, strategy_id: int, overrides: dict[str, Any] | None = None
+        self,
+        strategy_id: int,
+        overrides: dict[str, Any] | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         self.calls.append(("submit_backtest", (strategy_id, overrides)))
         self.get_strategy(strategy_id)
@@ -271,7 +301,7 @@ class FakeRepository:
             raise self.submit_error
         return {"run_id": 12, "status": "running"}
 
-    def backtest_report(self, run_id: int) -> dict[str, Any]:
+    def backtest_report(self, run_id: int, owner_id: int | None = None) -> dict[str, Any]:
         self.calls.append(("backtest_report", run_id))
         if run_id != 11:
             raise NotFound(f"回测 {run_id} 不存在")
@@ -282,7 +312,7 @@ class FakeRepository:
             "trades": [],
         }
 
-    def replay(self, trade_date: date) -> dict[str, Any]:
+    def replay(self, trade_date: date, owner_id: int | None = None) -> dict[str, Any]:
         self.calls.append(("replay", trade_date))
         return {
             "trade_date": trade_date.isoformat(),
@@ -532,6 +562,32 @@ def test_strategy_create_rejects_invalid_config(client: TestClient) -> None:
     response = client.post("/api/strategies", json=bad_weight)
     assert response.status_code == 422
     assert any("权重之和" in line for line in response.json()["detail"])
+
+
+def test_strategy_save_requires_stop_and_take_profit_values(client: TestClient) -> None:
+    empty = {
+        **CONFIG,
+        "exit_rules": {
+            "stop_loss_conditions": [],
+            "take_profit_conditions": [],
+            "max_holding_days": 5,
+        },
+    }
+    response = client.post("/api/strategies", json=empty)
+    assert response.status_code == 422
+    assert any("至少需要保留一个止损条件" in line for line in response.json()["detail"])
+    assert any("至少需要保留一个止盈条件" in line for line in response.json()["detail"])
+
+    complete = {
+        **CONFIG,
+        "exit_rules": {
+            "stop_loss_conditions": [{"mode": "pct"}],
+            "stop_loss": 0.08,
+            "take_profit_conditions": [{"mode": "climax_exit"}],
+            "climax_exit": True,
+        },
+    }
+    assert client.post("/api/strategies", json=complete).status_code == 201
 
 
 def test_strategy_save_and_name_conflict(client: TestClient, repo: FakeRepository) -> None:

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from quant.api.app import create_app
 from quant.api.repository import NotFound
+from quant.data.seat_labels import seat_tag
 from quant.market_review import (
     SEAT_HOT_MONEY,
     SEAT_INSTITUTION,
@@ -24,6 +25,8 @@ from quant.market_review import (
     _trend,
     limit_up_review,
     load_recent_daily,
+    market_volume,
+    reason_scope,
     sentiment_review,
     top_traders_review,
     volume_review,
@@ -228,6 +231,124 @@ def test_top_traders_review_classifies_seats_and_ranks() -> None:
     assert set(categories) == {SEAT_INSTITUTION, SEAT_NORTHBOUND, SEAT_HOT_MONEY}
 
 
+def test_top_traders_review_uses_single_day_board_per_symbol() -> None:
+    cumulative = "连续三个交易日内，换手率累计达到20%的证券"
+    conn = _FakeConn(
+        trader_rows={
+            DAY: [
+                ("002685.SZ", "日换手率达到20%", "", 1.99e8, 2.41e8, -0.42e8),
+                ("002685.SZ", "日换手率达到20%", "华鑫证券上海分公司", 1e8, 0.0, 1e8),
+                ("002685.SZ", cumulative, "", 4.01e8, 5.33e8, -1.32e8),
+                ("002685.SZ", cumulative, "华鑫证券上海分公司", 2e8, 0.0, 2e8),
+            ]
+        }
+    )
+    payload = top_traders_review(conn, DAY)
+
+    assert payload["symbols"] == [
+        {
+            "symbol": "002685.SZ",
+            "name": "",
+            "buy_amount": pytest.approx(1.99e8),
+            "sell_amount": pytest.approx(2.41e8),
+            "net_amount": pytest.approx(-0.42e8),
+            "reason": "日换手率达到20%",
+            "reasons": ["日换手率达到20%", cumulative],
+            "reason_scope": "单日",
+            "board_count": 2,
+        }
+    ]
+    assert payload["summary"]["rows"] == 1
+    assert payload["summary"]["hot_money_net"] == pytest.approx(1e8)
+    assert len(payload["rows"]) == 2
+    assert {row["reason_scope"] for row in payload["rows"]} == {"单日", "多日累计"}
+    seat = next(item for item in payload["seats"] if item["seat_name"] == "华鑫证券上海分公司")
+    assert seat["buy_amount"] == pytest.approx(1e8)
+    assert seat["net_amount"] == pytest.approx(1e8)
+
+
+def test_reason_scope_distinguishes_single_day_from_cumulative() -> None:
+    assert reason_scope("日换手率达到20%的前5只证券") == "单日"
+    assert reason_scope("有价格涨跌幅限制的日收盘价格涨幅达到15%的前五只证券") == "单日"
+    assert reason_scope("连续三个交易日内，涨幅偏离值累计达到20%的证券") == "多日累计"
+    assert reason_scope("严重异常期间日收盘价格涨幅偏离值累计达到100%的证券") == "多日累计"
+    long_reason = "有价格涨跌幅限制的连续3个交易日内收盘价格跌幅偏离值累计达到30%的证券"
+    assert reason_scope(long_reason) == "多日累计"
+    assert reason_scope(None) == "单日"
+    assert reason_scope("") == "单日"
+
+
+def test_top_traders_review_exposes_reason_scope_on_rows_seats_and_symbols() -> None:
+    """单日榜 / 多日累计榜混合时，席位与个股要给出可辨识的口径。"""
+    single = "日涨幅达到15%的前5只证券"
+    cumulative = "连续三个交易日内，涨幅偏离值累计达到20%的证券"
+    conn = _FakeConn(
+        trader_rows={
+            DAY: [
+                ("600000.SH", single, "机构专用", 1e8, 0.0, 1e8),
+                ("600001.SH", cumulative, "机构专用", 2e8, 0.0, 2e8),
+                ("600002.SH", single, "华鑫证券上海分公司", 3e7, 0.0, 3e7),
+                ("600003.SH", cumulative, "沪股通专用", 5e7, 1e7, 4e7),
+            ]
+        }
+    )
+    payload = top_traders_review(conn, DAY)
+
+    rows = {item["symbol"]: item for item in payload["rows"]}
+    assert rows["600000.SH"]["reason_scope"] == "单日"
+    assert rows["600001.SH"]["reason_scope"] == "多日累计"
+
+    seats = {item["seat_name"]: item for item in payload["seats"]}
+    assert seats["机构专用"]["reason_scope"] == "混合"  # 同时出现在单日榜与累计榜
+    assert seats["华鑫证券上海分公司"]["reason_scope"] == "单日"
+    assert seats["沪股通专用"]["reason_scope"] == "多日累计"
+
+    symbols = {item["symbol"]: item for item in payload["symbols"]}
+    assert symbols["600001.SH"]["reason_scope"] == "多日累计"
+    assert symbols["600000.SH"]["reason_scope"] == "单日"
+
+
+def test_top_traders_review_summary_rows_only_feed_symbol_amounts() -> None:
+    """汇总行（seat_name 为空）只进个股净买榜，不进席位榜/流水/分类。"""
+    conn = _FakeConn(
+        trader_rows={
+            DAY: [
+                ("600000.SH", "日涨幅偏离", "", 1.2e8, 3e7, 9e7),
+                ("600001.SH", "日涨幅偏离", "", 5e7, 2e7, 3e7),
+            ]
+        }
+    )
+    payload = top_traders_review(conn, DAY)
+
+    assert payload["summary"]["rows"] == 0
+    assert payload["summary"]["seats"] == 0
+    assert payload["summary"]["symbols"] == 2
+    assert payload["seats"] == []
+    assert payload["rows"] == []
+    ranked = {item["symbol"]: item for item in payload["symbols"]}
+    assert ranked["600000.SH"]["net_amount"] == pytest.approx(9e7)
+    assert ranked["600001.SH"]["net_amount"] == pytest.approx(3e7)
+
+
+def test_top_traders_review_mixed_day_keeps_summary_amount_not_seat_sum() -> None:
+    conn = _FakeConn(
+        trader_rows={
+            DAY: [
+                ("600000.SH", "日涨幅偏离", "", 1.2e8, 3e7, 9e7),
+                ("600000.SH", "日涨幅偏离", "机构专用", 8e7, 1e7, 7e7),
+            ]
+        }
+    )
+    payload = top_traders_review(conn, DAY)
+
+    assert payload["summary"]["rows"] == 1
+    assert payload["summary"]["seats"] == 1
+    # 个股金额取汇总权威值（不翻倍，也不退化为席位和）
+    assert payload["symbols"][0]["buy_amount"] == pytest.approx(1.2e8)
+    assert payload["symbols"][0]["net_amount"] == pytest.approx(9e7)
+    assert [seat["seat_name"] for seat in payload["seats"]] == ["机构专用"]
+
+
 def test_top_traders_review_empty_day() -> None:
     payload = top_traders_review(_FakeConn(), DAY)
     assert payload["empty"] is True
@@ -240,6 +361,82 @@ def test_seat_category_keywords() -> None:
     assert _seat_category("深股通专用") == SEAT_NORTHBOUND
     assert _seat_category("中信证券股份有限公司上海分公司") == SEAT_HOT_MONEY
     assert _seat_category("-") == SEAT_HOT_MONEY
+
+
+def test_seat_tag_recognises_institution_northbound_retail_and_lasa() -> None:
+    assert seat_tag("机构专用") == ("机构", "institution")
+    assert seat_tag("国海证券股份有限公司机构席位") == ("机构", "institution")
+    assert seat_tag("沪股通专用") == ("北上资金", "northbound")
+    assert seat_tag("深股通投资者") == ("北上资金", "northbound")
+    assert seat_tag("自然人") == ("散户", "retail")
+    assert seat_tag("中小投资者") == ("散户", "retail")
+    assert seat_tag("东方财富证券股份有限公司拉萨金融城南环路证券营业部") == (
+        "拉萨天团",
+        "retail",
+    )
+    assert seat_tag("开源证券股份有限公司西安西大街证券营业部") == ("量化", "quant")
+    assert seat_tag("-") == ("游资", "general")
+    assert seat_tag("华鑫证券上海分公司") == ("游资", "general")
+
+
+def test_seat_tag_maps_famous_hot_money_and_distinguishes_same_road() -> None:
+    assert seat_tag("国泰海通证券股份有限公司上海长宁区江苏路证券营业部") == (
+        "章盟主",
+        "hot_money",
+    )
+    assert seat_tag("中信证券股份有限公司杭州延安路证券营业部") == ("章盟主", "hot_money")
+    assert seat_tag("国泰海通证券股份有限公司南京太平南路证券营业部") == (
+        "作手新一",
+        "hot_money",
+    )
+    assert seat_tag("国泰海通证券股份有限公司武汉紫阳东路证券营业部") == (
+        "作手新一",
+        "hot_money",
+    )
+    assert seat_tag("中金财富证券有限公司南京太平南路证券营业部") == ("小鳄鱼", "hot_money")
+    assert seat_tag("中信证券股份有限公司上海虹口区溧阳路证券营业部") == ("孙哥", "hot_money")
+    assert seat_tag("中国银河证券股份有限公司绍兴证券营业部") == ("赵老哥", "hot_money")
+    assert seat_tag("华鑫证券有限责任公司上海宛平南路证券营业部") == ("炒股养家", "hot_money")
+    assert seat_tag("华泰证券股份有限公司深圳益田路荣超商务中心证券营业部") == (
+        "欢乐海岸",
+        "hot_money",
+    )
+    # 同路不同券商 / 不含关键限定词的席位不能误标
+    assert seat_tag("华泰证券股份有限公司深圳益田路证券营业部")[0] == "游资"
+    assert seat_tag("东方证券股份有限公司深圳金田路证券营业部")[0] == "游资"
+    assert seat_tag("光大证券股份有限公司深圳金田路证券营业部")[0] == "深南哥"
+
+
+def test_top_traders_review_emits_seat_tags_without_changing_categories() -> None:
+    conn = _FakeConn(
+        trader_rows={
+            DAY: [
+                ("600000.SH", "日涨幅偏离", "机构专用", 1e8, 0.0, 1e8),
+                (
+                    "600001.SH",
+                    "日涨幅偏离",
+                    "国泰海通证券股份有限公司南京太平南路证券营业部",
+                    5e7,
+                    2e7,
+                    3e7,
+                ),
+            ]
+        }
+    )
+    payload = top_traders_review(conn, DAY)
+    by_name = {row["seat_name"]: row for row in payload["rows"]}
+    assert by_name["机构专用"]["seat_tag"] == "机构"
+    assert by_name["国泰海通证券股份有限公司南京太平南路证券营业部"]["seat_tag"] == "作手新一"
+    seat = next(item for item in payload["seats"] if item["seat_name"] == "机构专用")
+    assert seat["seat_tag"] == "机构"
+    assert seat["seat_tag_type"] == "institution"
+    # 三类聚合口径保持原样，不受展示标签影响
+    assert payload["summary"]["institution_net"] == 1e8
+    assert {item["label"] for item in payload["categories"]} == {
+        SEAT_INSTITUTION,
+        SEAT_NORTHBOUND,
+        SEAT_HOT_MONEY,
+    }
 
 
 # ---- 爆量复盘（临时 Parquet 日线） ----
@@ -290,11 +487,146 @@ def test_volume_review_flags_burst_on_volume_ratio(tmp_path: Path) -> None:
     assert payload["stats"]["down_count"] == 1
 
 
+def test_volume_review_turnover_requires_absolute_turnover(tmp_path: Path) -> None:
+    history = [_day(offset) for offset in range(6, 1, -1)]
+    # 放大 10 倍但当日换手仅 1%，不应进入换手异常榜
+    _write_daily(
+        tmp_path,
+        "600010.SH",
+        [_daily_row(day, 1000.0, 1.0, 0.001) for day in history]
+        + [_daily_row(DAY, 2000.0, 3.0, 0.01)],
+    )
+    _write_daily(
+        tmp_path,
+        "600011.SH",
+        [_daily_row(day, 1000.0, 1.0, 0.01) for day in history]
+        + [_daily_row(DAY, 2000.0, 3.0, 0.05)],
+    )
+    payload = volume_review(_FakeConn(calendar=[*history, DAY]), DAY, tmp_path)
+
+    assert [row["symbol"] for row in payload["turnover"]] == ["600011.SH"]
+    assert payload["summary"]["min_turnover_rate"] == 0.02
+    assert payload["summary"]["min_history_days"] == 3
+
+
 def test_volume_review_empty_without_parquet(tmp_path: Path) -> None:
     payload = volume_review(_FakeConn(), DAY, tmp_path)
     assert payload["empty"] is True
     assert payload["burst"] == []
     assert payload["summary"] == {"symbols": 0, "above_threshold": 0}
+
+
+def test_volume_review_burst_orders_by_rule_priority(tmp_path: Path) -> None:
+    """爆量榜按入榜规则优先级排序：量比达标+上涨 > 量比达标 > 温和放量 > 其他。"""
+    history = [_day(offset) for offset in range(6, 1, -1)]
+    rows = {
+        # 当日 volume / pct / turnover，历史均为 volume=1000, pct=1, turnover=0.01
+        "600001.SH": (3000.0, 5.0, 0.10),  # 量比3达标·上涨 score=15 → 优先级0
+        "600002.SH": (2500.0, 2.0, 0.06),  # 量比2.5达标·上涨 score=5  → 优先级0
+        "600003.SH": (2000.0, -3.0, 0.08),  # 量比2达标·下跌 score=-6    → 优先级1
+        "600004.SH": (500.0, 10.0, 0.03),  # 量比0.5未达标·上涨 score=5 → 优先级2
+        "600005.SH": (400.0, -1.0, 0.025),  # 量比0.4未达标·下跌          → 优先级3
+    }
+    for symbol, (volume, pct_change, turnover) in rows.items():
+        _write_daily(
+            tmp_path,
+            symbol,
+            [_daily_row(day, 1000.0, 1.0, 0.01) for day in history]
+            + [_daily_row(DAY, volume, pct_change, turnover)],
+        )
+    payload = volume_review(_FakeConn(calendar=[*history, DAY]), DAY, tmp_path)
+
+    burst = payload["burst"]
+    assert [row["symbol"] for row in burst] == [
+        "600001.SH",
+        "600002.SH",
+        "600003.SH",
+        "600004.SH",
+        "600005.SH",
+    ]
+    # 关键：score=-6 的「量比达标」排在 score=5 的「量比未达标上涨」之前，
+    # 证明排序依据的是入榜规则优先级，而非单纯爆量分降序。
+    assert [row["rank"] for row in burst] == [1, 2, 3, 4, 5]
+    assert [row["priority"] for row in burst] == [0, 0, 1, 2, 3]
+    assert [row["priority_label"] for row in burst] == [
+        "量价齐升",
+        "量价齐升",
+        "放量异动",
+        "温和放量",
+        "观察",
+    ]
+    # 同优先级内仍按爆量分降序
+    assert burst[0]["score"] > burst[1]["score"]
+
+
+def test_volume_review_turnover_orders_by_rule_priority(tmp_path: Path) -> None:
+    """换手异常榜按入榜规则优先级：换手比达标+上涨 > 换手比达标 > 换手偏高。"""
+    history = [_day(offset) for offset in range(6, 1, -1)]
+    rows = {
+        # 历史 turnover=0.02，当日 volume/pct/turnover
+        "600011.SH": (3000.0, 5.0, 0.06),  # 换手比3达标·上涨 → 优先级0
+        "600012.SH": (5000.0, -2.0, 0.10),  # 换手比5达标·下跌 → 优先级1
+        "600013.SH": (1500.0, 8.0, 0.03),  # 换手比1.5未达标·上涨 → 优先级2
+    }
+    for symbol, (volume, pct_change, turnover) in rows.items():
+        _write_daily(
+            tmp_path,
+            symbol,
+            [_daily_row(day, 1000.0, 1.0, 0.02) for day in history]
+            + [_daily_row(DAY, volume, pct_change, turnover)],
+        )
+    payload = volume_review(_FakeConn(calendar=[*history, DAY]), DAY, tmp_path)
+
+    turnover = payload["turnover"]
+    # 换手比 5.0（下跌）排到 3.0（上涨）之后：优先看「放大且上涨」
+    assert [row["symbol"] for row in turnover] == [
+        "600011.SH",
+        "600012.SH",
+        "600013.SH",
+    ]
+    assert [row["rank"] for row in turnover] == [1, 2, 3]
+    assert [row["priority_label"] for row in turnover] == [
+        "换手放大·上涨",
+        "换手放大·异动",
+        "换手偏高",
+    ]
+
+
+def test_market_volume_groups_by_board(tmp_path: Path) -> None:
+    class _Cursor:
+        def __enter__(self) -> _Cursor:
+            return self
+
+        def __exit__(self, *_: Any) -> bool:
+            return False
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            self.rows = [
+                ("600000.SH", "SH", "主板"),
+                ("688001.SH", "SH", "科创板"),
+                ("300001.SZ", "SZ", "创业板"),
+                ("830001.BJ", "BJ", "北交所"),
+            ]
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return self.rows
+
+    class _Conn:
+        def cursor(self) -> _Cursor:
+            return _Cursor()
+
+    for symbol in ("600000.SH", "688001.SH", "300001.SZ", "830001.BJ"):
+        _write_daily(tmp_path, symbol, [_daily_row(DAY, 1e9, 0.0, 0.01)])
+
+    payload = market_volume(_Conn(), tmp_path, DAY, DAY)
+
+    assert payload["dates"] == [DAY.isoformat()]
+    assert payload["series"]["沪深京"] == pytest.approx([400.0])
+    assert payload["series"]["沪深"] == pytest.approx([300.0])
+    assert payload["series"]["上证"] == pytest.approx([200.0])
+    assert payload["series"]["北证"] == pytest.approx([100.0])
+    assert payload["series"]["创业板"] == pytest.approx([100.0])
+    assert payload["series"]["科创板"] == pytest.approx([100.0])
 
 
 def test_load_recent_daily_filters_window(tmp_path: Path) -> None:

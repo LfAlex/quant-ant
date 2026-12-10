@@ -57,6 +57,17 @@ def _provider(
 # ---------------------------------------------------------------- 类型与去重口径
 
 
+def test_derive_title_skips_stock_tags() -> None:
+    from quant.data.social.base import derive_title, is_stock_tag_title
+
+    assert is_stock_tag_title("$华东重机(002685)$")
+    assert is_stock_tag_title("$华东重机(002685)$ $华胜天成(600410)$")
+    assert not is_stock_tag_title("11月27日复盘记录")
+    assert derive_title("$华东重机(002685)$ $华胜天成(600410)$\n为什么买华东？") == "为什么买华东？"
+    assert derive_title("$华东重机(002685)$ 今日操作：梭哈") == "今日操作：梭哈"
+    assert derive_title("") == ""
+
+
 def test_social_post_rejects_unknown_platform() -> None:
     with pytest.raises(ValueError, match="平台"):
         SocialPost(
@@ -131,6 +142,7 @@ def test_taoguba_parses_recorded_quotes_page() -> None:
     assert first.content_hash == dedupe_hash(first)
     assert "&nbsp;" not in (first.title or "")
     assert "<font" not in (first.body or "")
+    assert first.images == ("https://image.tgb.cn/img/2026/11/26/8bysx63gobq2.jpg",)
 
 
 def test_taoguba_builds_real_post_urls_by_rtype() -> None:

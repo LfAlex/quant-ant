@@ -60,6 +60,8 @@ def build_providers(
                     qps=float(getattr(settings, "social_ths_qps", 0.2)),
                     wait_selector=getattr(settings, "social_ths_wait_selector", None),
                     channel=getattr(settings, "social_ths_browser_channel", "chrome"),
+                    comment_posts=int(getattr(settings, "social_ths_comment_posts", 3)),
+                    comment_limit=int(getattr(settings, "social_ths_comment_limit", 10)),
                 )
             )
         else:

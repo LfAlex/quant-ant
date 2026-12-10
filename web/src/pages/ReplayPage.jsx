@@ -7,22 +7,37 @@ import {
   DatePicker,
   Drawer,
   Empty,
+  Input,
   Row,
+  Select,
   Space,
   Statistic,
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from "antd";
 import dayjs from "dayjs";
+import { QuestionCircleOutlined, ReloadOutlined } from "@ant-design/icons";
 import EChart from "../components/EChart.jsx";
 import StockLink from "../components/StockLink.jsx";
 import StockKLineChart from "../components/StockKLineChart.jsx";
 import { buildIntradayOption } from "../components/intraday.js";
 import { api, errorText } from "../api.js";
 import useLatestTradeDate from "../hooks/useLatestTradeDate.js";
+import {
+  money, signColor, SEAT_COLORS, SEAT_TAG_COLUMN, REASON_SCOPE_COLUMN,
+  amountText, BUY_AMOUNT_COLOR, SELL_AMOUNT_COLOR,
+} from "../components/lhbShared.jsx";
+import { useStockDrawer } from "../components/stockDrawerContext.js";
+import {
+  cachedReplay, rememberReplay, replayInFlight, rememberInFlight, clearReplayCache,
+} from "../replayCache.js";
+
+// 龙虎榜展示口径统一由共享模块提供，历史用例仍从本页导入这些符号。
+export * from "../components/lhbShared.jsx";
 
 function num(value, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
@@ -38,28 +53,206 @@ function pct(value) {
   return `${Number(value) > 0 ? "+" : ""}${Number(value).toFixed(2)}%`;
 }
 
-function money(value) {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) {
-    return "-";
-  }
-  const abs = Math.abs(Number(value));
-  if (abs >= 1e12) {
-    return `${(Number(value) / 1e12).toFixed(2)} 万亿`;
-  }
-  return `${(Number(value) / 1e8).toFixed(2)} 亿`;
-}
-
-function signColor(value) {
-  return Number(value) >= 0 ? "success" : "danger";
-}
+// 爆量榜 / 换手异常榜：后端已按入榜规则优先级排好序并给出 rank/priority，
+// 前端默认按名次升序展示，同时提供表头排序供临时切换。列定义放模块级保持引用稳定。
+export const numSorter = (field) => (a, b) => (Number(a[field]) || 0) - (Number(b[field]) || 0);
+export const PRIORITY_COLORS = ["red", "orange", "blue", "default"];
+export const volumeRankColumn = {
+  title: "名次",
+  dataIndex: "rank",
+  width: 64,
+  sorter: (a, b) => (a.rank ?? 0) - (b.rank ?? 0),
+  defaultSortOrder: "ascend",
+  render: (value) => value ?? "-",
+};
+export const volumePriorityColumn = {
+  title: "入榜优先级",
+  dataIndex: "priority_label",
+  width: 130,
+  sorter: (a, b) => (a.priority ?? 9) - (b.priority ?? 9),
+  render: (value, record) => (
+    <Tag color={PRIORITY_COLORS[record.priority] || "default"}>{value || "-"}</Tag>
+  ),
+};
+export const VOLUME_BURST_COLUMNS = [
+  volumeRankColumn,
+  { title: "股票", dataIndex: "symbol", width: 180, render: (value) => <StockLink symbol={value} /> },
+  volumePriorityColumn,
+  { title: "涨幅", dataIndex: "pct_change", width: 90, render: (value) => pct(value), sorter: numSorter("pct_change") },
+  { title: "量比(5日)", dataIndex: "vol_ratio_5", width: 100, render: (value) => num(value, 2), sorter: numSorter("vol_ratio_5") },
+  { title: "额比(5日)", dataIndex: "amount_ratio_5", width: 100, render: (value) => num(value, 2), sorter: numSorter("amount_ratio_5") },
+  { title: "换手比", dataIndex: "turnover_ratio_5", width: 100, render: (value) => num(value, 2), sorter: numSorter("turnover_ratio_5") },
+  {
+    title: "换手率", dataIndex: "turnover_rate", width: 90,
+    render: (value) => (value === null || value === undefined ? "-" : `${num(Number(value) * 100)}%`),
+    sorter: numSorter("turnover_rate"),
+  },
+  { title: "成交额", dataIndex: "amount", width: 110, render: (value) => money(value), sorter: numSorter("amount") },
+  { title: "爆量分", dataIndex: "score", width: 90, sorter: numSorter("score") },
+];
+export const VOLUME_TURNOVER_COLUMNS = [
+  volumeRankColumn,
+  { title: "股票", dataIndex: "symbol", width: 180, render: (value) => <StockLink symbol={value} /> },
+  volumePriorityColumn,
+  {
+    title: "换手率", dataIndex: "turnover_rate", width: 90,
+    render: (value) => (value === null || value === undefined ? "-" : `${num(Number(value) * 100)}%`),
+    sorter: numSorter("turnover_rate"),
+  },
+  { title: "换手比(5日)", dataIndex: "turnover_ratio_5", width: 110, render: (value) => num(value, 2), sorter: numSorter("turnover_ratio_5") },
+  { title: "涨幅", dataIndex: "pct_change", width: 90, render: (value) => pct(value), sorter: numSorter("pct_change") },
+  { title: "成交额", dataIndex: "amount", width: 110, render: (value) => money(value), sorter: numSorter("amount") },
+];
 
 const STAGE_COLORS = { 冰点: "blue", 修复: "cyan", 发酵: "orange", 高潮: "red", 退潮: "purple" };
-const SEAT_COLORS = { 机构: "blue", 北向: "geekblue", 游资: "orange" };
+// 全站分页约定：Table 的 pagination 用 defaultPageSize（非受控），不要写 pageSize。
+// antd usePagination 的 mergedPagination = extendsObject(innerPagination, paginationObj)，
+// 外部传入的受控 pageSize 会在每次渲染覆盖内部 refreshPagination 的切换结果，
+// 表现为「每页条数」点击后立刻回弹；翻页正常（current 来自内部状态）。
+// 守卫用例见 src/tablePagination.test.js。
 
-// 用模块级常量保持引用稳定，避免每次渲染都重建图表指标
-const DAY_K_INDICATORS = {
-  ma: true, boll: false, volume: true, macd: true, kdj: false, rsi: false,
-};
+// 席位净买榜：后端已按净买额降序返回，四列数值指标支持页面内点击排序。
+// 金额与涉及个股数默认首次点击为降序（大额 / 多股在前），与榜单直觉一致；
+// 列定义放模块级保持引用稳定，也便于单测覆盖。
+const SEAT_NUMERIC_SORT_DIRECTIONS = ["descend", "ascend"];
+export const TRADER_SEAT_COLUMNS = [
+  {
+    title: "席位",
+    dataIndex: "seat_name",
+    width: 260,
+    ellipsis: true,
+    // 名称过长时按列宽截断，悬停显示全称
+    render: (value) => (value ? <Tooltip title={value}><span>{value}</span></Tooltip> : "-"),
+  },
+  {
+    title: "类型",
+    dataIndex: "category",
+    width: 80,
+    render: (value) => <Tag color={SEAT_COLORS[value] || "default"}>{value}</Tag>,
+  },
+  SEAT_TAG_COLUMN,
+  REASON_SCOPE_COLUMN,
+  {
+    title: "买入",
+    dataIndex: "buy_amount",
+    width: 110,
+    render: (value) => amountText(value, BUY_AMOUNT_COLOR),
+    sorter: numSorter("buy_amount"),
+    sortDirections: SEAT_NUMERIC_SORT_DIRECTIONS,
+  },
+  {
+    title: "卖出",
+    dataIndex: "sell_amount",
+    width: 110,
+    render: (value) => amountText(value, SELL_AMOUNT_COLOR),
+    sorter: numSorter("sell_amount"),
+    sortDirections: SEAT_NUMERIC_SORT_DIRECTIONS,
+  },
+  {
+    title: "净买额",
+    dataIndex: "net_amount",
+    width: 120,
+    render: (value) => (
+      <Typography.Text type={signColor(value)}>{money(value)}</Typography.Text>
+    ),
+    sorter: numSorter("net_amount"),
+    defaultSortOrder: "descend",
+    sortDirections: SEAT_NUMERIC_SORT_DIRECTIONS,
+  },
+  {
+    title: "涉及个股",
+    dataIndex: "symbols",
+    width: 90,
+    sorter: numSorter("symbols"),
+    sortDirections: SEAT_NUMERIC_SORT_DIRECTIONS,
+  },
+];
+
+export const MAX_LADDER_TAGS = 3;
+
+export function splitLadderTags(tags = [], limit = MAX_LADDER_TAGS) {
+  const list = Array.isArray(tags) ? tags.filter(Boolean) : [];
+  return { visible: list.slice(0, limit), hidden: list.slice(limit) };
+}
+
+// 连板梯队：同一只股票只保留一次，合并其所在题材的全部标签（按题材顺序取前若干为重要标签）
+export function buildMergedLadder(ladder = []) {
+  const seen = new Set();
+  return (ladder || []).map((level) => {
+    const themes = level?.themes?.length
+      ? level.themes
+      : [{ name: "全部", symbols: level?.symbols || [] }];
+    const merged = new Map();
+    for (const theme of themes) {
+      for (const item of theme?.symbols || []) {
+        if (!item?.symbol) continue;
+        let entry = merged.get(item.symbol);
+        if (!entry) {
+          if (seen.has(item.symbol)) continue;
+          entry = { ...item, tags: [] };
+          merged.set(item.symbol, entry);
+          seen.add(item.symbol);
+        }
+        const tag = theme.name || "未分类";
+        if (!entry.tags.includes(tag)) entry.tags.push(tag);
+      }
+    }
+    return { ...level, symbols: Array.from(merged.values()) };
+  });
+}
+
+// 龙虎榜复盘查询条件：个股按代码/名称模糊搜索，席位按标签（如「章盟主」）精确筛选。
+export function filterTraderSymbols(rows = [], keyword = "") {
+  const list = Array.isArray(rows) ? rows : [];
+  const needle = String(keyword || "").trim().toLowerCase();
+  if (!needle) return list;
+  return list.filter((row) => (
+    String(row?.symbol || "").toLowerCase().includes(needle)
+    || String(row?.name || "").toLowerCase().includes(needle)
+  ));
+}
+
+export function filterSeatsByTag(rows = [], tag = null) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!tag) return list;
+  return list.filter((row) => String(row?.seat_tag || "") === tag);
+}
+
+// 标签下拉选项来自当日席位：按出现次数降序，次数相同按中文名排序。
+export function buildSeatTagOptions(rows = []) {
+  const counts = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const tag = String(row?.seat_tag || "").trim();
+    if (tag) counts.set(tag, (counts.get(tag) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "zh-CN"))
+    .map(([tag]) => ({ value: tag, label: tag }));
+}
+
+function LadderTags({ tags }) {
+  const { visible, hidden } = splitLadderTags(tags);
+  if (!visible.length) return null;
+  return (
+    <Space size={4} wrap>
+      {visible.map((tag) => <Tag key={tag} color="blue">{tag}</Tag>)}
+      {hidden.length ? (
+        <Tooltip
+          title={
+            <div>
+              <div>全部标签（{tags.length}）</div>
+              {tags.map((tag) => <div key={tag}>{tag}</div>)}
+            </div>
+          }
+        >
+          <Tag color="default" style={{ cursor: "help", marginInlineEnd: 0 }}>
+            +{hidden.length}
+          </Tag>
+        </Tooltip>
+      ) : null}
+    </Space>
+  );
+}
 
 const TEMPLATES = [
   { key: "limit-up", label: "涨停复盘" },
@@ -69,6 +262,10 @@ const TEMPLATES = [
 ];
 
 const emptyPayload = () => Object.fromEntries(TEMPLATES.map((item) => [item.key, null]));
+
+// 复盘四个模板按交易日是静态数据：模块级缓存让「切页面回来 / 反复切日期」
+// 不再重复发 4 个请求；in-flight 去重避免快速切日期时多轮并发在途。
+// 实现见 src/replayCache.js，后端另有按 (模板, 交易日, 数据版本) 的结果缓存。
 
 function pctChange(value) {
   if (value === null || value === undefined) {
@@ -147,103 +344,6 @@ function SeatStockDetails({ seat, onSelect }) {
   );
 }
 
-function TraderStockDrawer({ stock, day, rows, columns, onClose }) {
-  const [minutePayload, setMinutePayload] = useState(null);
-  const [minuteLoading, setMinuteLoading] = useState(false);
-  const [minuteError, setMinuteError] = useState(null);
-  const symbol = stock?.symbol;
-  const tradeDate = day?.format("YYYY-MM-DD");
-
-  useEffect(() => {
-    if (!symbol || !tradeDate) return undefined;
-    let cancelled = false;
-    setMinuteLoading(true);
-    setMinuteError(null);
-    setMinutePayload(null);
-    api.get(`/api/stocks/${encodeURIComponent(symbol)}/kline`, {
-      period: "1", adjust: "raw", start: tradeDate, end: tradeDate, limit: 500,
-    })
-      .then((data) => {
-        if (!cancelled) setMinutePayload(data);
-      })
-      .catch((error) => {
-        if (!cancelled) setMinuteError(errorText(error));
-      })
-      .finally(() => {
-        if (!cancelled) setMinuteLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [symbol, tradeDate]);
-
-  const minuteOption = useMemo(() => {
-    const points = (minutePayload?.bars || []).map((bar) => ({
-      ...bar,
-      time: String(bar.datetime || "").slice(11, 16),
-    }));
-    return points.length ? buildIntradayOption(points, null) : null;
-  }, [minutePayload]);
-
-  return (
-    <Drawer
-      title={stock ? `${stock.name || stock.symbol} ${stock.symbol} · ${tradeDate} 龙虎榜` : "龙虎榜详情"}
-      open={Boolean(stock)}
-      onClose={onClose}
-      width={1100}
-      destroyOnHidden
-    >
-      <div className="page-stack">
-        <Alert
-          type="info"
-          showIcon
-          message={(stock?.reasons || []).join("；") || "未提供上榜原因"}
-        />
-        <Card title="当日行情">
-          <Tabs
-            items={[
-              {
-                key: "intraday",
-                label: "当日分时",
-                children: minuteError ? (
-                  <Alert type="warning" showIcon message={`分时数据不可用：${minuteError}`} />
-                ) : minuteOption ? (
-                  <EChart option={minuteOption} height={340} />
-                ) : (
-                  <Empty description={minuteLoading ? "分时加载中" : "当日暂无分钟数据"} />
-                ),
-              },
-              {
-                key: "day",
-                label: "日 K",
-                children: symbol ? (
-                  <StockKLineChart
-                    symbol={symbol}
-                    period="day"
-                    end={tradeDate}
-                    realtime={false}
-                    indicators={DAY_K_INDICATORS}
-                  />
-                ) : null,
-              },
-            ]}
-          />
-        </Card>
-        <Card title="买入与卖出席位">
-          <Table
-            size="small"
-            rowKey={(row) => `${row.symbol}-${row.seat_name}-${row.reason}`}
-            dataSource={rows}
-            columns={columns}
-            pagination={false}
-            scroll={{ x: 900 }}
-          />
-        </Card>
-      </div>
-    </Drawer>
-  );
-}
-
 function Thermometer({ sentiment }) {
   const value = sentiment?.thermometer?.value ?? sentiment?.summary?.thermometer ?? 0;
   const option = useMemo(
@@ -287,27 +387,42 @@ function Thermometer({ sentiment }) {
 }
 
 export default function ReplayPage() {
-  const { tradeDate, setTradeDate, error: calendarError } = useLatestTradeDate();
+  const { tradeDate, setTradeDate, error: calendarError } = useLatestTradeDate(undefined, { dataOnly: true });
   const [payloads, setPayloads] = useState(emptyPayload);
   const [loading, setLoading] = useState(false);
-  const [selectedTraderSymbol, setSelectedTraderSymbol] = useState(null);
+  const [stockKeyword, setStockKeyword] = useState("");
+  const [seatTag, setSeatTag] = useState(null);
+  const drawer = useStockDrawer();
 
-  const load = useCallback((date) => {
+  const load = useCallback((date, force = false) => {
     if (!date) {
       return undefined;
     }
+    const day = date.format("YYYY-MM-DD");
+    const cached = cachedReplay(day);
+    if (!force && cached) {
+      setPayloads(cached);
+      setLoading(false);
+      return undefined;
+    }
+    if (force) clearReplayCache(day);
     let cancelled = false;
     setLoading(true);
-    const day = date.format("YYYY-MM-DD");
-    setSelectedTraderSymbol(null);
-    Promise.all(
-      TEMPLATES.map((item) =>
-        api
-          .get(`/api/replay/${day}/${item.key}`)
-          .then((data) => [item.key, data])
-          .catch((error) => [item.key, { error: errorText(error) }])
-      )
-    ).then((results) => {
+    let pending = replayInFlight(day);
+    if (!pending) {
+      pending = rememberInFlight(
+        day,
+        Promise.all(
+          TEMPLATES.map((item) =>
+            api
+              .get(`/api/replay/${day}/${item.key}`)
+              .then((data) => [item.key, data])
+              .catch((error) => [item.key, { error: errorText(error) }])
+          )
+        ),
+      );
+    }
+    pending.then((results) => {
       if (cancelled) {
         return;
       }
@@ -320,6 +435,7 @@ export default function ReplayPage() {
         }
         next[key] = data;
       }
+      if (!errors.length) rememberReplay(day, next);
       setPayloads(next);
       if (errors.length) {
         message.error(`部分模板加载失败：${errors.join("；")}`);
@@ -333,10 +449,26 @@ export default function ReplayPage() {
 
   useEffect(() => load(tradeDate), [load, tradeDate]);
 
+  // 换交易日后当日席位标签集合可能变化，清空上一日遗留的筛选条件。
+  useEffect(() => {
+    setStockKeyword("");
+    setSeatTag(null);
+  }, [tradeDate]);
+
   const limitUp = payloads["limit-up"];
   const traders = payloads["top-traders"];
   const volume = payloads.volume;
   const sentiment = payloads.sentiment;
+
+  const seatTagOptions = useMemo(() => buildSeatTagOptions(traders?.seats), [traders]);
+  const filteredSeats = useMemo(
+    () => filterSeatsByTag(traders?.seats, seatTag),
+    [traders, seatTag],
+  );
+  const filteredSymbols = useMemo(
+    () => filterTraderSymbols(traders?.symbols, stockKeyword),
+    [traders, stockKeyword],
+  );
 
   const limitUpOption = {
     summary: limitUp?.summary || {},
@@ -373,29 +505,13 @@ export default function ReplayPage() {
     { title: "开板", dataIndex: "open_count", width: 70 },
     { title: "封单额", dataIndex: "seal_amount", width: 110, render: (value) => money(value) },
     { title: "封成比", dataIndex: "seal_rate", width: 90, render: (value) => pctChange(value) },
-    { title: "换手率", dataIndex: "turnover_rate", width: 90, render: (value) => (value === null || value === undefined ? "-" : `${num(value)}%`) },
+    {
+      title: "换手率",
+      dataIndex: "turnover_rate",
+      width: 90,
+      render: (value) => (value === null || value === undefined ? "-" : `${num(Number(value) * 100)}%`),
+    },
     { title: "成交额", dataIndex: "amount", width: 110, render: (value) => money(value) },
-  ];
-
-  const seatColumns = [
-    { title: "席位", dataIndex: "seat_name", width: 260, ellipsis: true },
-    {
-      title: "类型",
-      dataIndex: "category",
-      width: 80,
-      render: (value) => <Tag color={SEAT_COLORS[value] || "default"}>{value}</Tag>,
-    },
-    { title: "买入", dataIndex: "buy_amount", width: 110, render: (value) => money(value) },
-    { title: "卖出", dataIndex: "sell_amount", width: 110, render: (value) => money(value) },
-    {
-      title: "净买额",
-      dataIndex: "net_amount",
-      width: 120,
-      render: (value) => (
-        <Typography.Text type={signColor(value)}>{money(value)}</Typography.Text>
-      ),
-    },
-    { title: "涉及个股", dataIndex: "symbols", width: 90 },
   ];
 
   const symbolColumns = [
@@ -404,7 +520,18 @@ export default function ReplayPage() {
       dataIndex: "symbol",
       width: 180,
       render: (value, record) => (
-        <Button type="link" onClick={() => setSelectedTraderSymbol(value)}>
+        <Button
+          type="link"
+          onClick={(event) => {
+            event.stopPropagation();
+            drawer?.openStockDrawer?.({
+              symbol: value,
+              name: record.name || "",
+              initialTab: "lhb",
+              lhbDate: tradeDate?.format("YYYY-MM-DD") || null,
+            });
+          }}
+        >
           {record.name ? `${record.name} ${value}` : value}
         </Button>
       ),
@@ -412,10 +539,16 @@ export default function ReplayPage() {
     {
       title: "上榜原因",
       dataIndex: "reasons",
-      width: 220,
+      width: 240,
       ellipsis: true,
-      render: (value) => (Array.isArray(value) ? value.join(" / ") : "-"),
+      // 多张榜时金额取代表榜（优先单日），这里标出当日总榜数
+      render: (value, record) => {
+        const text = Array.isArray(value) ? value.join(" / ") : "-";
+        const extra = Number(record?.board_count) > 1 ? ` ·共 ${record.board_count} 张榜` : "";
+        return `${text}${extra}`;
+      },
     },
+    REASON_SCOPE_COLUMN,
     { title: "买入", dataIndex: "buy_amount", width: 110, render: (value) => money(value) },
     { title: "卖出", dataIndex: "sell_amount", width: 110, render: (value) => money(value) },
     {
@@ -426,62 +559,6 @@ export default function ReplayPage() {
         <Typography.Text type={signColor(value)}>{money(value)}</Typography.Text>
       ),
     },
-  ];
-
-  const rawColumns = [
-    {
-      title: "股票",
-      dataIndex: "symbol",
-      width: 180,
-      render: (value) => <StockLink symbol={value} />,
-    },
-    { title: "席位", dataIndex: "seat_name", ellipsis: true },
-    {
-      title: "类型",
-      dataIndex: "category",
-      width: 80,
-      render: (value) => <Tag color={SEAT_COLORS[value] || "default"}>{value}</Tag>,
-    },
-    { title: "上榜原因", dataIndex: "reason", ellipsis: true },
-    { title: "买入", dataIndex: "buy_amount", width: 110, render: (value) => money(value) },
-    { title: "卖出", dataIndex: "sell_amount", width: 110, render: (value) => money(value) },
-    {
-      title: "净买额",
-      dataIndex: "net_amount",
-      width: 120,
-      render: (value) => (
-        <Typography.Text type={signColor(value)}>{money(value)}</Typography.Text>
-      ),
-    },
-  ];
-
-  const burstColumns = [
-    {
-      title: "股票",
-      dataIndex: "symbol",
-      width: 180,
-      render: (value) => <StockLink symbol={value} />,
-    },
-    { title: "涨幅", dataIndex: "pct_change", width: 90, render: (value) => pct(value) },
-    { title: "量比(5日)", dataIndex: "vol_ratio_5", width: 100, render: (value) => num(value, 2) },
-    { title: "额比(5日)", dataIndex: "amount_ratio_5", width: 100, render: (value) => num(value, 2) },
-    { title: "换手比", dataIndex: "turnover_ratio_5", width: 100, render: (value) => num(value, 2) },
-    { title: "换手率", dataIndex: "turnover_rate", width: 90, render: (value) => (value === null || value === undefined ? "-" : `${num(value)}%`) },
-    { title: "成交额", dataIndex: "amount", width: 110, render: (value) => money(value) },
-    { title: "爆量分", dataIndex: "score", width: 90 },
-  ];
-
-  const turnoverColumns = [
-    {
-      title: "股票",
-      dataIndex: "symbol",
-      width: 180,
-      render: (value) => <StockLink symbol={value} />,
-    },
-    { title: "换手率", dataIndex: "turnover_rate", width: 90, render: (value) => (value === null || value === undefined ? "-" : `${num(value)}%`) },
-    { title: "换手比(5日)", dataIndex: "turnover_ratio_5", width: 110, render: (value) => num(value, 2) },
-    { title: "涨幅", dataIndex: "pct_change", width: 90, render: (value) => pct(value) },
-    { title: "成交额", dataIndex: "amount", width: 110, render: (value) => money(value) },
   ];
 
   const componentRows = Object.entries(sentiment?.five_stage?.components || {}).map(([key, item]) => ({
@@ -496,15 +573,8 @@ export default function ReplayPage() {
     ...item,
   }));
 
-  const ladder = limitUp?.ladder || [];
+  const ladder = useMemo(() => buildMergedLadder(limitUp?.ladder), [limitUp?.ladder]);
   const seal = limitUp?.seal_quality || {};
-  const selectedTraderStock = (traders?.symbols || []).find(
-    (item) => item.symbol === selectedTraderSymbol
-  ) || null;
-  const selectedTraderRows = (traders?.rows || []).filter(
-    (item) => item.symbol === selectedTraderSymbol
-  );
-
   const limitUpTab = (
     <div className="page-stack">
       {limitUp?.empty ? (
@@ -543,26 +613,31 @@ export default function ReplayPage() {
                   <Typography.Text strong>{level.count} 家</Typography.Text>
                   <Typography.Text type="secondary">按首封时间、主力净流入排序</Typography.Text>
                 </Space>
-                {(level.themes || [{ name: "全部", symbols: level.symbols || [] }]).map((theme) => (
-                  <div key={theme.name} style={{ marginTop: 12 }}>
-                    <Tag color="blue">{theme.name} · {theme.symbols.length} 家</Tag>
-                    <div className="tag-list" style={{ marginTop: 8 }}>
-                      {theme.symbols.map((item) => (
-                        <span key={item.symbol}>
-                          <StockLink symbol={item.symbol} name={item.name} />
-                          <Typography.Text type="secondary" style={{ marginLeft: 4 }}>
-                            {String(item.first_time || "-").includes(":")
-                              ? String(item.first_time).slice(11, 19)
-                              : item.first_time}
-                            {item.main_net_amount !== null && item.main_net_amount !== undefined
-                              ? ` · 主力 ${money(item.main_net_amount)}`
-                              : ""}
-                          </Typography.Text>
-                        </span>
-                      ))}
+                <div className="tag-list" style={{ marginTop: 12 }}>
+                  {level.symbols.map((item) => (
+                    <div
+                      key={item.symbol}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: "4px 8px",
+                        padding: "4px 0",
+                      }}
+                    >
+                      <StockLink symbol={item.symbol} name={item.name} />
+                      <Typography.Text type="secondary">
+                        {String(item.first_time || "-").includes(":")
+                          ? String(item.first_time).slice(11, 19)
+                          : item.first_time}
+                        {item.main_net_amount !== null && item.main_net_amount !== undefined
+                          ? ` · 主力 ${money(item.main_net_amount)}`
+                          : ""}
+                      </Typography.Text>
+                      <LadderTags tags={item.tags} />
                     </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             ))}
           </div>
@@ -578,7 +653,7 @@ export default function ReplayPage() {
               rowKey="symbol"
               dataSource={limitUp?.leaders || []}
               columns={poolColumns}
-              pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 只` }}
+              pagination={{ defaultPageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 只` }}
               scroll={{ x: 900 }}
               locale={{ emptyText: <Empty description="暂无涨停个股" /> }}
             />
@@ -591,7 +666,7 @@ export default function ReplayPage() {
               rowKey="symbol"
               dataSource={limitUp?.break_list || []}
               columns={poolColumns}
-              pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 只` }}
+              pagination={{ defaultPageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 只` }}
               scroll={{ x: 900 }}
               locale={{ emptyText: <Empty description="暂无炸板个股" /> }}
             />
@@ -629,48 +704,95 @@ export default function ReplayPage() {
       </div>
       <Row gutter={16}>
         <Col xs={24} xl={12}>
-          <Card title="席位净买榜" loading={loading}>
+          <Card
+            title={(
+              <Space size={6}>
+                席位净买榜
+                <Tooltip title={(
+                  <div style={{ maxWidth: 320 }}>
+                    <div>席位标签依据公开资料的市场共识整理（淘股吧 / 东方财富 / 新浪等），非交易所官方认定；游资会更换营业部，仅供参考。</div>
+                    <div style={{ marginTop: 6 }}>
+                      「口径」：单日榜金额为当日；多日累计榜（连续三个交易日 / 严重异常期间等）为区间合计，
+                      不等于当日成交额，也无法对应单日分时。
+                    </div>
+                  </div>
+                )}>
+                  <QuestionCircleOutlined style={{ color: "#999" }} />
+                </Tooltip>
+              </Space>
+            )}
+            loading={loading}
+            extra={(
+              <Select
+                allowClear
+                showSearch
+                size="small"
+                optionFilterProp="label"
+                style={{ width: 180 }}
+                placeholder="按标签筛选"
+                aria-label="按席位标签筛选"
+                value={seatTag}
+                onChange={setSeatTag}
+                options={seatTagOptions}
+              />
+            )}
+          >
             <Table
               size="small"
               rowKey="seat_name"
-              dataSource={traders?.seats || []}
-              columns={seatColumns}
-              pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 个席位` }}
+              dataSource={filteredSeats}
+              columns={TRADER_SEAT_COLUMNS}
+              pagination={{ defaultPageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 个席位` }}
               expandable={{
                 expandedRowRender: (record) => (
-                  <SeatStockDetails seat={record} onSelect={setSelectedTraderSymbol} />
+                  <SeatStockDetails
+                    seat={record}
+                    onSelect={(sym) => drawer?.openStockDrawer?.({ symbol: sym, initialTab: "lhb" })}
+                  />
                 ),
               }}
-              scroll={{ x: 780 }}
-              locale={{ emptyText: <Empty description="暂无席位数据" /> }}
+              scroll={{ x: 975 }}
+              locale={{ emptyText: <Empty description={seatTag ? `暂无「${seatTag}」席位` : "暂无席位数据"} /> }}
             />
           </Card>
         </Col>
         <Col xs={24} xl={12}>
-          <Card title="上榜个股（点击下钻）" loading={loading}>
+          <Card
+            title="上榜个股（点击下钻）"
+            loading={loading}
+            extra={(
+              <Input
+                allowClear
+                size="small"
+                style={{ width: 200 }}
+                placeholder="搜股票代码 / 名称"
+                aria-label="搜索上榜个股"
+                value={stockKeyword}
+                onChange={(event) => setStockKeyword(event.target.value)}
+              />
+            )}
+          >
             <Table
               size="small"
               rowKey="symbol"
-              dataSource={traders?.symbols || []}
+              dataSource={filteredSymbols}
               columns={symbolColumns}
-              pagination={{ pageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 只` }}
+              pagination={{ defaultPageSize: 10, showSizeChanger: true, pageSizeOptions: [10, 20, 50, 100], showTotal: (total) => `共 ${total} 只` }}
               onRow={(record) => ({
-                onClick: () => setSelectedTraderSymbol(record.symbol),
+                onClick: () => drawer?.openStockDrawer?.({
+                  symbol: record.symbol,
+                  name: record.name || "",
+                  initialTab: "lhb",
+                  lhbDate: tradeDate?.format("YYYY-MM-DD") || null,
+                }),
                 style: { cursor: "pointer" },
               })}
-              scroll={{ x: 780 }}
-              locale={{ emptyText: <Empty description="暂无个股数据" /> }}
+              scroll={{ x: 875 }}
+              locale={{ emptyText: <Empty description={stockKeyword ? `未找到「${stockKeyword}」` : "暂无个股数据"} /> }}
             />
           </Card>
         </Col>
       </Row>
-      <TraderStockDrawer
-        stock={selectedTraderStock}
-        day={tradeDate}
-        rows={selectedTraderRows}
-        columns={rawColumns}
-        onClose={() => setSelectedTraderSymbol(null)}
-      />
     </div>
   );
 
@@ -702,26 +824,49 @@ export default function ReplayPage() {
       </div>
       <Row gutter={16}>
         <Col xs={24} xl={14}>
-          <Card title="爆量榜（量比 × 涨幅）" loading={loading}>
+          <Card
+            loading={loading}
+            title={
+              <Space size={6}>
+                爆量榜（量比 × 涨幅）
+                <Tooltip title="入榜规则：近 5 日有有效成交量、涨跌幅有效；爆量分 = 量比 × 涨跌幅(%)，按分数降序取前 30。量比 = 当日成交量 ÷ 近 5 日平均成交量。排序优先级：① 量比达标(≥2)且放量上涨 → ② 量比达标 → ③ 放量上涨(量比未达标) → ④ 其他；同一优先级内按爆量分降序。可点击表头切换排序。">
+                  <QuestionCircleOutlined style={{ color: "#999" }} />
+                </Tooltip>
+              </Space>
+            }
+          >
             <Table
               size="small"
               rowKey="symbol"
               dataSource={volume?.burst || []}
-              columns={burstColumns}
-              pagination={{ pageSize: 10, showSizeChanger: false }}
-              scroll={{ x: 900 }}
+              columns={VOLUME_BURST_COLUMNS}
+              pagination={{ defaultPageSize: 10, showSizeChanger: false }}
+              scroll={{ x: 1180 }}
               locale={{ emptyText: <Empty description="暂无爆量个股" /> }}
             />
           </Card>
         </Col>
         <Col xs={24} xl={10}>
-          <Card title="换手异常榜" loading={loading}>
+          <Card
+            loading={loading}
+            title={
+              <Space size={6}>
+                换手异常榜
+                <Tooltip
+                  title={`入榜规则：换手率 ≥ ${num(Number(volume?.summary?.min_turnover_rate ?? 0.02) * 100, 0)}%，近 5 日至少 ${volume?.summary?.min_history_days ?? 3} 个有效交易日；按换手比（当日换手率 ÷ 近 5 日平均换手率）降序取前 30。换手率为小数入库，展示时换算为百分比。排序优先级：① 换手比达标(≥2)且上涨 → ② 换手比达标 → ③ 换手偏高(未达放大倍数)；同一优先级内按换手比降序。可点击表头切换排序。`}
+                >
+                  <QuestionCircleOutlined style={{ color: "#999" }} />
+                </Tooltip>
+              </Space>
+            }
+          >
             <Table
               size="small"
               rowKey="symbol"
               dataSource={volume?.turnover || []}
-              columns={turnoverColumns}
-              pagination={{ pageSize: 10, showSizeChanger: false }}
+              columns={VOLUME_TURNOVER_COLUMNS}
+              pagination={{ defaultPageSize: 10, showSizeChanger: false }}
+              scroll={{ x: 820 }}
               locale={{ emptyText: <Empty description="暂无换手异常" /> }}
             />
           </Card>
@@ -808,6 +953,14 @@ export default function ReplayPage() {
             allowClear={false}
             disabled={!tradeDate}
           />
+          <Button
+            size="small"
+            icon={<ReloadOutlined />}
+            disabled={!tradeDate}
+            onClick={() => load(tradeDate, true)}
+          >
+            刷新
+          </Button>
           <Typography.Text type="secondary">
             {tradeDate?.format("YYYY-MM-DD") || "正在确定最新交易日"} 复盘模板
           </Typography.Text>

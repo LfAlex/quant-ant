@@ -2,8 +2,10 @@ import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import KLineChartView, {
-  buildChipDistributionFigures, buildTradeOverlays, buildTrainingBoundaryOverlays,
-  createTimeFormatter, formatSequenceTime, toSequentialChartData,
+  buildCandleTooltip, buildChipDistributionFigures, buildCostSegmentOverlays,
+  buildPositionCostOverlay, buildTradeOverlays,
+  buildTrainingBoundaryOverlays, chipColumnWidth, createTimeFormatter,
+  formatAmountYi, formatSequenceTime, toSequentialChartData,
 } from "./KLineChartView.jsx";
 
 describe("K 线状态", () => {
@@ -16,6 +18,35 @@ describe("K 线状态", () => {
     }));
     expect(failed).toContain("K 线加载失败：接口不可用");
     expect(failed).not.toContain("当前周期暂无 K 线数据");
+  });
+});
+
+describe("成交额展示", () => {
+  it("tooltip 以亿元展示成交额，不再展示手数成交量", () => {
+    const rows = buildCandleTooltip({
+      current: {
+        open: 10, high: 12, low: 9, close: 11,
+        volume: 432552, amount: 9033128096, pct_change: 10, change: 1,
+      },
+    });
+    const amount = rows.find((row) => row.title === "成交额");
+
+    expect(amount?.value).toBe("90.33亿");
+    expect(rows.some((row) => row.title === "volume")).toBe(false);
+  });
+
+  it("成交额缺失或为 0 时不伪造金额", () => {
+    expect(formatAmountYi(null)).toBe("--");
+    expect(formatAmountYi(undefined)).toBe("--");
+    expect(formatAmountYi("abc")).toBe("--");
+    expect(formatAmountYi(0)).toBe("0.00亿");
+  });
+
+  it("兼容从 kLineData 中读取成交额", () => {
+    const rows = buildCandleTooltip({
+      current: { kLineData: { amount: 929777242144.2 }, close: 3606, pct_change: 0 },
+    });
+    expect(rows.find((row) => row.title === "成交额")?.value).toBe("9,297.77亿");
   });
 });
 
@@ -46,6 +77,22 @@ describe("K 线内嵌筹码分布", () => {
       convertToPixel: (price) => price === 10 ? 150 : 400,
     });
     expect(figures).toHaveLength(1);
+  });
+
+  it("筹码只在主图窗格内绘制，按窗格顶部偏移裁剪", () => {
+    const figures = buildChipDistributionFigures(payload, { width: 100, height: 200, top: 50 }, {
+      convertToPixel: (price) => (price === 10 ? 40 : 100),
+    });
+    expect(figures).toHaveLength(1);
+    expect(figures[0].attrs.y).toBeGreaterThanOrEqual(50);
+  });
+
+  it("筹码列宽度随图表宽度变化，并限制在 96～180px", () => {
+    expect(chipColumnWidth(600)).toBe(108);
+    expect(chipColumnWidth(1200)).toBe(180); // 更宽时封顶
+    expect(chipColumnWidth(400)).toBe(96);   // 更窄时保底
+    expect(chipColumnWidth(undefined)).toBe(108);
+    expect(chipColumnWidth(0)).toBe(108);
   });
 });
 
@@ -111,6 +158,39 @@ describe("交易标记", () => {
       [{ low: 9, high: 11 }, { low: 10, high: 12 }],
     );
     expect(overlays[0].points).toEqual([{ dataIndex: 1, value: 10.5 }]);
+  });
+
+  it("卖出标记透传退出原因，供图上标注止损/止盈", () => {
+    const overlays = buildTradeOverlays([
+      { action: "sell", revealed_index: 60, price: 12.3, exitReason: "take_profit" },
+    ], bars);
+    expect(overlays[0].extendData).toEqual({
+      action: "sell",
+      exitReason: "take_profit",
+    });
+  });
+
+  it("买入标记透传买入原因，供图上标注策略买入", () => {
+    const overlays = buildTradeOverlays([
+      { action: "buy", revealed_index: 60, price: 10.2, entryReason: "signal" },
+    ], bars);
+    expect(overlays[0].extendData).toEqual({
+      action: "buy",
+      entryReason: "signal",
+    });
+  });
+
+  it("买入标记透传命中的信号名称", () => {
+    const overlays = buildTradeOverlays([
+      {
+        action: "buy",
+        revealed_index: 60,
+        price: 10.2,
+        entryReason: "signal",
+        entryDetail: "板块强度 / 龙头排名",
+      },
+    ], bars);
+    expect(overlays[0].extendData.entryDetail).toBe("板块强度 / 龙头排名");
   });
 
   it("前置加载后按 training_index 定位，并保留被动卖出标记", () => {
@@ -184,6 +264,26 @@ describe("交易标记", () => {
     expect(buys).toHaveLength(2);
     expect(buys.every((item) => item.extendData.action === "buy")).toBe(true);
   });
+
+  it("同一组买卖点在日 K → 周 K → 日 K 来回切换后下标稳定、不漂移", () => {
+    const dayBars = Array.from({ length: 10 }, (_, index) => ({
+      training_day_start: index, training_day_end: index, low: 9 + index, high: 12 + index,
+    }));
+    const weekBars = [
+      { training_day_start: 0, training_day_end: 4, low: 9, high: 16 },
+      { training_day_start: 5, training_day_end: 9, low: 14, high: 21 },
+    ];
+    const actions = [
+      { action: "buy", execution_index: 2, revealed_index: 2, price: 10.5 },
+      { action: "sell", execution_index: 7, revealed_index: 7, price: 18.5 },
+    ];
+    const dayIndexes = buildTradeOverlays(actions, dayBars).map((item) => item.points[0].dataIndex);
+    const weekIndexes = buildTradeOverlays(actions, weekBars).map((item) => item.points[0].dataIndex);
+    const backToDay = buildTradeOverlays(actions, dayBars).map((item) => item.points[0].dataIndex);
+    expect(dayIndexes).toEqual([2, 7]);
+    expect(weekIndexes).toEqual([0, 1]);
+    expect(backToDay).toEqual(dayIndexes);
+  });
 });
 
 describe("训练模拟边界", () => {
@@ -221,5 +321,101 @@ describe("训练模拟边界", () => {
     ];
     const overlays = buildTrainingBoundaryOverlays(ranged, 80, "finished");
     expect(overlays.map((item) => item.points[0].dataIndex)).toEqual([0, 1]);
+  });
+});
+
+describe("持仓成本线", () => {
+  it("空仓或无效成本时不生成覆盖层", () => {
+    expect(buildPositionCostOverlay(null)).toBeNull();
+    expect(buildPositionCostOverlay(undefined)).toBeNull();
+    expect(buildPositionCostOverlay(0)).toBeNull();
+    expect(buildPositionCostOverlay(-10)).toBeNull();
+    expect(buildPositionCostOverlay("abc")).toBeNull();
+  });
+
+  it("有效成本生成水平线覆盖层并保留两位小数标签", () => {
+    const overlay = buildPositionCostOverlay(12.3456);
+    expect(overlay).not.toBeNull();
+    expect(overlay.name).toBe("POSITION_COST_LINE");
+    expect(overlay.groupId).toBe("position-cost-line");
+    expect(overlay.points).toEqual([{ dataIndex: 0, value: 12.3456 }]);
+    expect(overlay.extendData.label).toBe("持仓成本 12.35");
+  });
+});
+
+describe("回放成本线", () => {
+  const bars = [
+    { training_index: 0, low: 9, high: 11 },
+    { training_index: 1, low: 10, high: 12 },
+    { training_index: 2, low: 11, high: 13 },
+    { training_index: 3, low: 11, high: 13 },
+  ];
+
+  it("按买卖成交还原加权成本，含手续费", () => {
+    const segments = buildCostSegmentOverlays([
+      { action: "buy", revealed_index: 1, price: 10, quantity: 100, fees: { total: 5 } },
+      { action: "buy", revealed_index: 2, price: 12, quantity: 100, fees: { commission: 3, transfer_fee: 1 } },
+      { action: "sell", revealed_index: 3, price: 13, quantity: 200, fees: { total: 6 } },
+    ], bars);
+    expect(segments).toHaveLength(1);
+    const [segment] = segments;
+    expect(segment.name).toBe("POSITION_COST_SEGMENT");
+    expect(segment.groupId).toBe("position-cost-line");
+    expect(segment.points.map((point) => point.dataIndex)).toEqual([1, 3]);
+    // (10*100+5 + 12*100+4) / 200 = 11.045
+    expect(segment.points[0].value).toBeCloseTo(11.045, 3);
+    expect(segment.extendData.label).toBe("成本 11.04");
+    expect(segment.extendData.open).toBeUndefined();
+  });
+
+  it("未平仓时成本线延伸到最后一根 K 线", () => {
+    const segments = buildCostSegmentOverlays([
+      { action: "buy", revealed_index: 0, price: 10, quantity: 100 },
+    ], bars);
+    expect(segments).toHaveLength(1);
+    expect(segments[0].points.map((point) => point.dataIndex)).toEqual([0, 3]);
+    expect(segments[0].points[0].value).toBeCloseTo(10, 6);
+    // 未平仓段带 open 标记，供图表在已有持仓成本线时去重。
+    expect(segments[0].extendData.open).toBe(true);
+  });
+
+  it("卖出无对应买入、无成交或空数据时不生成", () => {
+    expect(buildCostSegmentOverlays([], bars)).toEqual([]);
+    expect(buildCostSegmentOverlays([
+      { action: "sell", revealed_index: 2, price: 12, quantity: 100 },
+    ], bars)).toEqual([]);
+    expect(buildCostSegmentOverlays([
+      { action: "buy", revealed_index: 1, price: 0, quantity: 0 },
+    ], bars)).toEqual([]);
+    expect(buildCostSegmentOverlays([
+      { action: "buy", revealed_index: 1, price: 10, quantity: 100 },
+    ], [])).toEqual([]);
+  });
+
+  it("分批卖出按均价冲减成本，全部卖出后才收口", () => {
+    const segments = buildCostSegmentOverlays([
+      { action: "buy", revealed_index: 0, price: 10, quantity: 200 },
+      { action: "sell", revealed_index: 2, price: 12, quantity: 100 },
+      { action: "sell", revealed_index: 3, price: 11, quantity: 100 },
+      { action: "buy", revealed_index: 3, price: 9, quantity: 100 },
+    ], bars);
+    expect(segments).toHaveLength(2);
+    expect(segments[0].points.map((point) => point.dataIndex)).toEqual([0, 3]);
+    expect(segments[0].points[0].value).toBeCloseTo(10, 6);
+    expect(segments[1].points.map((point) => point.dataIndex)).toEqual([3, 3]);
+    expect(segments[1].points[0].value).toBeCloseTo(9, 6);
+  });
+
+  it("分钟 K 按 execution_minute_cursor 映射到所属交易日", () => {
+    const minuteBars = [
+      { minute_cursor: 100, training_day_start: 0, training_day_end: 0, low: 9, high: 11 },
+      { minute_cursor: 102, training_day_start: 1, training_day_end: 1, low: 10, high: 12 },
+      { minute_cursor: 104, training_day_start: 2, training_day_end: 2, low: 11, high: 13 },
+    ];
+    const segments = buildCostSegmentOverlays([
+      { action: "buy", execution_index: 1, revealed_index: 1, execution_minute_cursor: 101, price: 10, quantity: 100 },
+    ], minuteBars);
+    expect(segments).toHaveLength(1);
+    expect(segments[0].points.map((point) => point.dataIndex)).toEqual([1, 2]);
   });
 });

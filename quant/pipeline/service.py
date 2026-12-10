@@ -296,6 +296,7 @@ class PipelineRunService:
             alert_webhook_url=settings.dingtalk_webhook_url,
             strategy_webhooks=settings.strategy_webhooks,
             fund_flow_backfill_days=fund_flow_backfill_days,
+            refresh_stock_list=True,
         )
         conn = self._connect()
         tasks = self.task_service

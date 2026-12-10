@@ -119,6 +119,14 @@ export async function deleteFactorRequest(client, factorId) {
   return client.del(`/api/factors/${factorId}`);
 }
 
+export function factorRuleVersion(record) {
+  return record.rule_version || `v${record.version}`;
+}
+
+export function factorMissingText(flags) {
+  return (flags || []).length > 0 ? flags.join("、") : "-";
+}
+
 function factorColumns(onEdit, onDelete) {
   return [
     {
@@ -149,6 +157,18 @@ function factorColumns(onEdit, onDelete) {
       render: (value) => <Tag color="blue">{value}</Tag>,
     },
     { title: "版本", dataIndex: "version", width: 80, render: (value) => `v${value}` },
+    {
+      title: "规则版本",
+      dataIndex: "rule_version",
+      width: 100,
+      render: (_, record) => factorRuleVersion(record),
+    },
+    {
+      title: "缺失数据",
+      dataIndex: "data_missing_flags",
+      width: 140,
+      render: (value) => factorMissingText(value),
+    },
     {
       title: "状态",
       dataIndex: "status",
@@ -451,7 +471,7 @@ export default function FactorsPage() {
           dataSource={factors}
           columns={factorColumns(openEdit, removeFactor)}
           scroll={{ x: 1600 }}
-          pagination={{ pageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
+          pagination={{ defaultPageSize: 10, showSizeChanger: false, hideOnSinglePage: true }}
           locale={{
             emptyText: <Empty description={query ? "无匹配因子" : "因子库为空，请先注册因子"} />,
           }}
@@ -505,26 +525,35 @@ export default function FactorsPage() {
         />
       ) : null}
 
-      <div className="stat-grid">
-        {statsCards(stats).map((item) => (
-          <Card key={item.title} loading={loading}>
-            <Statistic
-              title={item.title}
-              value={item.value ?? 0}
-              precision={item.precision}
-              formatter={
-                item.percent
-                  ? (value) => `${(Number(value) * 100).toFixed(1)}%`
-                  : undefined
-              }
-            />
-          </Card>
-        ))}
-      </div>
+      {stats ? (
+        <div className="stat-grid">
+          {statsCards(stats).map((item) => (
+            <Card key={item.title} loading={loading}>
+              <Statistic
+                title={item.title}
+                value={item.value ?? 0}
+                precision={item.precision}
+                formatter={
+                  item.percent
+                    ? (value) => `${(Number(value) * 100).toFixed(1)}%`
+                    : undefined
+                }
+              />
+            </Card>
+          ))}
+        </div>
+      ) : payload ? (
+        <Alert
+          type="warning"
+          showIcon
+          message="该因子尚未生成诊断结果"
+          description="运行 scripts/compute_factor_diagnostics.py 生成 IC、分层、衰减与滚动诊断后再查看。"
+        />
+      ) : null}
 
       <Row gutter={[16, 16]}>
         <Col xs={24} xl={12}>
-          <Card title="十分组分层收益">
+          <Card title="十分组分层收益（首期持有）">
             {decileOption ? (
               <EChart option={decileOption} height={300} />
             ) : (
@@ -557,7 +586,7 @@ export default function FactorsPage() {
                 {JSON.stringify(plateau, null, 2)}
               </pre>
             ) : (
-              <Empty description="尚无参数高原分析（票 21 / 诊断脚本生成）" />
+              <Empty description="尚无参数高原分析（运行诊断脚本生成）" />
             )}
           </Card>
         </Col>
@@ -567,7 +596,7 @@ export default function FactorsPage() {
               <Table
                 size="small"
                 rowKey="review_date"
-                pagination={{ pageSize: 8 }}
+                pagination={{ defaultPageSize: 8 }}
                 dataSource={payload.review_flags}
                 columns={reviewColumns}
               />

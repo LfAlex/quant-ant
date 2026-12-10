@@ -540,3 +540,88 @@ def test_settlement_failure_rolls_back_session_and_account(
     with pg.cursor() as cur:
         cur.execute("SELECT count(*) FROM kline_training_career_settlement")
         assert cur.fetchone()[0] == 0
+
+
+def test_create_prefers_symbol_not_used_in_recent_sessions(
+    pg: psycopg.Connection,
+    repo: PgRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = pd.DataFrame(_session().snapshot["all_bars"])
+    _prepare_create_stock(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO stock VALUES ('000001.SZ', '平安银行') ON CONFLICT (symbol) DO NOTHING"
+        )
+    monkeypatch.setattr("quant.api.repository.read_daily", lambda *_args: raw.copy())
+    monkeypatch.setattr("quant.api.repository.load_events", lambda *_args: [])
+    _mock_minute_creation(monkeypatch)
+
+    previous = _session()
+    _insert_session(pg, previous)
+    repo.finish_kline_training(previous.session_id, 0)
+
+    created = repo.create_kline_training()
+
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT snapshot->>'symbol' FROM kline_training_session WHERE session_id = %s",
+            (created["session_id"],),
+        )
+        assert cur.fetchone()[0] == "000001.SZ"
+
+
+def test_create_rejects_when_all_candidates_already_trained(
+    pg: psycopg.Connection,
+    repo: PgRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = pd.DataFrame(_session().snapshot["all_bars"])
+    _prepare_create_stock(pg)
+    with pg.cursor() as cur:
+        cur.execute("DELETE FROM stock WHERE symbol <> '600000.SH'")
+    monkeypatch.setattr("quant.api.repository.read_daily", lambda *_args: raw.copy())
+    monkeypatch.setattr("quant.api.repository.load_events", lambda *_args: [])
+    _mock_minute_creation(monkeypatch)
+
+    previous = _session()
+    _insert_session(pg, previous)
+    repo.finish_kline_training(previous.session_id, 0)
+
+    with pytest.raises(RepositoryError, match="已从候选池移除"):
+        repo.create_kline_training()
+
+
+def test_trained_exclusion_covers_only_most_recent_sessions(
+    pg: psycopg.Connection,
+    repo: PgRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = pd.DataFrame(_session().snapshot["all_bars"])
+    _prepare_create_stock(pg)
+    with pg.cursor() as cur:
+        cur.execute(
+            "INSERT INTO stock VALUES ('000001.SZ', '平安银行') ON CONFLICT (symbol) DO NOTHING"
+        )
+    monkeypatch.setattr("quant.api.repository.read_daily", lambda *_args: raw.copy())
+    monkeypatch.setattr("quant.api.repository.load_events", lambda *_args: [])
+    monkeypatch.setattr("quant.api.repository._TRAINED_EXCLUSION_SESSIONS", 1)
+    _mock_minute_creation(monkeypatch)
+
+    older = _session()
+    _insert_session(pg, older)
+    repo.finish_kline_training(older.session_id, 0)
+    newer = TrainingSession.create(
+        create_snapshot(raw, "000001.SZ", "平安银行", rng=random.Random(7))
+    )
+    _insert_session(pg, newer)
+    repo.finish_kline_training(newer.session_id, 0)
+
+    created = repo.create_kline_training()
+
+    with pg.cursor() as cur:
+        cur.execute(
+            "SELECT snapshot->>'symbol' FROM kline_training_session WHERE session_id = %s",
+            (created["session_id"],),
+        )
+        assert cur.fetchone()[0] == "600000.SH"

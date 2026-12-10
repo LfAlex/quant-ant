@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   Alert,
+  Button,
   Card,
   Col,
   Collapse,
@@ -18,8 +19,9 @@ import {
   Typography,
   message,
 } from "antd";
+import { DislikeOutlined, LikeOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
-import { api, errorText } from "../api.js";
+import { api, errorText, llmFeedbackCreate, llmFeedbackDelete } from "../api.js";
 import useLatestTradeDate from "../hooks/useLatestTradeDate.js";
 import StockLink from "../components/StockLink.jsx";
 
@@ -71,6 +73,45 @@ function EvidenceIds({ ids }) {
 }
 
 function AiAnalysisBlock({ llm }) {
+  const [feedback, setFeedback] = useState(llm?.feedback || null);
+  const [savingFeedback, setSavingFeedback] = useState(false);
+
+  useEffect(() => {
+    setFeedback(llm?.feedback || null);
+  }, [llm]);
+
+  const submitFeedback = async (verdict) => {
+    if (!llm?.analysis_id) {
+      return;
+    }
+    setSavingFeedback(true);
+    try {
+      const item = await llmFeedbackCreate(llm.analysis_id, { verdict });
+      setFeedback(item);
+      message.success(verdict === "useful" ? "已标记有用" : "已标记没用");
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setSavingFeedback(false);
+    }
+  };
+
+  const clearFeedback = async () => {
+    if (!llm?.analysis_id) {
+      return;
+    }
+    setSavingFeedback(true);
+    try {
+      await llmFeedbackDelete(llm.analysis_id);
+      setFeedback(null);
+      message.success("已撤销反馈");
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setSavingFeedback(false);
+    }
+  };
+
   const label = (
     <Space wrap>
       <Typography.Text strong>AI 分析（可审计）</Typography.Text>
@@ -157,6 +198,34 @@ function AiAnalysisBlock({ llm }) {
                 <Tag>入场 {num(levels.entry)}</Tag>
                 <Tag>止损 {num(levels.stop)}</Tag>
                 <Tag>目标 {num(levels.target)}</Tag>
+              </Space>
+              <Space wrap size={8}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  人工抽检
+                </Typography.Text>
+                <Button
+                  size="small"
+                  icon={<LikeOutlined />}
+                  type={feedback?.verdict === "useful" ? "primary" : "default"}
+                  loading={savingFeedback}
+                  onClick={() => submitFeedback("useful")}
+                >
+                  有用
+                </Button>
+                <Button
+                  size="small"
+                  icon={<DislikeOutlined />}
+                  danger={feedback?.verdict === "not_useful"}
+                  loading={savingFeedback}
+                  onClick={() => submitFeedback("not_useful")}
+                >
+                  没用
+                </Button>
+                {feedback ? (
+                  <Button size="small" type="link" onClick={clearFeedback} disabled={savingFeedback}>
+                    撤销
+                  </Button>
+                ) : null}
               </Space>
               <div>
                 <Typography.Text strong>断言与回主键验证</Typography.Text>
@@ -380,7 +449,7 @@ function CardBlock({ card, llm }) {
 export default function DecisionPage() {
   const [searchParams] = useSearchParams();
   const dateParam = searchParams.get("date");
-  const { tradeDate, setTradeDate, error: calendarError } = useLatestTradeDate(dateParam);
+  const { tradeDate, setTradeDate, error: calendarError } = useLatestTradeDate(dateParam, { dataOnly: true });
   const [payload, setPayload] = useState(null);
   const [llmBySymbol, setLlmBySymbol] = useState({});
   const [history, setHistory] = useState([]);

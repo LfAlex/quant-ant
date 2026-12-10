@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, time
 from unittest.mock import MagicMock
 
 import pandas as pd
+import pytest
 
+from quant.data.bazi import compute_bazi
 from quant.data.delisting import (
     DelistingRecord,
     _parse_sh_delist,
@@ -38,6 +41,8 @@ from quant.data.status import (
 )
 from quant.data.top_traders import (
     TopTraderRecord,
+    fetch_seat_records,
+    fetch_top_traders,
     fetch_top_traders_range,
     get_top_traders,
     store_top_traders,
@@ -120,9 +125,22 @@ def test_store_and_load_delisting():
     stock_sql = cursor.executemany.call_args_list[0].args[0]
     assert "INSERT INTO stock" in stock_sql
     assert "DO NOTHING" in stock_sql
+
+    def _stock_row(symbol, name, exchange, board, list_date):
+        bazi = compute_bazi(list_date)
+        return (
+            symbol,
+            name,
+            exchange,
+            board,
+            list_date,
+            bazi["lunar_date"],
+            json.dumps(bazi, ensure_ascii=False),
+        )
+
     assert cursor.executemany.call_args_list[0].args[1] == [
-        ("600001.SH", "邯郸钢铁", "SH", "主板", date(1998, 1, 22)),
-        ("000002.SZ", "万科A", "SZ", "主板", date(1991, 1, 29)),
+        _stock_row("600001.SH", "邯郸钢铁", "SH", "主板", date(1998, 1, 22)),
+        _stock_row("000002.SZ", "万科A", "SZ", "主板", date(1991, 1, 29)),
     ]
 
     cursor.fetchall.return_value = [
@@ -338,9 +356,148 @@ def test_fetch_top_traders_range_uses_row_day(monkeypatch):
     assert [(r.symbol, r.trade_date, r.seat_name) for r in records] == [
         ("600519.SH", date(2025, 9, 1), ""),
         ("000001.SZ", date(2025, 9, 2), ""),
+        ("430047.BJ", date(2025, 9, 2), ""),
     ]
     assert records[1].net_amount == 1.4e8
     assert records[1].reason == "日涨幅偏离"
+    assert records[2].net_amount == 2.3e8
+
+
+def test_fetch_seat_records_keeps_bj_symbol_and_separates_errors(monkeypatch):
+    frame = pd.DataFrame(
+        {
+            "交易营业部名称": ["机构专用", "机构专用", "拉萨天团"],
+            "买入金额": [1e7, 5e6, 0.0],
+            "卖出金额": [0.0, 0.0, 8e6],
+            "净额": [1e7, 5e6, -8e6],
+            "类型": ["日涨幅偏离", "日涨幅偏离", "日涨幅偏离"],
+        }
+    )
+
+    from quant.data.ingestion.base import SourceBanned
+
+    def fake_detail(*, symbol, date, flag):
+        if flag == "卖出":
+            raise SourceBanned("boom")
+        return frame
+
+    monkeypatch.setattr("quant.data.top_traders.ak.stock_lhb_stock_detail_em", fake_detail)
+
+    result = fetch_seat_records("920067.BJ", date(2026, 11, 27), "日涨幅偏离")
+
+    assert {r.symbol for r in result.records} == {"920067.BJ"}
+    seats = {r.seat_name: r for r in result.records}
+    # 同一席位在两行里重复出现时保留成交额最大的那行，不求和
+    assert seats["机构专用"].buy_amount == pytest.approx(1e7)
+    assert seats["拉萨天团"].sell_amount == pytest.approx(8e6)
+    assert len(result.errors) == 1 and "卖出" in result.errors[0]
+
+
+def test_fetch_seat_records_deduplicates_identical_buy_and_sell_rows(monkeypatch):
+    """东财买卖两榜对同一席位返回同一条全日统计，合并时不能相加。"""
+    frame = pd.DataFrame(
+        {
+            "交易营业部名称": ["深股通专用", "机构专用"],
+            "买入金额": [1.2e9, 2e8],
+            "卖出金额": [7e8, 5e8],
+            "净额": [5e8, -3e8],
+            "类型": ["日涨幅达到15%的前5只证券", "日涨幅达到15%的前5只证券"],
+        }
+    )
+    monkeypatch.setattr(
+        "quant.data.top_traders.ak.stock_lhb_stock_detail_em",
+        lambda **kwargs: frame,
+    )
+
+    result = fetch_seat_records("300502.SZ", date(2026, 11, 27))
+
+    seats = {r.seat_name: r for r in result.records}
+    assert seats["深股通专用"].buy_amount == pytest.approx(1.2e9)
+    assert seats["深股通专用"].sell_amount == pytest.approx(7e8)
+    assert len(result.records) == 2
+
+
+def test_fetch_seat_records_treats_none_frames_as_no_seats(monkeypatch):
+    monkeypatch.setattr(
+        "quant.data.top_traders.ak.stock_lhb_stock_detail_em",
+        lambda **kwargs: None,
+    )
+    result = fetch_seat_records("600519.SH", date(2026, 11, 27))
+    assert result.records == [] and result.errors == []
+
+
+def test_fetch_seat_records_keeps_same_seat_across_reasons(monkeypatch):
+    """同日多张榜的同名席位金额不同，必须按上榜原因分别保留。"""
+    frame = pd.DataFrame(
+        {
+            "交易营业部名称": ["国信证券浙江互联网分公司", "国信证券浙江互联网分公司"],
+            "买入金额": [4.3e7, 8.6e7],
+            "卖出金额": [4.2e7, 6.9e7],
+            "净额": [1e6, 1.7e7],
+            "类型": [
+                "日换手率达到20%的前5只证券",
+                "连续三个交易日内，跌幅偏离值累计达到20%的证券",
+            ],
+        }
+    )
+    monkeypatch.setattr(
+        "quant.data.top_traders.ak.stock_lhb_stock_detail_em",
+        lambda **kwargs: frame,
+    )
+
+    result = fetch_seat_records("002685.SZ", date(2026, 11, 27))
+
+    boards = {record.reason: record for record in result.records}
+    assert len(result.records) == 2
+    assert boards["日换手率达到20%的前5只证券"].buy_amount == pytest.approx(4.3e7)
+    assert boards["连续三个交易日内，跌幅偏离值累计达到20%的证券"].buy_amount == pytest.approx(
+        8.6e7
+    )
+
+
+def test_fetch_top_traders_keeps_each_board_and_fetches_seats_once(monkeypatch):
+    """同日多张榜：汇总行各存一条，席位接口逐股只抓一次。"""
+    from quant.data.ingestion.base import RateLimiter
+
+    detail = pd.DataFrame(
+        {
+            "代码": ["002685", "002685"],
+            "上榜原因": [
+                "日换手率达到20%的前5只证券",
+                "连续三个交易日内，跌幅偏离值累计达到20%的证券",
+            ],
+            "龙虎榜买入额": [2e8, 4e8],
+            "龙虎榜卖出额": [2.4e8, 5.3e8],
+            "龙虎榜净买额": [-4e7, -1.3e8],
+        }
+    )
+    seats = pd.DataFrame(
+        {
+            "交易营业部名称": ["国信证券浙江互联网分公司"],
+            "买入金额": [8.6e7],
+            "卖出金额": [6.9e7],
+            "净额": [1.7e7],
+            "类型": ["连续三个交易日内，跌幅偏离值累计达到20%的证券"],
+        }
+    )
+    calls: list[tuple[str, str]] = []
+
+    def fake_seat(*, symbol, date, flag):
+        calls.append((symbol, flag))
+        return seats
+
+    monkeypatch.setattr("quant.data.top_traders.ak.stock_lhb_detail_em", lambda **kwargs: detail)
+    monkeypatch.setattr("quant.data.top_traders.ak.stock_lhb_stock_detail_em", fake_seat)
+
+    records = fetch_top_traders(date(2026, 11, 27), RateLimiter(0.0))
+
+    summaries = [record for record in records if not record.seat_name]
+    assert {(record.reason, record.net_amount) for record in summaries} == {
+        ("日换手率达到20%的前5只证券", -4e7),
+        ("连续三个交易日内，跌幅偏离值累计达到20%的证券", -1.3e8),
+    }
+    assert len(calls) == 2  # 买入 + 卖出各一次，不因两张榜重复抓取
+    assert any(record.seat_name for record in records)
 
 
 # ---- 涨停池/炸板池模块 ----

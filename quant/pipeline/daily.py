@@ -47,9 +47,12 @@ STEP_NAMES = (
     "news",
     "confirm",
     "hit_tracking",
+    "paper_portfolio",
+    "strategy_health",
     "decision",
     "llm_analysis",
     "delivery",
+    "alert_rules",
 )
 ABORT_ON_FAILURE = frozenset({"ingest", "factors", "publish"})
 SOFT_FAILURE = frozenset(
@@ -59,9 +62,12 @@ SOFT_FAILURE = frozenset(
         "news",
         "confirm",
         "hit_tracking",
+        "paper_portfolio",
+        "strategy_health",
         "decision",
         "llm_analysis",
         "delivery",
+        "alert_rules",
     }
 )
 
@@ -97,6 +103,7 @@ class PipelineSettings:
     fund_flow_backfill_days: int = 0
     alt_per_symbol_timeout: int = 60
     daily_sync_workers: int = 6
+    refresh_stock_list: bool = False
     hit_tracking: bool = True
     snapshot: bool = True
     news: bool = True
@@ -167,11 +174,17 @@ class PipelineBackend(Protocol):
 
     def hit_tracking(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
+    def paper_portfolio(self, ctx: PipelineContext) -> dict[str, Any]: ...
+
+    def strategy_health(self, ctx: PipelineContext) -> dict[str, Any]: ...
+
     def decision(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
     def llm_analysis(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
     def delivery(self, ctx: PipelineContext) -> dict[str, Any]: ...
+
+    def alert_rules(self, ctx: PipelineContext) -> dict[str, Any]: ...
 
 
 @dataclass

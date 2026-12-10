@@ -19,6 +19,10 @@ DEFAULT_CONCURRENCY = {
     "strategy_backtest": 2,
     "daily_pipeline": 1,
     "board_refresh": 1,
+    "index_refresh": 1,
+    "social_ingest": 1,
+    "social_watch": 1,
+    "walk_forward": 1,
 }
 
 

@@ -21,6 +21,10 @@ TASK_KINDS = (
     "strategy_backtest",
     "replay_ingest",
     "board_refresh",
+    "index_refresh",
+    "social_ingest",
+    "social_watch",
+    "walk_forward",
 )
 ACTIVE_STATUSES = ("queued", "running", "cancelling", "paused")
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "abandoned")

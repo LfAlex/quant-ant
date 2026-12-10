@@ -11,7 +11,7 @@ import pytest
 
 import quant.api.repository as repository_module
 import quant.pipeline.backend as backend_module
-from quant.api.repository import PgRepository, _normalize_backtest_scope
+from quant.api.repository import PgRepository, _backtest_row, _normalize_backtest_scope
 from quant.backtest.strategy_runner import StrategyRunSettings
 from quant.pipeline.backend import DefaultBackend
 from quant.strategy.config import BacktestParams
@@ -273,3 +273,58 @@ def test_execute_backtest_forwards_scope_to_backend(
     )
 
     assert captured["symbols"] == ["000001.SZ"]
+
+
+def test_execute_backtest_persists_error_summary_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Backend:
+        def __init__(self, conn: Any, data_dir: Path) -> None:
+            pass
+
+        def backtest_inputs(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("第一行原因\n第二行细节")
+
+    conn = _Conn(_Cursor())
+    repo = PgRepository(tmp_path, connect_fn=lambda: conn)  # type: ignore[arg-type]
+    monkeypatch.setattr(repository_module, "DefaultBackend", _Backend)
+    monkeypatch.setattr(repository_module, "get_strategy", lambda conn, strategy_id: _stored())
+    monkeypatch.setattr(repository_module.logger, "exception", lambda *args: None)
+    captured: dict[str, Any] = {}
+
+    def fake_finish(run_id: int, status: str, metrics: Any, *args: Any, **kwargs: Any) -> None:
+        captured.update(run_id=run_id, status=status, metrics=metrics, args=args, kwargs=kwargs)
+
+    monkeypatch.setattr(repo, "_finish_run", fake_finish)
+
+    repo._execute_backtest(12, 7, StrategyRunSettings(start=START, end=END), "monthly")
+
+    assert captured["status"] == "failed"
+    assert captured["metrics"] == {}
+    assert captured["kwargs"]["error"] == "RuntimeError: 第一行原因"
+
+
+def test_backtest_row_reads_error_column_with_legacy_metrics_fallback() -> None:
+    assert (
+        _backtest_row((12, 7, {}, "failed", None, None, None, "demo", "RuntimeError: boom"))[
+            "error"
+        ]
+        == "RuntimeError: boom"
+    )
+    assert (
+        _backtest_row(
+            (13, 7, {}, "failed", None, {"error": "ValueError: old"}, None, "demo", None)
+        )["error"]
+        == "ValueError: old"
+    )
+
+
+def test_backtest_report_returns_failed_reason(tmp_path: Path) -> None:
+    row = (12, 7, {}, "failed", None, None, None, "demo", "RuntimeError: boom")
+    cursor = _Cursor([row])
+    repo = PgRepository(tmp_path, connect_fn=lambda: _Conn(cursor))  # type: ignore[arg-type]
+
+    report = repo.backtest_report(12)
+
+    assert report["run"]["status"] == "failed"
+    assert report["run"]["error"] == "RuntimeError: boom"

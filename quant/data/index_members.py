@@ -450,7 +450,7 @@ def fetch_index_daily(
 ) -> pd.DataFrame:
     """指数日线：东财 → 新浪 → baostock 三级兜底。
 
-    东财偶发被代理或限流掐断，科创50/北证50 在 baostock 没有对应代码，
+    东财偶发被代理或限流掐断，北证50 在 baostock 没有对应代码，
     因此新浪这一层不能省，否则这两类指数会整体缺失。
     """
     start_day = _as_date(start)

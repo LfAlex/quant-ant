@@ -465,8 +465,11 @@ class TaskDefinitionService:
                     params.update(start=target.isoformat(), end=target.isoformat())
                     normalized = normalize_replay_params(params)
                     params.update(normalized)
-                    params["start"] = (
-                        target - timedelta(days=normalized["backfill_days"])
+                    params["start"] = _replay_earliest_missing(
+                        conn,
+                        target,
+                        normalized["backfill_days"],
+                        normalized["channels"],
                     ).isoformat()
                 else:
                     params["trade_date"] = target.isoformat()
@@ -761,6 +764,40 @@ def _resolve_date_rule(
 
 def _local_date(value: datetime) -> date:
     return value.astimezone(SHANGHAI).date()
+
+
+def _replay_earliest_missing(
+    conn: Connection,
+    target: date,
+    backfill_days: int,
+    channels: Sequence[str],
+) -> date:
+    """复盘周期任务：在 backfill 窗口内只回补缺失的交易日。
+
+    返回窗口内最早有任一渠道缺失的交易日；若全部已覆盖，则只处理 target 当天。
+    """
+    if backfill_days <= 0:
+        return target
+    start = target - timedelta(days=backfill_days)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT cal_date FROM trade_calendar "
+            "WHERE is_open AND cal_date BETWEEN %s AND %s ORDER BY cal_date",
+            (start, target),
+        )
+        open_days = [row[0] for row in cur.fetchall()]
+        if not open_days:
+            return start
+        cur.execute(
+            "SELECT trade_date, channel FROM alt_data_coverage "
+            "WHERE trade_date = ANY(%s) AND channel = ANY(%s)",
+            (open_days, list(channels)),
+        )
+        covered = {(row[0], row[1]) for row in cur.fetchall()}
+    for day in open_days:
+        if any((day, channel) not in covered for channel in channels):
+            return day
+    return target
 
 
 def _next_occurrence(

@@ -7,25 +7,30 @@ from __future__ import annotations
 
 import importlib
 import json
+import random
 import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 import pandas as pd
 from psycopg.connection import Connection
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
+from psycopg.rows import dict_row
 
+from quant.api.review_cache import review_cached, review_version
 from quant.backtest.hit_tracking import hit_rate_summary, hit_rate_timeseries
 from quant.backtest.strategy_runner import (
     BacktestCancelled,
     StrategyRunSettings,
     run_strategy_backtest,
 )
+from quant.brief import build_daily_brief
 from quant.core.config import get_settings
 from quant.core.db import connect
 from quant.core.jsonutil import jsonable
@@ -33,6 +38,7 @@ from quant.core.logger import logger
 from quant.data.calendar import latest_trade_date as _calendar_latest_trade_date
 from quant.data.events import load_events
 from quant.data.ingestion.baostock_adapter import BaostockAdapter
+from quant.data.lhb_scope import scope_lhb_rows
 from quant.data.minute_store import create_minute_store
 from quant.data.news.store import load_news
 from quant.data.store import read_daily
@@ -61,6 +67,7 @@ from quant.kline_training import (
     create_snapshot,
 )
 from quant.lineage import FactorLineage, get_factor_lineage
+from quant.llm.review import load_feedback as _llm_feedback
 from quant.llm.store import (
     load_analyses as _llm_analyses,
 )
@@ -83,7 +90,13 @@ from quant.market_review import (
     market_overview as _market_overview,
 )
 from quant.market_review import (
+    market_volume as _market_volume,
+)
+from quant.market_review import (
     sentiment_review as _sentiment_review,
+)
+from quant.market_review import (
+    stock_lhb_history as _stock_lhb_history,
 )
 from quant.market_review import (
     top_traders_review as _top_traders_review,
@@ -91,6 +104,7 @@ from quant.market_review import (
 from quant.market_review import (
     volume_review as _volume_review,
 )
+from quant.notify.router import NotifyRouter
 from quant.pipeline.backend import DefaultBackend
 from quant.pipeline.freshness import filters_unavailable, pipeline_steps
 from quant.pipeline.reasons import market_summary
@@ -102,12 +116,14 @@ from quant.strategy.confirm import confirm_payload
 from quant.strategy.engine import ConfigurableStrategy
 from quant.strategy.feasibility import FeasibilityGate, require_feasible
 from quant.strategy.store import (
+    ANY_OWNER,
     StoredStrategy,
     clone_strategy,
     delete_strategy,
     get_signal_hits,
     get_signals,
     get_strategy,
+    get_strategy_by_name,
     list_strategies,
     save_strategy_config,
     set_strategy_status,
@@ -173,6 +189,8 @@ class Repository(Protocol):
 
     def list_strategies(self, status: str | None = None) -> list[dict[str, Any]]: ...
 
+    def strategy_library(self) -> dict[str, Any]: ...
+
     def get_strategy(self, strategy_id: int) -> dict[str, Any]: ...
 
     def create_strategy(self, data: Mapping[str, Any], status: str = "draft") -> dict[str, Any]: ...
@@ -199,6 +217,7 @@ class Repository(Protocol):
         self,
         strategy_id: int | None,
         trade_date: date | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]: ...
 
     def hit_tracking(
@@ -255,6 +274,8 @@ class Repository(Protocol):
 
     def latest_trade_date(self) -> date: ...
 
+    def latest_data_trade_date(self) -> date: ...
+
     def limit_up_review(self, trade_date: date) -> dict[str, Any]: ...
 
     def top_traders_review(self, trade_date: date) -> dict[str, Any]: ...
@@ -264,6 +285,8 @@ class Repository(Protocol):
     def sentiment_review(self, trade_date: date) -> dict[str, Any]: ...
 
     def market_overview(self, trade_date: date) -> dict[str, Any]: ...
+
+    def market_volume(self, start: date, end: date) -> dict[str, Any]: ...
 
     def report(self, kind: str, trade_date: date | None = None) -> dict[str, Any]: ...
 
@@ -287,6 +310,8 @@ class Repository(Protocol):
 
     def stock_overview(self, symbol: str) -> dict[str, Any]: ...
 
+    def stock_lhb_history(self, symbol: str, limit: int = 20) -> dict[str, Any]: ...
+
     def stock_kline(
         self,
         symbol: str,
@@ -295,6 +320,7 @@ class Repository(Protocol):
         limit: int = 250,
         start: date | None = None,
         end: date | None = None,
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]: ...
 
     def stock_realtime_bars(
@@ -303,6 +329,7 @@ class Repository(Protocol):
         snapshots: list[dict[str, Any]],
         period: Literal["day", "week", "month"],
         adjust: Literal["qfq", "hfq", "raw"],
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]: ...
 
     def stock_intraday(self, symbol: str) -> dict[str, Any]: ...
@@ -324,16 +351,33 @@ class Repository(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     def watchlist(
-        self, trade_date: date | None = None, group_id: int | None = None
+        self,
+        trade_date: date | None = None,
+        group_id: int | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]: ...
 
     def watchlist_add(
-        self, symbol: str, note: str | None = None, group_id: int | None = None
+        self,
+        symbol: str,
+        note: str | None = None,
+        group_id: int | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]: ...
 
-    def watchlist_remove(self, symbol: str, group_id: int | None = None) -> dict[str, Any]: ...
+    def watchlist_remove(
+        self,
+        symbol: str,
+        group_id: int | None = None,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]: ...
 
-    def watchlist_import(self, text: str, group_id: int | None = None) -> dict[str, Any]: ...
+    def watchlist_import(
+        self,
+        text: str,
+        group_id: int | None = None,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]: ...
 
     def get_kline_training_career(self) -> dict[str, Any]: ...
 
@@ -341,6 +385,7 @@ class Repository(Protocol):
         self,
         period: Literal["day", "week", "month"] = "day",
         total_bars: Literal[60, 90, 150] = 150,
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]: ...
 
     def list_kline_training(
@@ -348,7 +393,10 @@ class Repository(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     def get_kline_training(
-        self, session_id: str, period: TrainingPeriod | None = None
+        self,
+        session_id: str,
+        period: TrainingPeriod | None = None,
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]: ...
 
     def get_kline_training_bars(
@@ -358,6 +406,7 @@ class Repository(Protocol):
         direction: Literal["before", "after"],
         limit: int,
         period: TrainingPeriod | None = None,
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]: ...
 
     def get_kline_training_chips(
@@ -375,9 +424,48 @@ class Repository(Protocol):
         expected_revision: int,
         period: TrainingPeriod | None = None,
         position: Literal["full", "half", "third", "quarter"] = "full",
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]: ...
 
-    def finish_kline_training(self, session_id: str, expected_revision: int) -> dict[str, Any]: ...
+    def finish_kline_training(
+        self,
+        session_id: str,
+        expected_revision: int,
+        period: TrainingPeriod | None = None,
+        ma_windows: tuple[int, ...] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def get_stock_drawings(
+        self,
+        symbol: str,
+        period: str,
+        adjust: str,
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]: ...
+
+    def save_stock_drawings(
+        self,
+        symbol: str,
+        period: str,
+        adjust: str,
+        drawings: list[dict[str, Any]],
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]: ...
+
+    def get_kline_training_drawings(
+        self,
+        session_id: str,
+        period: str,
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]: ...
+
+    def save_kline_training_drawings(
+        self,
+        session_id: str,
+        period: str,
+        drawings: list[dict[str, Any]],
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]: ...
 
     def reports_index(self, limit: int = 12) -> list[dict[str, Any]]: ...
 
@@ -395,12 +483,13 @@ class Repository(Protocol):
         period: str = "daily",
     ) -> dict[str, Any]: ...
 
-    def lineage(self, strategy_id: int) -> dict[str, Any]: ...
+    def lineage(self, strategy_id: int, owner_id: int | None = None) -> dict[str, Any]: ...
 
     def replay_lineage(
         self,
         strategy_id: int,
         data_snapshot_date: date | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]: ...
 
     def corrections(
@@ -410,6 +499,81 @@ class Repository(Protocol):
         end: date | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]: ...
+
+    def paper_portfolios(self, owner_id: int | None = None) -> list[dict[str, Any]]: ...
+
+    def paper_portfolio_detail(
+        self,
+        portfolio_id: int,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]: ...
+
+    def paper_portfolio_symbol_trades(
+        self,
+        portfolio_id: int,
+        symbol: str,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def paper_portfolio_trades(
+        self,
+        portfolio_id: int,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def rebuild_paper_portfolios(self, trade_date: date | None = None) -> dict[str, Any]: ...
+
+    def strategy_health(self, owner_id: int | None = None) -> list[dict[str, Any]]: ...
+
+    def evaluate_strategy_health(self) -> dict[str, Any]: ...
+
+    def walk_forward_runs(
+        self,
+        *,
+        strategy_id: int | None = None,
+        limit: int = 50,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def walk_forward_run(self, wf_id: int, owner_id: int | None = None) -> dict[str, Any]: ...
+
+    def alerts(
+        self,
+        *,
+        kind: str | None = None,
+        severity: str | None = None,
+        unread: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]: ...
+
+    def mark_alert_read(self, alert_id: int) -> dict[str, Any]: ...
+
+    def mark_all_alerts_read(self) -> dict[str, Any]: ...
+
+    def daily_brief(self, today: date | None = None) -> dict[str, Any]: ...
+
+    def data_quality(self, today: date | None = None) -> dict[str, Any]: ...
+
+    def alert_rules(self) -> list[dict[str, Any]]: ...
+
+    def set_alert_rule(self, rule_key: str, enabled: bool) -> dict[str, Any]: ...
+
+    def run_alert_rules(
+        self, today: date | None = None, router: NotifyRouter | None = None
+    ) -> dict[str, Any]: ...
+
+    def alert_subscriptions(self) -> dict[str, list[str]]: ...
+
+    def set_alert_subscription(
+        self, kind: str, channels: list[str], available: list[str]
+    ) -> dict[str, list[str]]: ...
+
+
+# 最近这么多局训练过的股票不再进候选池：分钟缓存覆盖通常只够一个窗口，
+# 重复入选必然拿到完全相同的股票与日期段。缓存补充也只面向未训练股票。
+_TRAINED_EXCLUSION_SESSIONS = 200
 
 
 class PgRepository:
@@ -456,7 +620,8 @@ class PgRepository:
             if self.task_service.available(conn):
                 cur.execute(
                     """
-                    UPDATE backtest_run b SET status = 'cancelled', metrics = %s
+                    UPDATE backtest_run b SET status = 'cancelled', metrics = %s,
+                      error = '服务重启，回测已取消'
                     FROM task_run t
                     WHERE b.status = 'running' AND t.source_type = 'backtest_run'
                       AND t.source_id = b.run_id::text
@@ -468,9 +633,9 @@ class PgRepository:
                 run_ids.extend(int(row[0]) for row in cur.fetchall())
             error = "RuntimeError: 服务重启，回测中断"
             cur.execute(
-                "UPDATE backtest_run SET status = 'failed', metrics = %s "
+                "UPDATE backtest_run SET status = 'failed', metrics = %s, error = %s "
                 "WHERE status = 'running' RETURNING run_id",
-                (json.dumps({"error": error}),),
+                (json.dumps({"error": error}), error),
             )
             run_ids.extend(int(row[0]) for row in cur.fetchall())
             return len(run_ids)
@@ -514,15 +679,32 @@ class PgRepository:
 
     # ---- 策略 ----
 
-    def list_strategies(self, status: str | None = None) -> list[dict[str, Any]]:
+    def list_strategies(
+        self,
+        status: str | None = None,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         with self._connection() as conn:
-            stored = list_strategies(conn, status=status)
+            stored = list_strategies(conn, status=status, owner=owner_id or ANY_OWNER)
         return [_strategy_summary(item) for item in stored]
 
-    def get_strategy(self, strategy_id: int) -> dict[str, Any]:
+    def strategy_library(self) -> dict[str, Any]:
+        from quant.strategy.library import build_library_payload
+
+        with self._connection() as conn:
+            stored = list_strategies(conn, status=None, owner=ANY_OWNER)
+        strategies = [_strategy_summary(item) for item in stored]
+        runs = self.list_backtest_runs(limit=500)
+        return build_library_payload(strategies, runs)
+
+    def get_strategy(
+        self,
+        strategy_id: int,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             stored = get_strategy(conn, strategy_id)
-        if stored is None:
+        if stored is None or (owner_id is not None and stored.owner_id != owner_id):
             raise NotFound(f"策略 {strategy_id} 不存在")
         return _strategy_detail(stored)
 
@@ -530,9 +712,13 @@ class PgRepository:
         self,
         data: Mapping[str, Any],
         status: str = "draft",
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
-        config = StrategyConfig.from_dict(data)
         with self._connection() as conn:
+            name = str(data.get("name") or "").strip()
+            if name and get_strategy_by_name(conn, name, owner=owner_id) is not None:
+                raise Conflict(f"策略名 {name!r} 已存在，请改名或克隆已有策略")
+            config = StrategyConfig.from_dict(data, known_factors=self._active_factor_names(conn))
             if status == "active":
                 require_feasible(
                     [self._feasibility_gate(conn)(config, None)],
@@ -543,6 +729,7 @@ class PgRepository:
                 config,
                 data_snapshot_date=date.today(),
                 status=status,
+                owner_id=owner_id,
             )
         return _saved_strategy(saved)
 
@@ -551,11 +738,12 @@ class PgRepository:
         strategy_id: int,
         data: Mapping[str, Any],
         status: str | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
-        config = StrategyConfig.from_dict(data)
         with self._connection() as conn:
+            config = StrategyConfig.from_dict(data, known_factors=self._active_factor_names(conn))
             existing = get_strategy(conn, strategy_id)
-            if existing is None:
+            if existing is None or (owner_id is not None and existing.owner_id != owner_id):
                 raise NotFound(f"策略 {strategy_id} 不存在")
             if config.name != existing.name:
                 raise Conflict(
@@ -574,6 +762,7 @@ class PgRepository:
                 config,
                 data_snapshot_date=date.today(),
                 status=target_status,
+                owner_id=existing.owner_id,
             )
             if target_status != existing.status:
                 set_strategy_status(conn, saved.strategy_id, target_status)
@@ -587,16 +776,63 @@ class PgRepository:
         strategy_id: int,
         new_name: str,
         status: str = "draft",
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
-            if get_strategy(conn, strategy_id) is None:
+            source = get_strategy(conn, strategy_id)
+            if source is None or (owner_id is not None and source.owner_id != owner_id):
                 raise NotFound(f"策略 {strategy_id} 不存在")
-            saved = clone_strategy(conn, strategy_id, new_name, status=status)
+            name = str(new_name or "").strip()
+            if get_strategy_by_name(conn, name, owner=source.owner_id) is not None:
+                raise Conflict(f"策略名 {name!r} 已存在，请换一个名字")
+            saved = clone_strategy(conn, strategy_id, name, status=status)
         return _saved_strategy(saved)
 
-    def update_strategy_status(self, strategy_id: int, status: str) -> dict[str, Any]:
+    def _active_factor_names(self, conn: Connection) -> set[str]:
+        """策略可引用的因子：以数据库注册表（active）为准，而非代码包扫描。
+
+        人工因子也在同一张表里，页面能选到就必须能保存；已退役因子不被新配置引用。
+        """
+        with conn.cursor() as cur:
+            cur.execute("SELECT name FROM factor_registry WHERE status = 'active'")
+            return {str(row[0]) for row in cur.fetchall()}
+
+    def active_factor_names(self) -> set[str]:
         with self._connection() as conn:
-            if get_strategy(conn, strategy_id) is None:
+            return self._active_factor_names(conn)
+
+    def resolve_strategy_version(self, strategy_id: int, owner_id: int | None = None) -> int:
+        """任务/定时回测执行时按名字解析当前 active 版本。
+
+        定义里只存了创建时的 strategy_id，保存新版本会生成新 id；
+        不解析就会永远回测旧版本。没有 active 版本时退回传入的 id。
+        """
+        with self._connection() as conn:
+            stored = get_strategy(conn, strategy_id)
+            if stored is None or (owner_id is not None and stored.owner_id != owner_id):
+                raise NotFound(f"策略 {strategy_id} 不存在")
+            if stored.status == "active":
+                return strategy_id
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT strategy_id FROM strategy_config "
+                    "WHERE name = %s AND status = 'active' "
+                    "AND owner_id IS NOT DISTINCT FROM %s "
+                    "ORDER BY version DESC LIMIT 1",
+                    (stored.name, stored.owner_id),
+                )
+                row = cur.fetchone()
+        return int(row[0]) if row else strategy_id
+
+    def update_strategy_status(
+        self,
+        strategy_id: int,
+        status: str,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
+        with self._connection() as conn:
+            stored = get_strategy(conn, strategy_id)
+            if stored is None or (owner_id is not None and stored.owner_id != owner_id):
                 raise NotFound(f"策略 {strategy_id} 不存在")
             gate = self._feasibility_gate(conn) if status == "active" else None
             if not set_strategy_status(conn, strategy_id, status, feasibility=gate):
@@ -606,9 +842,10 @@ class PgRepository:
             raise NotFound(f"策略 {strategy_id} 状态更新后读取失败")
         return _strategy_detail(updated)
 
-    def delete_strategy(self, strategy_id: int) -> None:
+    def delete_strategy(self, strategy_id: int, owner_id: int | None = None) -> None:
         with self._connection() as conn:
-            if get_strategy(conn, strategy_id) is None:
+            stored = get_strategy(conn, strategy_id)
+            if stored is None or (owner_id is not None and stored.owner_id != owner_id):
                 raise NotFound(f"策略 {strategy_id} 不存在")
             with conn.cursor() as cur:
                 cur.execute(
@@ -638,10 +875,11 @@ class PgRepository:
         self,
         strategy_id: int | None,
         trade_date: date | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
             if strategy_id is None:
-                day = trade_date or _latest_trade_date(conn)
+                day = trade_date or _latest_data_trade_date(conn)
                 with conn.cursor() as cur:
                     cur.execute("SELECT symbol, name, board FROM stock ORDER BY symbol")
                     stocks = cur.fetchall()
@@ -689,7 +927,7 @@ class PgRepository:
                     }
                 )
             stored = get_strategy(conn, strategy_id)
-            if stored is None:
+            if stored is None or (owner_id is not None and stored.owner_id != owner_id):
                 raise NotFound(f"策略 {strategy_id} 不存在")
             if trade_date is None:
                 with conn.cursor() as cur:
@@ -783,7 +1021,8 @@ class PgRepository:
             params.extend([search, search, search])
         sql = (
             "SELECT factor_id, name, category, func_name, params, preprocess, "
-            "version, status, source_type, display_name, description "
+            "version, status, source_type, display_name, description, "
+            "COALESCE(metadata, '{}'::jsonb) "
             "FROM factor_registry "
         )
         if conditions:
@@ -809,7 +1048,8 @@ class PgRepository:
                        params, preprocess, status, source_type)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'manual')
                     RETURNING factor_id, name, category, func_name, params, preprocess,
-                              version, status, source_type, display_name, description
+                              version, status, source_type, display_name, description,
+                              COALESCE(metadata, '{}'::jsonb)
                     """,
                     (
                         name,
@@ -862,7 +1102,8 @@ class PgRepository:
                         display_name = %s, description = %s
                     WHERE factor_id = %s
                     RETURNING factor_id, name, category, func_name, params, preprocess,
-                              version, status, source_type, display_name, description
+                              version, status, source_type, display_name, description,
+                              COALESCE(metadata, '{}'::jsonb)
                     """,
                     (
                         name,
@@ -933,8 +1174,10 @@ class PgRepository:
             plateau = []
         return {
             "factor": _factor_summary(factor_id, spec, source_type=source_type),
+            "available": bool(diagnostics),
             "ic_stats": _records(diagnostics.get("ic_stats")),
             "decile_returns": _records(diagnostics.get("decile_returns")),
+            "decile_returns_by_period": _records(diagnostics.get("decile_returns_by_period")),
             "decay_curve": _records(diagnostics.get("decay_curve")),
             "rolling_ic": _records(diagnostics.get("rolling_ic")),
             "rolling_ir": _records(diagnostics.get("rolling_ir")),
@@ -948,18 +1191,25 @@ class PgRepository:
         self,
         strategy_id: int | None = None,
         limit: int = 50,
+        owner_id: int | None = None,
     ) -> list[dict[str, Any]]:
         capped = max(1, min(int(limit), 500))
         sql = (
             "SELECT r.run_id, r.strategy_id, r.params, r.status, r.result_path, "
-            "r.metrics, r.created_at, s.name "
+            "r.metrics, r.created_at, s.name, r.error "
             "FROM backtest_run r "
             "LEFT JOIN strategy_config s ON s.strategy_id = r.strategy_id "
         )
+        clauses: list[str] = []
         params: list[Any] = []
         if strategy_id is not None:
-            sql += "WHERE r.strategy_id = %s "
+            clauses.append("r.strategy_id = %s")
             params.append(strategy_id)
+        if owner_id is not None:
+            clauses.append("s.owner_id = %s")
+            params.append(owner_id)
+        if clauses:
+            sql += "WHERE " + " AND ".join(clauses) + " "
         sql += "ORDER BY r.run_id DESC LIMIT %s"
         params.append(capped)
         with self._connection() as conn, conn.cursor() as cur:
@@ -974,12 +1224,13 @@ class PgRepository:
         *,
         parent_task_id: int | None = None,
         existing_task_id: int | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         payload = dict(overrides or {})
         rebalance = str(payload.pop("rebalance", "monthly"))
         with self._connection() as conn:
             stored = get_strategy(conn, strategy_id)
-            if stored is None:
+            if stored is None or (owner_id is not None and stored.owner_id != owner_id):
                 raise NotFound(f"策略 {strategy_id} 不存在")
             try:
                 symbols = _normalize_backtest_scope(payload)
@@ -1080,6 +1331,13 @@ class PgRepository:
                     factor_panels=panels,
                     meta=meta,
                 )
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT count(*) FROM backtest_run "
+                        "WHERE strategy_id = %s AND status = 'done'",
+                        (strategy_id,),
+                    )
+                    prior_trials = int(cur.fetchone()[0])
             should_cancel: Callable[[], bool] | None = None
             on_progress: Callable[[int, int, str], None] | None = None
             if task_id is not None:
@@ -1105,6 +1363,14 @@ class PgRepository:
                 on_progress=on_progress,
             )
             payload = cast(dict[str, Any], jsonable(result.to_dict()))
+            n_trials = prior_trials + 1
+            if n_trials >= 2:
+                from quant.backtest.performance import PerformanceCalculator
+
+                metrics_payload = payload.setdefault("metrics", {})
+                metrics_payload["dsr"] = PerformanceCalculator(
+                    risk_free_rate=settings.risk_free_rate
+                ).calculate_dsr(float(metrics_payload.get("sharpe_ratio") or 0.0), n_trials)
             payload["nav"] = [
                 {
                     "date": cast(pd.Timestamp, pd.Timestamp(cast(Any, idx))).strftime("%Y-%m-%d"),
@@ -1117,7 +1383,7 @@ class PgRepository:
             _write_json(path, payload)
         except BacktestCancelled as exc:
             error = {"error": str(exc)}
-            self._finish_run(run_id, "cancelled", error)
+            self._finish_run(run_id, "cancelled", {}, error=error["error"])
             if task_id is not None:
                 self.task_service.record_work_item(
                     task_id,
@@ -1131,11 +1397,12 @@ class PgRepository:
             return
         except Exception as exc:  # noqa: BLE001 - 后台任务失败落库，不抛出线程
             logger.exception("回测 {} 失败：{}", run_id, exc)
-            error = {"error": f"{type(exc).__name__}: {exc}"}
+            error = {"error": _error_summary(exc)}
             self._finish_run(
                 run_id,
                 "failed",
-                error,
+                {},
+                error=error["error"],
                 params=params,
                 strategy_id=strategy_id,
                 strategy_name=strategy_name,
@@ -1180,18 +1447,20 @@ class PgRepository:
         metrics: Mapping[str, Any],
         result_path: str | None = None,
         *,
+        error: str | None = None,
         params: Mapping[str, Any] | None = None,
         strategy_id: int | None = None,
         strategy_name: str | None = None,
     ) -> None:
         with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE backtest_run SET status = %s, metrics = %s, result_path = %s "
-                "WHERE run_id = %s",
+                "UPDATE backtest_run SET status = %s, metrics = %s, result_path = %s, "
+                "error = %s WHERE run_id = %s",
                 (
                     status,
                     json.dumps(jsonable(dict(metrics)), ensure_ascii=False),
                     result_path,
+                    error,
                     run_id,
                 ),
             )
@@ -1212,11 +1481,11 @@ class PgRepository:
         except Exception as exc:  # noqa: BLE001 - 登记失败不影响回测状态
             logger.error("回测 {} experiment_log 写入失败：{}", run_id, exc)
 
-    def backtest_report(self, run_id: int) -> dict[str, Any]:
+    def backtest_report(self, run_id: int, owner_id: int | None = None) -> dict[str, Any]:
         with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT r.run_id, r.strategy_id, r.params, r.status, r.result_path, "
-                "r.metrics, r.created_at, s.name "
+                "r.metrics, r.created_at, s.name, r.error "
                 "FROM backtest_run r "
                 "LEFT JOIN strategy_config s ON s.strategy_id = r.strategy_id "
                 "WHERE r.run_id = %s",
@@ -1226,6 +1495,11 @@ class PgRepository:
         if row is None:
             raise NotFound(f"回测 {run_id} 不存在")
         run = _backtest_row(row)
+        if owner_id is not None and int(run["strategy_id"]) != 0:
+            with self._connection() as conn:
+                stored = get_strategy(conn, int(run["strategy_id"]))
+            if stored is None or stored.owner_id != owner_id:
+                raise NotFound(f"回测 {run_id} 不存在")
         payload = _read_json(Path(run["result_path"])) if run.get("result_path") else {}
         metrics = cast(dict[str, Any], payload.get("metrics", run.get("metrics") or {}))
         validation = payload.get("validation")
@@ -1234,6 +1508,9 @@ class PgRepository:
             "metrics": metrics,
             "nav": payload.get("nav", []),
             "trades": payload.get("trades", []),
+            "exit_rules": payload.get("exit_rules"),
+            "exit_reasons": payload.get("exit_reasons") or {},
+            "symbol_stats": payload.get("symbol_stats") or [],
             "validation": validation if isinstance(validation, Mapping) else None,
         }
 
@@ -1254,6 +1531,10 @@ class PgRepository:
     def latest_trade_date(self) -> date:
         with self._connection() as conn:
             return _latest_trade_date(conn)
+
+    def latest_data_trade_date(self) -> date:
+        with self._connection() as conn:
+            return _latest_data_trade_date(conn)
 
     def replay(self, trade_date: date) -> dict[str, Any]:
         with self._connection() as conn:
@@ -1286,7 +1567,7 @@ class PgRepository:
                         "ORDER BY net_amount DESC NULLS LAST LIMIT 200",
                         (trade_date,),
                     )
-                    trader_rows = cur.fetchall()
+                    trader_rows = scope_lhb_rows(cur.fetchall(), group_idx=0, seat_idx=2)
         return jsonable(
             {
                 "trade_date": trade_date.isoformat(),
@@ -1323,19 +1604,51 @@ class PgRepository:
 
     def limit_up_review(self, trade_date: date) -> dict[str, Any]:
         with self._connection() as conn:
-            return _limit_up_review(conn, trade_date)
+            version = review_version(conn, trade_date)
+            return review_cached(
+                "limit_up",
+                trade_date,
+                version,
+                lambda: _limit_up_review(conn, trade_date),
+            )
 
     def top_traders_review(self, trade_date: date) -> dict[str, Any]:
         with self._connection() as conn:
-            return _top_traders_review(conn, trade_date)
+            version = review_version(conn, trade_date)
+            return review_cached(
+                "top_traders",
+                trade_date,
+                version,
+                lambda: _top_traders_review(conn, trade_date),
+            )
 
     def volume_review(self, trade_date: date) -> dict[str, Any]:
         with self._connection() as conn:
-            return _volume_review(conn, trade_date, self.data_dir)
+            version = review_version(conn, trade_date)
+            return review_cached(
+                "volume",
+                trade_date,
+                version,
+                lambda: _volume_review(conn, trade_date, self.data_dir),
+            )
 
     def sentiment_review(self, trade_date: date) -> dict[str, Any]:
         with self._connection() as conn:
-            return _sentiment_review(conn, trade_date, self.data_dir)
+            version = review_version(conn, trade_date)
+            return review_cached(
+                "sentiment",
+                trade_date,
+                version,
+                lambda: _sentiment_review(conn, trade_date, self.data_dir),
+            )
+
+    def stock_lhb_history(self, symbol: str, limit: int = 20) -> dict[str, Any]:
+        with self._connection() as conn:
+            return _stock_lhb_history(conn, symbol, limit=limit)
+
+    def market_volume(self, start: date, end: date) -> dict[str, Any]:
+        with self._connection() as conn:
+            return _market_volume(conn, self.data_dir, start, end)
 
     def market_overview(self, trade_date: date) -> dict[str, Any]:
         with self._connection() as conn:
@@ -1440,7 +1753,11 @@ class PgRepository:
 
     @staticmethod
     def _kline_training_session(
-        conn: Connection, session_id: str, *, lock: bool = False
+        conn: Connection,
+        session_id: str,
+        *,
+        lock: bool = False,
+        owner_key: str | None = None,
     ) -> TrainingSession:
         with conn.cursor() as cur:
             cur.execute(
@@ -1450,9 +1767,10 @@ class PgRepository:
                        equity_curve, result, created_at, updated_at, finished_at, minute_cursor
                 FROM kline_training_session
                 WHERE session_id = %s
+                  AND (%s::text IS NULL OR owner_key = %s)
                 """
                 + ("FOR UPDATE" if lock else ""),
-                (session_id,),
+                (session_id, owner_key, owner_key),
             )
             row = cur.fetchone()
             if row is None:
@@ -1624,14 +1942,15 @@ class PgRepository:
                 payload["career_settlement"] = settlement
         return payload
 
-    def get_kline_training_career(self) -> dict[str, Any]:
+    def get_kline_training_career(self, owner_key: str = "local") -> dict[str, Any]:
         with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT balance, cycle_no, loss_count, bankruptcy_count, windfall_count, updated_at
                 FROM kline_training_career_account
-                WHERE owner_key = 'local'
-                """
+                WHERE owner_key = %s
+                """,
+                (owner_key,),
             )
             row = cur.fetchone()
         if row is None:
@@ -1724,27 +2043,76 @@ class PgRepository:
         self,
         period: Literal["day", "week", "month"] = "day",
         total_bars: Literal[60, 90, 150] = 150,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str = "local",
     ) -> dict[str, Any]:
         started_at = time.perf_counter()
         # 先快速检查并准备外部数据；生涯行锁只在最终创建时持有。
         with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT session_id FROM kline_training_session "
-                "WHERE owner_key = 'local' AND status = 'active' LIMIT 1"
+                "WHERE owner_key = %s AND status = 'active' LIMIT 1",
+                (owner_key,),
             )
             if cur.fetchone() is not None:
                 raise Conflict("存在未完成训练，请先继续并结算，再开始新训练")
             cur.execute("SELECT symbol, name FROM stock ORDER BY random() LIMIT 50")
             candidates = cur.fetchall()
+            # 生涯余额用于过滤「开局就买不起 1 手」的窗口，不必等创建锁。
+            cur.execute(
+                "SELECT balance FROM kline_training_career_account WHERE owner_key = %s",
+                (owner_key,),
+            )
+            balance_row = cur.fetchone()
+            starting_balance = Decimal(str(balance_row[0])) if balance_row else None
 
         snapshot: dict[str, Any] | None = None
         adapter: BaostockAdapter | None = None
         cache_hits = 0
         external_requests = 0
         store = create_minute_store(get_settings(), data_dir=self.data_dir)
+        # 已缓存分钟的股票优先，且训练窗口落在缓存区间内可直接命中、免下载。
+        # 候选随机 50 只命中缓存的概率很低，因此按缓存覆盖反向取全部已准备股票。
+        coverage: dict[str, tuple[date, date]] = {}
+        cached_candidates: list[tuple[str, str]] = []
+        coverage_of = getattr(store, "coverage", None)
+        if callable(coverage_of):
+            try:
+                coverage = coverage_of(None) or {}
+            except Exception as exc:  # noqa: BLE001 - 覆盖查询失败退回随机候选
+                logger.warning("分钟缓存覆盖查询失败，按随机候选准备：{}", exc)
+                coverage = {}
+        if coverage:
+            with self._connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT symbol, name FROM stock WHERE symbol = ANY(%s)",
+                    (list(coverage),),
+                )
+                cached_candidates = list(cur.fetchall())
+            random.shuffle(cached_candidates)
+        cached_symbols = {symbol for symbol, _name in cached_candidates}
+        ordered = cached_candidates + [item for item in candidates if item[0] not in cached_symbols]
+        # 一局用掉一只：最近训练过的股票直接从候选池移除，避免重复同一段历史。
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT snapshot->>'symbol' FROM ("
+                "SELECT snapshot FROM kline_training_session "
+                "ORDER BY created_at DESC, session_id LIMIT %s"
+                ") recent",
+                (_TRAINED_EXCLUSION_SESSIONS,),
+            )
+            trained_symbols = {row[0] for row in cur.fetchall() if row[0]}
+        if trained_symbols:
+            before = len(ordered)
+            ordered = [item for item in ordered if item[0] not in trained_symbols]
+            logger.info(
+                "K线训练候选排除最近{}局已训练股票：{} 只",
+                _TRAINED_EXCLUSION_SESSIONS,
+                before - len(ordered),
+            )
         try:
             with self._connection() as conn:
-                for symbol, name in candidates:
+                for symbol, name in ordered:
                     raw = read_daily(self.data_dir, symbol)
                     if raw is None:
                         continue
@@ -1756,6 +2124,8 @@ class PgRepository:
                             period=period,
                             total_bars=total_bars,
                             events=load_events(conn, symbol),
+                            minute_coverage=coverage.get(symbol),
+                            affordable_cash=starting_balance,
                         )
                         warmup_start = max(0, int(daily_snapshot["training_start"]) - 60)
                         start = datetime.fromisoformat(
@@ -1790,32 +2160,46 @@ class PgRepository:
                     store.close()
                 finally:
                     logger.info(
-                        "K线训练分钟数据准备：候选数={}，缓存命中={}，外部请求数={}，"
+                        "K线训练分钟数据准备：候选数={}，已缓存={}，缓存命中={}，外部请求数={}，"
                         "总耗时={:.3f}s",
                         len(candidates),
+                        len(coverage),
                         cache_hits,
                         external_requests,
                         time.perf_counter() - started_at,
                     )
         if snapshot is None:
+            if not ordered and trained_symbols:
+                raise RepositoryError(
+                    f"最近 {_TRAINED_EXCLUSION_SESSIONS} 局训练过的股票已从候选池移除，"
+                    "且没有新的分钟缓存可补充；请先准备新的逐日完整 5 分钟历史"
+                )
+            balance_hint = (
+                f"，当前生涯余额 {starting_balance:.2f} 元，仅推荐开局可买 1 手的股票"
+                if starting_balance is not None
+                else ""
+            )
             raise RepositoryError(
-                f"暂无可用于 {total_bars} 日训练的股票，"
+                f"暂无可用于 {total_bars} 日训练的股票{balance_hint}，"
                 "请准备足够日线及逐日完整、每天 48 根的真实 5 分钟历史"
             )
 
         with self._connection() as conn, conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO kline_training_career_account (owner_key) VALUES ('local') "
-                "ON CONFLICT (owner_key) DO NOTHING"
+                "INSERT INTO kline_training_career_account (owner_key) VALUES (%s) "
+                "ON CONFLICT (owner_key) DO NOTHING",
+                (owner_key,),
             )
             cur.execute(
                 "SELECT owner_key, balance FROM kline_training_career_account "
-                "WHERE owner_key = 'local' FOR UPDATE"
+                "WHERE owner_key = %s FOR UPDATE",
+                (owner_key,),
             )
             account_row = cur.fetchone()
             cur.execute(
                 "SELECT session_id FROM kline_training_session "
-                "WHERE owner_key = 'local' AND status = 'active' LIMIT 1"
+                "WHERE owner_key = %s AND status = 'active' LIMIT 1",
+                (owner_key,),
             )
             if cur.fetchone() is not None:
                 raise Conflict("存在未完成训练，请先继续并结算，再开始新训练")
@@ -1823,12 +2207,13 @@ class PgRepository:
             cur.execute(
                 """
                 INSERT INTO kline_training_session (
-                  session_id, snapshot, config, current_index, minute_cursor, cash,
+                  session_id, owner_key, snapshot, config, current_index, minute_cursor, cash,
                   equity_curve, created_at, updated_at
-                ) VALUES (%s, %s::jsonb, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s)
+                ) VALUES (%s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s)
                 """,
                 (
                     session.session_id,
+                    owner_key,
                     json.dumps(session.snapshot, ensure_ascii=False),
                     json.dumps(session.config),
                     session.current_index,
@@ -1839,23 +2224,28 @@ class PgRepository:
                     session.updated_at,
                 ),
             )
-        return session.to_response(period=period)
+        return session.to_response(period=period, ma_windows=ma_windows)
 
     def list_kline_training(
-        self, status: Literal["active", "finished"] | None = None, limit: int = 50
+        self,
+        status: Literal["active", "finished"] | None = None,
+        limit: int = 50,
+        owner_key: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._connection() as conn, conn.cursor() as cur:
             if status is None:
                 cur.execute(
                     "SELECT session_id FROM kline_training_session "
+                    "WHERE (%s::text IS NULL OR owner_key = %s) "
                     "ORDER BY created_at DESC, session_id LIMIT %s",
-                    (limit,),
+                    (owner_key, owner_key, limit),
                 )
             else:
                 cur.execute(
-                    "SELECT session_id FROM kline_training_session WHERE status = %s "
+                    "SELECT session_id FROM kline_training_session "
+                    "WHERE status = %s AND (%s::text IS NULL OR owner_key = %s) "
                     "ORDER BY created_at DESC, session_id LIMIT %s",
-                    (status, limit),
+                    (status, owner_key, owner_key, limit),
                 )
             ids = [str(row[0]) for row in cur.fetchall()]
             return [
@@ -1866,10 +2256,18 @@ class PgRepository:
             ]
 
     def get_kline_training(
-        self, session_id: str, period: TrainingPeriod | None = None
+        self,
+        session_id: str,
+        period: TrainingPeriod | None = None,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
-            payload = self._kline_training_session(conn, session_id).to_response(period=period)
+            payload = self._kline_training_session(
+                conn,
+                session_id,
+                owner_key=owner_key,
+            ).to_response(period=period, ma_windows=ma_windows)
             return self._with_kline_training_settlement(conn, payload)
 
     def get_kline_training_bars(
@@ -1879,11 +2277,15 @@ class PgRepository:
         direction: Literal["before", "after"],
         limit: int,
         period: TrainingPeriod | None = None,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
-            session = self._kline_training_session(conn, session_id)
+            session = self._kline_training_session(conn, session_id, owner_key=owner_key)
             try:
-                return session.bar_page(cursor, direction, limit, period=period)
+                return session.bar_page(
+                    cursor, direction, limit, period=period, ma_windows=ma_windows
+                )
             except TrainingError as exc:
                 raise RepositoryError(str(exc)) from exc
 
@@ -1893,9 +2295,10 @@ class PgRepository:
         period: TrainingPeriod,
         cursor: int,
         window: int = 120,
+        owner_key: str | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
-            session = self._kline_training_session(conn, session_id)
+            session = self._kline_training_session(conn, session_id, owner_key=owner_key)
             try:
                 return session.chip_distribution(period, cursor, window)
             except TrainingError as exc:
@@ -1908,10 +2311,17 @@ class PgRepository:
         expected_revision: int,
         period: TrainingPeriod | None = None,
         position: Literal["full", "half", "third", "quarter"] = "full",
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
     ) -> dict[str, Any]:
         try:
             with self._connection() as conn:
-                session = self._kline_training_session(conn, session_id, lock=True)
+                session = self._kline_training_session(
+                    conn,
+                    session_id,
+                    lock=True,
+                    owner_key=owner_key,
+                )
                 try:
                     session.apply_action(
                         action, expected_revision, period=period, position=position
@@ -1921,22 +2331,120 @@ class PgRepository:
                 self._save_kline_training_session(conn, session)
                 if session.status == "finished":
                     self._settle_kline_training_career(conn, session)
-                saved = self._kline_training_session(conn, session_id)
-                return self._with_kline_training_settlement(conn, saved.to_response(period=period))
+                saved = self._kline_training_session(conn, session_id, owner_key=owner_key)
+                return self._with_kline_training_settlement(
+                    conn, saved.to_response(period=period, ma_windows=ma_windows)
+                )
         except UniqueViolation as exc:
             raise Conflict("该操作已处理，请刷新训练进度") from exc
 
-    def finish_kline_training(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+    def finish_kline_training(
+        self,
+        session_id: str,
+        expected_revision: int,
+        period: TrainingPeriod | None = None,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as conn:
-            session = self._kline_training_session(conn, session_id, lock=True)
+            session = self._kline_training_session(
+                conn,
+                session_id,
+                lock=True,
+                owner_key=owner_key,
+            )
             try:
                 session.finish(expected_revision)
             except TrainingConflict as exc:
                 raise Conflict(str(exc)) from exc
             self._save_kline_training_session(conn, session)
             self._settle_kline_training_career(conn, session)
-            saved = self._kline_training_session(conn, session_id)
-            return self._with_kline_training_settlement(conn, saved.to_response())
+            saved = self._kline_training_session(conn, session_id, owner_key=owner_key)
+            return self._with_kline_training_settlement(
+                conn, saved.to_response(period=period, ma_windows=ma_windows)
+            )
+
+    # ---- K 线画线 ----
+
+    @staticmethod
+    def _kline_drawings(
+        conn: Connection, owner_key: str, scope_type: str, scope_key: str
+    ) -> list[dict[str, Any]]:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT drawings FROM kline_drawing "
+                "WHERE owner_key = %s AND scope_type = %s AND scope_key = %s",
+                (owner_key, scope_type, scope_key),
+            )
+            row = cur.fetchone()
+        return list(row[0]) if row and row[0] else []
+
+    @staticmethod
+    def _save_kline_drawings(
+        conn: Connection,
+        owner_key: str,
+        scope_type: str,
+        scope_key: str,
+        drawings: list[dict[str, Any]],
+    ) -> None:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO kline_drawing (owner_key, scope_type, scope_key, drawings)
+                VALUES (%s, %s, %s, %s::jsonb)
+                ON CONFLICT (owner_key, scope_type, scope_key)
+                DO UPDATE SET drawings = EXCLUDED.drawings, updated_at = now()
+                """,
+                (owner_key, scope_type, scope_key, json.dumps(drawings, ensure_ascii=False)),
+            )
+
+    def get_stock_drawings(
+        self,
+        symbol: str,
+        period: str,
+        adjust: str,
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            return self._kline_drawings(conn, owner_key, "stock", f"{symbol}|{period}|{adjust}")
+
+    def save_stock_drawings(
+        self,
+        symbol: str,
+        period: str,
+        adjust: str,
+        drawings: list[dict[str, Any]],
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            self._save_kline_drawings(
+                conn, owner_key, "stock", f"{symbol}|{period}|{adjust}", drawings
+            )
+        return drawings
+
+    def get_kline_training_drawings(
+        self,
+        session_id: str,
+        period: str,
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            self._kline_training_session(conn, session_id, owner_key=owner_key)
+            return self._kline_drawings(conn, owner_key, "training", f"{session_id}|{period}")
+
+    def save_kline_training_drawings(
+        self,
+        session_id: str,
+        period: str,
+        drawings: list[dict[str, Any]],
+        owner_key: str = "local",
+    ) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            self._kline_training_session(conn, session_id, owner_key=owner_key)
+            self._save_kline_drawings(
+                conn, owner_key, "training", f"{session_id}|{period}", drawings
+            )
+        return drawings
 
     # ---- 个股行情 ----
 
@@ -1952,14 +2460,22 @@ class PgRepository:
         limit: int = 250,
         start: date | None = None,
         end: date | None = None,
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
             service = StockDetailService(conn, self.data_dir)
             if period in ("1", "5", "10", "15", "30", "60"):
                 return service.minute_kline(
-                    symbol, period=period, limit=limit, start=start, end=end
+                    symbol,
+                    period=period,
+                    limit=limit,
+                    start=start,
+                    end=end,
+                    ma_windows=ma_windows,
                 )
-            return service.kline(symbol, period, adjust, limit, start=start, end=end)
+            return service.kline(
+                symbol, period, adjust, limit, start=start, end=end, ma_windows=ma_windows
+            )
 
     def stock_realtime_bars(
         self,
@@ -1967,10 +2483,11 @@ class PgRepository:
         snapshots: list[dict[str, Any]],
         period: Literal["day", "week", "month"],
         adjust: Literal["qfq", "hfq", "raw"],
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
             return StockDetailService(conn, self.data_dir).realtime_bars(
-                symbol, snapshots, period, adjust
+                symbol, snapshots, period, adjust, ma_windows=ma_windows
             )
 
     def stock_intraday(self, symbol: str) -> dict[str, Any]:
@@ -2022,11 +2539,23 @@ class PgRepository:
     # ---- 自选股（票 66）----
 
     def watchlist(
-        self, trade_date: date | None = None, group_id: int | None = None
+        self,
+        trade_date: date | None = None,
+        group_id: int | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
-            payload = _build_watchlist(conn, self.data_dir, trade_date, group_id=group_id)
-            payload["groups"] = _watchlist_groups(conn)
+            try:
+                payload = _build_watchlist(
+                    conn,
+                    self.data_dir,
+                    trade_date,
+                    group_id=group_id,
+                    owner_id=owner_id,
+                )
+            except ValueError as exc:
+                raise NotFound(str(exc)) from exc
+            payload["groups"] = _watchlist_groups(conn, owner_id)
             if "group_id" not in payload:
                 payload["group_id"] = next(
                     group["group_id"] for group in payload["groups"] if group["is_default"]
@@ -2034,20 +2563,29 @@ class PgRepository:
             return payload
 
     def watchlist_add(
-        self, symbol: str, note: str | None = None, group_id: int | None = None
+        self,
+        symbol: str,
+        note: str | None = None,
+        group_id: int | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
             resolved = self._watch_symbol(conn, symbol)
             try:
-                return _watchlist_add_item(conn, resolved, note, group_id)
+                return _watchlist_add_item(conn, resolved, note, group_id, owner_id)
             except ValueError as exc:
                 raise NotFound(str(exc)) from exc
 
-    def watchlist_remove(self, symbol: str, group_id: int | None = None) -> dict[str, Any]:
+    def watchlist_remove(
+        self,
+        symbol: str,
+        group_id: int | None = None,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             resolved = self._watch_symbol(conn, symbol)
             try:
-                removed = _watchlist_remove_item(conn, resolved, group_id)
+                removed = _watchlist_remove_item(conn, resolved, group_id, owner_id)
             except ValueError as exc:
                 raise NotFound(str(exc)) from exc
             if not removed:
@@ -2058,12 +2596,17 @@ class PgRepository:
                 **({"group_id": group_id} if group_id is not None else {}),
             }
 
-    def watchlist_import(self, text: str, group_id: int | None = None) -> dict[str, Any]:
+    def watchlist_import(
+        self,
+        text: str,
+        group_id: int | None = None,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             table = _load_symbol_table(conn, self.data_dir / "symbol_alias.csv")
             resolution = _resolve_import(text, table)
             try:
-                added = _watchlist_add_many(conn, resolution.symbols, group_id)
+                added = _watchlist_add_many(conn, resolution.symbols, group_id, owner_id)
             except ValueError as exc:
                 raise NotFound(str(exc)) from exc
             names = self._stock_names(conn, [*added["added"], *added["existing"]])
@@ -2074,35 +2617,53 @@ class PgRepository:
                 "ambiguous": list(resolution.ambiguous),
             }
 
-    def watchlist_groups(self) -> list[dict[str, Any]]:
+    def watchlist_groups(self, owner_id: int | None = None) -> list[dict[str, Any]]:
         with self._connection() as conn:
-            return _watchlist_groups(conn)
+            return _watchlist_groups(conn, owner_id)
 
-    def watchlist_group_create(self, name: str) -> dict[str, Any]:
+    def watchlist_group_create(
+        self,
+        name: str,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             try:
-                return _watchlist_create_group(conn, name)
+                return _watchlist_create_group(conn, name, owner_id)
             except ValueError as exc:
                 raise Conflict(str(exc)) from exc
 
-    def watchlist_group_rename(self, group_id: int, name: str) -> dict[str, Any]:
+    def watchlist_group_rename(
+        self,
+        group_id: int,
+        name: str,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             try:
-                return _watchlist_rename_group(conn, group_id, name)
+                return _watchlist_rename_group(conn, group_id, name, owner_id)
             except ValueError as exc:
                 raise Conflict(str(exc)) from exc
 
-    def watchlist_group_delete(self, group_id: int, action: str) -> dict[str, Any]:
+    def watchlist_group_delete(
+        self,
+        group_id: int,
+        action: str,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         with self._connection() as conn:
             try:
-                return _watchlist_delete_group(conn, group_id, action)
+                return _watchlist_delete_group(conn, group_id, action, owner_id)
             except ValueError as exc:
                 raise Conflict(str(exc)) from exc
 
-    def watchlist_membership(self, symbol: str) -> list[dict[str, Any]]:
+    def watchlist_membership(
+        self,
+        symbol: str,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         with self._connection() as conn:
             resolved = self._watch_symbol(conn, symbol)
-            return _watchlist_membership(conn, resolved)
+            return _watchlist_membership(conn, resolved, owner_id)
 
     def _watch_symbol(self, conn: Connection, token: str) -> str:
         table = _load_symbol_table(conn, self.data_dir / "symbol_alias.csv")
@@ -2187,6 +2748,7 @@ class PgRepository:
                 "claims": _llm_claim_checks(conn, int(row["analysis_id"])),
                 "outcomes": _llm_outcome_checks(conn, int(row["analysis_id"])),
             }
+            row["feedback"] = _llm_feedback(conn, int(row["analysis_id"]))
             return row
 
     def llm_analysis_checks(self, analysis_id: int) -> dict[str, Any]:
@@ -2215,17 +2777,23 @@ class PgRepository:
 
     # ---- 血缘 / 重放 / 数据修正 ----
 
-    def lineage(self, strategy_id: int) -> dict[str, Any]:
+    def lineage(self, strategy_id: int, owner_id: int | None = None) -> dict[str, Any]:
         with self._connection() as conn:
-            return self._lineage_payload(conn, strategy_id)
+            return self._lineage_payload(conn, strategy_id, owner_id=owner_id)
 
     def replay_lineage(
         self,
         strategy_id: int,
         data_snapshot_date: date | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         with self._connection() as conn:
-            payload = self._lineage_payload(conn, strategy_id, snapshot_override=data_snapshot_date)
+            payload = self._lineage_payload(
+                conn,
+                strategy_id,
+                snapshot_override=data_snapshot_date,
+                owner_id=owner_id,
+            )
         assessment = _assess_replay(payload)
         return jsonable({**payload, **assessment})
 
@@ -2235,9 +2803,10 @@ class PgRepository:
         strategy_id: int,
         *,
         snapshot_override: date | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]:
         stored = get_strategy(conn, strategy_id)
-        if stored is None:
+        if stored is None or (owner_id is not None and stored.owner_id != owner_id):
             raise NotFound(f"策略 {strategy_id} 不存在")
 
         snapshot = snapshot_override or _date_or_none(stored.lineage.get("data_snapshot_date"))
@@ -2282,8 +2851,569 @@ class PgRepository:
             history = get_correction_history(conn, factor_name, start, end, limit=capped)
         return [_correction_row(item) for item in history]
 
+    # ---- 模拟组合（P0） ----
+
+    def paper_portfolios(self, owner_id: int | None = None) -> list[dict[str, Any]]:
+        join_sql = ""
+        where_sql = ""
+        params: tuple[Any, ...] = ()
+        if owner_id is not None:
+            join_sql = "JOIN strategy_config s ON s.strategy_id = p.strategy_id "
+            where_sql = "WHERE s.owner_id = %s "
+            params = (owner_id,)
+        with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""
+                SELECT p.*, n.nav AS latest_nav, n.drawdown AS latest_drawdown,
+                       COALESCE(pos.n, 0) AS position_count
+                FROM paper_portfolio p
+                {join_sql}
+                LEFT JOIN LATERAL (
+                  SELECT nav, drawdown FROM paper_portfolio_nav
+                  WHERE portfolio_id = p.portfolio_id
+                  ORDER BY trade_date DESC LIMIT 1
+                ) n ON true
+                LEFT JOIN LATERAL (
+                  SELECT count(*) AS n FROM paper_portfolio_position q
+                  WHERE q.portfolio_id = p.portfolio_id
+                    AND q.trade_date = (
+                      SELECT max(trade_date) FROM paper_portfolio_position
+                      WHERE portfolio_id = p.portfolio_id
+                    )
+                ) pos ON true
+                {where_sql}
+                ORDER BY (p.status = 'active') DESC, p.name
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+        return [_paper_summary(dict(row)) for row in rows]
+
+    def paper_portfolio_detail(
+        self,
+        portfolio_id: int,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
+        with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """
+                SELECT p.*, n.nav AS latest_nav, n.drawdown AS latest_drawdown,
+                       COALESCE(pos.n, 0) AS position_count
+                FROM paper_portfolio p
+                LEFT JOIN LATERAL (
+                  SELECT nav, drawdown FROM paper_portfolio_nav
+                  WHERE portfolio_id = p.portfolio_id
+                  ORDER BY trade_date DESC LIMIT 1
+                ) n ON true
+                LEFT JOIN LATERAL (
+                  SELECT count(*) AS n FROM paper_portfolio_position q
+                  WHERE q.portfolio_id = p.portfolio_id
+                    AND q.trade_date = (
+                      SELECT max(trade_date) FROM paper_portfolio_position
+                      WHERE portfolio_id = p.portfolio_id
+                    )
+                ) pos ON true
+                WHERE p.portfolio_id = %s
+                """,
+                (portfolio_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise NotFound(f"模拟组合 {portfolio_id} 不存在")
+            if owner_id is not None:
+                cur.execute(
+                    "SELECT 1 FROM strategy_config WHERE strategy_id = %s AND owner_id = %s",
+                    (int(row["strategy_id"]), owner_id),
+                )
+                if cur.fetchone() is None:
+                    raise NotFound(f"模拟组合 {portfolio_id} 不存在")
+            cur.execute(
+                """
+                SELECT trade_date, nav, benchmark_nav, drawdown
+                FROM paper_portfolio_nav WHERE portfolio_id = %s
+                ORDER BY trade_date
+                """,
+                (portfolio_id,),
+            )
+            nav = [
+                {
+                    "trade_date": item["trade_date"],
+                    "nav": float(item["nav"]),
+                    "benchmark_nav": _float_or_none(item["benchmark_nav"]),
+                    "drawdown": float(item["drawdown"] or 0.0),
+                }
+                for item in cur.fetchall()
+            ]
+            cur.execute(
+                """
+                SELECT symbol, name, industry, quantity, avg_cost, last_price,
+                       market_value, weight
+                FROM paper_portfolio_position
+                WHERE portfolio_id = %s AND trade_date = (
+                  SELECT max(trade_date) FROM paper_portfolio_position
+                  WHERE portfolio_id = %s
+                )
+                ORDER BY market_value DESC NULLS LAST, symbol
+                """,
+                (portfolio_id, portfolio_id),
+            )
+            positions = [
+                {
+                    "symbol": item["symbol"],
+                    "name": item["name"],
+                    "industry": item["industry"],
+                    "quantity": int(item["quantity"]),
+                    "avg_cost": _float_or_none(item["avg_cost"]),
+                    "last_price": _float_or_none(item["last_price"]),
+                    "market_value": _float_or_none(item["market_value"]),
+                    "weight": _float_or_none(item["weight"]),
+                }
+                for item in cur.fetchall()
+            ]
+            cur.execute(
+                """
+                SELECT signal_date, trade_date, symbol, side, quantity, price, fee, amount,
+                       reason, cost, pnl, holding_days, signal_reason
+                FROM paper_portfolio_trade WHERE portfolio_id = %s
+                ORDER BY trade_date DESC, id ASC LIMIT 100
+                """,
+                (portfolio_id,),
+            )
+            trades = [_paper_trade(dict(item)) for item in cur.fetchall()]
+            cur.execute(
+                """
+                SELECT max(trade_date) AS latest_trade_date
+                FROM paper_portfolio_trade WHERE portfolio_id = %s
+                """,
+                (portfolio_id,),
+            )
+            latest_trade_date = cur.fetchone()["latest_trade_date"]
+            cur.execute(
+                """
+                SELECT t.symbol,
+                       COALESCE(max(pos.name), max(s.name)) AS name,
+                       min(t.trade_date) AS first_trade_date,
+                       max(t.trade_date) AS last_trade_date,
+                       count(*) AS trades,
+                       count(*) FILTER (WHERE t.side = 'buy') AS buys,
+                       count(*) FILTER (WHERE t.side = 'sell') AS sells,
+                       COALESCE(sum(t.amount) FILTER (WHERE t.side = 'buy'), 0) AS buy_amount,
+                       COALESCE(sum(t.pnl), 0) AS realized_pnl,
+                       COALESCE(sum(t.fee), 0) AS fee_total,
+                       avg(t.holding_days) FILTER (
+                         WHERE t.side = 'sell' AND t.holding_days IS NOT NULL
+                       ) AS avg_holding_days
+                FROM paper_portfolio_trade t
+                LEFT JOIN stock s ON s.symbol = t.symbol
+                LEFT JOIN LATERAL (
+                  SELECT name FROM paper_portfolio_position q
+                  WHERE q.portfolio_id = t.portfolio_id
+                    AND q.symbol = t.symbol
+                    AND q.trade_date = (
+                      SELECT max(trade_date) FROM paper_portfolio_position
+                      WHERE portfolio_id = t.portfolio_id
+                    )
+                ) pos ON true
+                WHERE t.portfolio_id = %s
+                GROUP BY t.symbol
+                """,
+                (portfolio_id,),
+            )
+            stats = {item["symbol"]: dict(item) for item in cur.fetchall()}
+        position_map = {item["symbol"]: item for item in positions}
+        symbols: list[dict[str, Any]] = []
+        for symbol, stat in stats.items():
+            position = position_map.get(symbol)
+            held = position is not None and int(position["quantity"]) > 0
+            realized = float(stat["realized_pnl"] or 0.0)
+            open_pnl = None
+            if held:
+                cost = position["avg_cost"]
+                last_price = position["last_price"]
+                if cost is not None and last_price is not None:
+                    open_pnl = (last_price - cost) * int(position["quantity"])
+            buy_amount = float(stat["buy_amount"] or 0.0)
+            total_pnl = realized + (open_pnl or 0.0)
+            symbols.append(
+                {
+                    "symbol": symbol,
+                    "name": position["name"] if held and position.get("name") else stat["name"],
+                    "status": "holding" if held else "closed",
+                    "first_trade_date": stat["first_trade_date"],
+                    "last_trade_date": stat["last_trade_date"],
+                    "trades": int(stat["trades"]),
+                    "buys": int(stat["buys"]),
+                    "sells": int(stat["sells"]),
+                    "realized_pnl": realized,
+                    "open_pnl": open_pnl,
+                    "total_pnl": total_pnl,
+                    "return_pct": total_pnl / buy_amount if buy_amount > 0 else None,
+                    "fee_total": float(stat["fee_total"] or 0.0),
+                    "avg_holding_days": _float_or_none(stat["avg_holding_days"]),
+                    "quantity": int(position["quantity"]) if held else 0,
+                    "avg_cost": position["avg_cost"] if held else None,
+                    "last_price": position["last_price"] if held else None,
+                    "market_value": position["market_value"] if held else None,
+                    "weight": position["weight"] if held else None,
+                }
+            )
+        symbols.sort(
+            key=lambda item: (
+                0 if item["status"] == "holding" else 1,
+                -(item["total_pnl"] or 0.0),
+            )
+        )
+        return {
+            **_paper_summary(dict(row)),
+            "nav": nav,
+            "positions": positions,
+            "trades": trades,
+            "latest_trade_date": latest_trade_date,
+            "symbols": symbols,
+        }
+
+    def paper_portfolio_symbol_trades(
+        self,
+        portfolio_id: int,
+        symbol: str,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """
+                SELECT p.strategy_id FROM paper_portfolio p
+                WHERE p.portfolio_id = %s
+                """,
+                (portfolio_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise NotFound(f"模拟组合 {portfolio_id} 不存在")
+            if owner_id is not None:
+                cur.execute(
+                    "SELECT 1 FROM strategy_config WHERE strategy_id = %s AND owner_id = %s",
+                    (int(row["strategy_id"]), owner_id),
+                )
+                if cur.fetchone() is None:
+                    raise NotFound(f"模拟组合 {portfolio_id} 不存在")
+            cur.execute(
+                """
+                SELECT signal_date, trade_date, symbol, side, quantity, price, fee, amount,
+                       reason, cost, pnl, holding_days, signal_reason
+                FROM paper_portfolio_trade
+                WHERE portfolio_id = %s AND symbol = %s
+                ORDER BY trade_date, id
+                """,
+                (portfolio_id, symbol),
+            )
+            return [_paper_trade(dict(item)) for item in cur.fetchall()]
+
+    def paper_portfolio_trades(
+        self,
+        portfolio_id: int,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "SELECT strategy_id FROM paper_portfolio WHERE portfolio_id = %s",
+                (portfolio_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise NotFound(f"模拟组合 {portfolio_id} 不存在")
+            if owner_id is not None:
+                cur.execute(
+                    "SELECT 1 FROM strategy_config WHERE strategy_id = %s AND owner_id = %s",
+                    (int(row["strategy_id"]), owner_id),
+                )
+                if cur.fetchone() is None:
+                    raise NotFound(f"模拟组合 {portfolio_id} 不存在")
+            conditions = ["portfolio_id = %s"]
+            params: list[Any] = [portfolio_id]
+            if start_date is not None:
+                conditions.append("trade_date >= %s")
+                params.append(start_date)
+            if end_date is not None:
+                conditions.append("trade_date <= %s")
+                params.append(end_date)
+            cur.execute(
+                f"""
+                SELECT signal_date, trade_date, symbol, side, quantity, price, fee, amount,
+                       reason, cost, pnl, holding_days, signal_reason
+                FROM paper_portfolio_trade
+                WHERE {" AND ".join(conditions)}
+                ORDER BY trade_date DESC, id ASC
+                """,
+                params,
+            )
+            return [_paper_trade(dict(item)) for item in cur.fetchall()]
+
+    def rebuild_paper_portfolios(self, trade_date: date | None = None) -> dict[str, Any]:
+        from quant.portfolio.paper import rebuild_paper_portfolios as rebuild
+
+        with self._connection() as conn:
+            rows = rebuild(conn, self.data_dir, trade_date=trade_date)
+            conn.commit()
+        failures = [row for row in rows if row.get("error")]
+        end_dates = [row["end_date"] for row in rows if row.get("end_date")]
+        nav_days = sum(int(row.get("nav_days") or 0) for row in rows)
+        return {
+            "trade_date": max(end_dates) if end_dates else trade_date,
+            "portfolios": len(rows),
+            "nav_days": nav_days,
+            "failures": failures,
+            "items": rows,
+        }
+
+    # ---- 策略健康与提醒（P0-2；P1-4 扩展规则与订阅） ----
+
+    def strategy_health(self, owner_id: int | None = None) -> list[dict[str, Any]]:
+        owner_sql = "WHERE s.owner_id = %s " if owner_id is not None else ""
+        with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"""
+                SELECT h.*, s.name AS strategy_name
+                FROM strategy_health h
+                JOIN strategy_config s ON s.strategy_id = h.strategy_id
+                {owner_sql}
+                ORDER BY (h.status = 'alert') DESC, (h.status = 'watch') DESC, h.score
+                """,
+                (owner_id,) if owner_id is not None else (),
+            )
+            rows = cur.fetchall()
+        return [_health_row(dict(row)) for row in rows]
+
+    def evaluate_strategy_health(self) -> dict[str, Any]:
+        from quant.notify.router import build_router
+        from quant.strategy.health import evaluate_strategy_health as evaluate
+
+        with self._connection() as conn:
+            router = build_router(get_settings(), conn=conn)
+            summary = evaluate(conn, router=router)
+            conn.commit()
+        return summary
+
+    def walk_forward_runs(
+        self,
+        *,
+        strategy_id: int | None = None,
+        limit: int = 50,
+        owner_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        from quant.backtest.walk_forward import list_runs
+
+        with self._connection() as conn:
+            return list_runs(conn, strategy_id=strategy_id, limit=limit, owner_id=owner_id)
+
+    def walk_forward_run(self, wf_id: int, owner_id: int | None = None) -> dict[str, Any]:
+        from quant.backtest.walk_forward import get_run
+
+        with self._connection() as conn:
+            run = get_run(conn, wf_id)
+            if run is not None and owner_id is not None:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT 1 FROM strategy_config WHERE strategy_id = %s AND owner_id = %s",
+                    (int(run["strategy_id"]), owner_id),
+                )
+                if cur.fetchone() is None:
+                    run = None
+                cur.close()
+        if run is None:
+            raise NotFound(f"复验记录 {wf_id} 不存在")
+        return run
+
+    def alerts(
+        self,
+        *,
+        kind: str | None = None,
+        severity: str | None = None,
+        unread: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind:
+            clauses.append("kind = %s")
+            params.append(kind)
+        if severity:
+            clauses.append("severity = %s")
+            params.append(severity)
+        if unread:
+            clauses.append("read_at IS NULL")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"SELECT * FROM alert_event {where} ORDER BY created_at DESC LIMIT %s",  # noqa: S608 - 条件均为白名单拼接
+                (*params, int(limit)),
+            )
+            rows = cur.fetchall()
+            cur.execute("SELECT count(*) AS n FROM alert_event WHERE read_at IS NULL")
+            unread_count = int(cur.fetchone()["n"] or 0)
+        return {"items": [_alert_row(dict(row)) for row in rows], "unread": unread_count}
+
+    def mark_alert_read(self, alert_id: int) -> dict[str, Any]:
+        with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                "UPDATE alert_event SET read_at = COALESCE(read_at, now()) "
+                "WHERE alert_id = %s RETURNING *",
+                (alert_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise NotFound(f"提醒 {alert_id} 不存在")
+        return _alert_row(dict(row))
+
+    def mark_all_alerts_read(self) -> dict[str, Any]:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE alert_event SET read_at = now() WHERE read_at IS NULL")
+            updated = cur.rowcount
+        return {"updated": int(updated or 0)}
+
+    def daily_brief(self, today: date | None = None) -> dict[str, Any]:
+        with self._connection() as conn:
+            return build_daily_brief(conn, self.data_dir, today=today)
+
+    def data_quality(self, today: date | None = None) -> dict[str, Any]:
+        from quant.data.quality import collect_quality_report
+
+        with self._connection() as conn:
+            return collect_quality_report(conn, self.data_dir, today=today)
+
+    def alert_rules(self) -> list[dict[str, Any]]:
+        from quant.alerts.rules import load_rules
+
+        with self._connection() as conn:
+            return jsonable(load_rules(conn))
+
+    def set_alert_rule(self, rule_key: str, enabled: bool) -> dict[str, Any]:
+        from quant.alerts.rules import set_rule_enabled
+
+        with self._connection() as conn:
+            row = set_rule_enabled(conn, rule_key, enabled)
+        if row is None:
+            raise NotFound(f"告警规则 {rule_key} 不存在")
+        return jsonable(row)
+
+    def run_alert_rules(
+        self, today: date | None = None, router: NotifyRouter | None = None
+    ) -> dict[str, Any]:
+        from quant.alerts.rules import evaluate_rules
+        from quant.notify.router import build_router
+
+        with self._connection() as conn:
+            active = router or build_router(get_settings(), conn=conn)
+            summary = evaluate_rules(conn, router=active, today=today)
+            conn.commit()
+        return summary
+
+    def alert_subscriptions(self) -> dict[str, list[str]]:
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT kind, channel, enabled FROM alert_subscription ORDER BY kind, channel"
+            )
+            rows = cur.fetchall()
+        result: dict[str, list[str]] = {}
+        for kind, channel, enabled in rows:
+            slot = result.setdefault(str(kind), [])
+            if enabled:
+                slot.append(str(channel))
+        return result
+
+    def set_alert_subscription(
+        self, kind: str, channels: list[str], available: list[str]
+    ) -> dict[str, list[str]]:
+        selected = set(channels)
+        with self._connection() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM alert_subscription WHERE kind = %s", (kind,))
+            if available:
+                cur.executemany(
+                    "INSERT INTO alert_subscription (kind, channel, enabled) VALUES (%s, %s, %s)",
+                    [(kind, channel, channel in selected) for channel in available],
+                )
+        return self.alert_subscriptions()
+
 
 # ---- 序列化工具 ----
+
+
+def _health_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "strategy_id": int(row["strategy_id"]),
+        "strategy_name": str(row.get("strategy_name") or ""),
+        "portfolio_id": int(row["portfolio_id"]) if row.get("portfolio_id") is not None else None,
+        "status": str(row["status"]),
+        "score": _float_or_none(row.get("score")),
+        "as_of": row["as_of"],
+        "metrics": _mapping(row.get("metrics")),
+        "reasons": list(row.get("reasons") or []),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _alert_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "alert_id": int(row["alert_id"]),
+        "created_at": row["created_at"],
+        "kind": str(row["kind"]),
+        "severity": str(row["severity"]),
+        "source": str(row["source"]),
+        "source_ref": row.get("source_ref"),
+        "trade_date": row.get("trade_date"),
+        "title": str(row["title"]),
+        "body": row.get("body"),
+        "payload": _mapping(row.get("payload")),
+        "read_at": row.get("read_at"),
+        "delivered": _mapping(row.get("delivered")),
+    }
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _paper_summary(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "portfolio_id": int(row["portfolio_id"]),
+        "strategy_id": int(row["strategy_id"]),
+        "name": str(row["name"]),
+        "status": str(row["status"]),
+        "initial_cash": float(row["initial_cash"]),
+        "window_days": int(row["window_days"]),
+        "start_date": row["start_date"],
+        "end_date": row["end_date"],
+        "nav_updated_at": row["nav_updated_at"],
+        "metrics": _mapping(row.get("metrics")),
+        "latest_nav": _float_or_none(row.get("latest_nav")),
+        "latest_drawdown": _float_or_none(row.get("latest_drawdown")),
+        "position_count": int(row.get("position_count") or 0),
+    }
+
+
+def _paper_trade(row: dict[str, Any]) -> dict[str, Any]:
+    holding_days = row.get("holding_days")
+    return {
+        "signal_date": row["signal_date"],
+        "trade_date": row["trade_date"],
+        "symbol": row["symbol"],
+        "side": row["side"],
+        "quantity": int(row["quantity"]),
+        "price": float(row["price"]),
+        "fee": float(row["fee"] or 0.0),
+        "amount": float(row["amount"] or 0.0),
+        "reason": row.get("reason"),
+        "signal_reason": row.get("signal_reason"),
+        "cost": _float_or_none(row.get("cost")),
+        "pnl": _float_or_none(row.get("pnl")),
+        "holding_days": int(holding_days) if holding_days is not None else None,
+    }
 
 
 def _normalize_backtest_scope(payload: dict[str, Any]) -> list[str] | None:
@@ -2409,6 +3539,7 @@ def _strategy_summary(stored: StoredStrategy) -> dict[str, Any]:
         "version": stored.version,
         "status": stored.status,
         "config_hash": stored.config.config_hash,
+        "created_at": jsonable(stored.created_at),
     }
 
 
@@ -2430,6 +3561,8 @@ def _strategy_detail(stored: StoredStrategy) -> dict[str, Any]:
 
 
 def _factor_row(row: Sequence[Any]) -> dict[str, Any]:
+    metadata = jsonable(row[11]) if row[11] else {}
+    metadata = metadata if isinstance(metadata, dict) else {}
     return {
         "factor_id": int(row[0]),
         "name": str(row[1]),
@@ -2442,6 +3575,9 @@ def _factor_row(row: Sequence[Any]) -> dict[str, Any]:
         "source_type": str(row[8]),
         "params": jsonable(row[4]) if row[4] else {},
         "preprocess": jsonable(row[5]) if row[5] else [],
+        "metadata": metadata,
+        "rule_version": str(metadata.get("rule_version") or f"v{int(row[6])}"),
+        "data_missing_flags": list(metadata.get("data_missing_flags") or []),
     }
 
 
@@ -2460,6 +3596,9 @@ def _factor_summary(
         "source_type": source_type,
         "params": spec.params,
         "preprocess": spec.preprocess,
+        "metadata": spec.metadata,
+        "rule_version": str(spec.metadata.get("rule_version") or f"v{spec.version}"),
+        "data_missing_flags": list(spec.metadata.get("data_missing_flags") or []),
     }
 
 
@@ -2484,6 +3623,13 @@ def _validate_factor_func(func_name: str) -> None:
         raise ValueError(f"计算函数不可调用：{func_name}")
 
 
+def _error_summary(exc: BaseException, limit: int = 500) -> str:
+    text = str(exc).strip()
+    first_line = text.splitlines()[0].strip() if text else ""
+    summary = f"{type(exc).__name__}: {first_line}" if first_line else type(exc).__name__
+    return summary[:limit]
+
+
 def _backtest_row(row: Sequence[Any]) -> dict[str, Any]:
     metrics = row[5]
     if isinstance(metrics, str):
@@ -2501,8 +3647,11 @@ def _backtest_row(row: Sequence[Any]) -> dict[str, Any]:
             created_at.isoformat() if isinstance(created_at, (datetime, date)) else created_at
         ),
     }
+    error = row[8] if len(row) > 8 else None
     if isinstance(metrics, Mapping) and metrics.get("error"):
-        data["error"] = metrics["error"]
+        error = error or metrics["error"]
+    if error:
+        data["error"] = str(error)
     return jsonable(data)
 
 
@@ -2515,6 +3664,23 @@ def _has_table(conn: Connection, name: str) -> bool:
 
 def _latest_trade_date(conn: Connection) -> date:
     return _calendar_latest_trade_date(conn)
+
+
+def _latest_data_trade_date(conn: Connection) -> date:
+    """最近一个有市场数据的交易日：全市场资金流优先，再回退到其它日更表与交易日历。
+
+    交易日历的「最近开市日」可能是今天，但当日数据要等日终采集后才存在，
+    数据页默认按这个口径取数，避免开盘前打开就落在空数据日。
+    """
+    for table in ("fund_flow", "limit_pool", "daily_valuation"):
+        if not _has_table(conn, table):
+            continue
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT max(trade_date) FROM {table}")
+            row = cur.fetchone()
+        if row and row[0] is not None:
+            return row[0]
+    return _latest_trade_date(conn)
 
 
 def _pipeline_run_row(row: Sequence[Any], *, with_steps: bool) -> dict[str, Any]:

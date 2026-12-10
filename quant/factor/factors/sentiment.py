@@ -131,6 +131,28 @@ def _pool_break_rate(data: FactorData, index: pd.DatetimeIndex) -> pd.Series:
     return rate.astype(float)
 
 
+def market_break_rate(data: FactorData) -> pd.Series:
+    """炸板率：limit_pool 优先，缺失日用最高价触及涨停但收盘未封测算。"""
+    prices = data.raw_close if not data.raw_close.empty else data.qfq_close
+    if prices is None or prices.empty:
+        return pd.Series(dtype=float)
+    panel = _normalize(prices)
+    pool_rate = _pool_break_rate(data, panel.index)
+    highs = data.raw_high if not data.raw_close.empty else data.qfq_high
+    if highs is None or highs.empty:
+        return pool_rate
+    highs = _normalize(highs).reindex(index=panel.index, columns=panel.columns)
+    is_st = _normalize(data.is_st) if not data.is_st.empty else pd.DataFrame()
+    ratios = _limit_ratio_frame(panel, is_st)
+    up_price = (panel.shift(1) * (1 + ratios)).round(2) - 0.001
+    touched = highs >= up_price
+    sealed = panel >= up_price
+    broken = touched & ~sealed
+    touched_count = touched.sum(axis=1).astype(float)
+    fallback = broken.sum(axis=1).astype(float) / touched_count.replace(0, np.nan)
+    return pool_rate.combine_first(fallback)
+
+
 def emotion_series(data: FactorData) -> pd.DataFrame:
     """连续情绪序列：涨停家数/连板高度/炸板率/热度分位/五段状态。"""
     up, _, heights = limit_flags(data)

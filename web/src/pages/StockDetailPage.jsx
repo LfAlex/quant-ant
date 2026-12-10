@@ -9,6 +9,7 @@ import {
   Descriptions,
   Dropdown,
   Empty,
+  Modal,
   Radio,
   Segmented,
   Space,
@@ -19,14 +20,19 @@ import {
   Typography,
   message,
 } from "antd";
-import { api, errorText, socialStockPosts } from "../api.js";
+import { FullscreenExitOutlined, FullscreenOutlined } from "@ant-design/icons";
+import { api, errorText, socialPostComments, socialStockPosts, socialStockSignal, socialStockTopics } from "../api.js";
 import EChart from "../components/EChart.jsx";
 import StockKLineChart from "../components/StockKLineChart.jsx";
 import StockSearch from "../components/StockSearch.jsx";
+import SocialPostList from "../components/SocialPostList.jsx";
+import StockLhbBoard from "../components/StockLhbBoard.jsx";
 import { isMinutePeriod, MINUTE_PERIODS } from "../components/useStockKline.js";
 import { buildIntradayOption } from "../components/intraday.js";
+import { crosshairTradeDate } from "../components/stockChips.js";
 
 export { buildIntradayOption } from "../components/intraday.js";
+export { crosshairTradeDate } from "../components/stockChips.js";
 
 const UP = "#d9363e";
 const DOWN = "#159a75";
@@ -60,7 +66,7 @@ function color(value) {
   return Number(value) >= 0 ? UP : DOWN;
 }
 
-export function IntradayChart({ payload, loading, error }) {
+export function IntradayChart({ payload, loading, error, height = 410 }) {
   const points = payload?.points || [];
   const option = useMemo(
     () => buildIntradayOption(points, payload?.previous_close),
@@ -100,17 +106,11 @@ export function IntradayChart({ payload, loading, error }) {
               </Typography.Text>
             </Typography.Text>
           </Space>
-          <EChart option={option} height={410} />
+          <EChart option={option} height={height} />
         </>
       ) : <Empty description="暂无分时数据，请先补数或稍后再试" />}
     </>
   );
-}
-
-export function crosshairTradeDate(crosshair) {
-  const bar = crosshair?.kLineData;
-  if (bar?.date) return bar.date;
-  return bar?.datetime ? String(bar.datetime).slice(0, 10) : null;
 }
 
 function FundFlowChart({ payload }) {
@@ -190,7 +190,17 @@ export function FinancialPanel({ payload }) {
         <Descriptions.Item label="股票">{profile.name} {profile.symbol}</Descriptions.Item>
         <Descriptions.Item label="交易所">{profile.exchange || "-"}</Descriptions.Item>
         <Descriptions.Item label="板块">{profile.board || "-"}</Descriptions.Item>
-        <Descriptions.Item label="上市日期">{profile.list_date || "-"}</Descriptions.Item>
+        <Descriptions.Item label="上市日期">
+          {profile.list_date || "-"}
+          {profile.bazi?.text ? (
+            <Tag color="purple" style={{ marginLeft: 8 }} title={`农历 ${profile.list_lunar || "-"}（上市日 09:00 巳时）`}>
+              {profile.bazi.text}
+            </Tag>
+          ) : null}
+          {profile.list_lunar ? (
+            <Typography.Text type="secondary" style={{ marginLeft: 8 }}>{profile.list_lunar}</Typography.Text>
+          ) : null}
+        </Descriptions.Item>
       </Descriptions>
       {warnings.length ? (
         <Alert
@@ -311,13 +321,67 @@ export default function StockDetailPage() {
   const [adjust, setAdjust] = useState("qfq");
   const [dateRange, setDateRange] = useState([null, null]);
   const [indicators, setIndicators] = useState({
-    ma: true, boll: false, volume: true, macd: true, kdj: true, rsi: false,
+    ma: true, boll: false, volume: true, macd: true, kdj: true, rsi: false, turnover: false,
   });
   const [socialPosts, setSocialPosts] = useState([]);
+  const [socialTopics, setSocialTopics] = useState([]);
+  const [socialSignal, setSocialSignal] = useState(null);
+  const [socialSort, setSocialSort] = useState("hot");
+  const [postComments, setPostComments] = useState({});
+  const commentsRequested = useRef(new Set());
+  const [lhbOpen, setLhbOpen] = useState(false);
+  const [focus, setFocus] = useState(false);
+  const [focusViewportHeight, setFocusViewportHeight] = useState(
+    () => (typeof window === "undefined" ? 800 : window.innerHeight),
+  );
+  const focusRootRef = useRef(null);
+
+  const exitFocus = useCallback(() => {
+    setFocus(false);
+    if (!document.fullscreenElement) return;
+    document.exitFullscreen?.()?.catch?.(() => {});
+  }, []);
+
+  const enterFocus = useCallback(() => {
+    setFocus(true);
+    // 全屏根元素用 documentElement：画图菜单等 antd 弹层挂在 body 上，
+    // 若把页面容器设为全屏元素，弹层不在全屏子树里会不可见，画图工具因此无法选取。
+    const element = document.documentElement;
+    if (!element?.requestFullscreen) return;
+    try {
+      element.requestFullscreen()?.catch?.(() => {});
+    } catch { /* 浏览器拒绝全屏时仍按固定定位铺满视口 */ }
+  }, []);
+
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      if (!document.fullscreenElement) setFocus(false);
+    };
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    return () => document.removeEventListener("fullscreenchange", handleFullscreenChange);
+  }, []);
+
+  useEffect(() => {
+    if (!focus) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const handleResize = () => setFocusViewportHeight(window.innerHeight);
+    const handleKey = (event) => {
+      if (event.key === "Escape") exitFocus();
+    };
+    handleResize();
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [focus, exitFocus]);
 
   useEffect(() => {
     let cancelled = false;
-    socialStockPosts(symbol, { limit: 10 })
+    socialStockPosts(symbol, { limit: 10, sort: socialSort })
       .then((payload) => {
         if (!cancelled) setSocialPosts(payload.items || []);
       })
@@ -327,7 +391,52 @@ export default function StockDetailPage() {
     return () => {
       cancelled = true;
     };
+  }, [symbol, socialSort]);
+
+  useEffect(() => {
+    let cancelled = false;
+    socialStockTopics(symbol, { limit: 20 })
+      .then((payload) => {
+        if (!cancelled) setSocialTopics(payload.items || []);
+      })
+      .catch(() => {
+        if (!cancelled) setSocialTopics([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [symbol]);
+
+  useEffect(() => {
+    let cancelled = false;
+    socialStockSignal(symbol, { days: 30 })
+      .then((payload) => {
+        if (!cancelled) setSocialSignal(payload.latest || null);
+      })
+      .catch(() => {
+        if (!cancelled) setSocialSignal(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [symbol]);
+
+  const loadPostComments = useCallback(
+    (row) => {
+      const key = `${row.platform}:${row.post_id}`;
+      if (commentsRequested.current.has(key)) return;
+      commentsRequested.current.add(key);
+      setPostComments((value) => ({ ...value, [key]: { loading: true, items: [] } }));
+      socialPostComments(symbol, row.post_id, { platform: row.platform, limit: 20 })
+        .then((payload) => {
+          setPostComments((value) => ({ ...value, [key]: { loading: false, items: payload.items || [] } }));
+        })
+        .catch(() => {
+          setPostComments((value) => ({ ...value, [key]: { loading: false, items: [], error: true } }));
+        });
+    },
+    [symbol],
+  );
 
   const loadMembership = useCallback(async () => {
     try {
@@ -447,10 +556,15 @@ export default function StockDetailPage() {
   const quote = overview?.quote;
   const minute = isMinutePeriod(period);
   const rawPriceOnly = period === "intraday" || minute;
+  const focusIntradayHeight = Math.max(360, focusViewportHeight - 260);
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Card loading={loading && !overview}>
+    <>
+      <div
+        ref={focusRootRef}
+        className={focus ? "page-stack stock-focus" : "page-stack"}
+      >
+      <Card className="hide-in-focus" loading={loading && !overview}>
         <Space wrap align="center" size={16} style={{ marginBottom: 16 }}>
           <StockSearch onSelect={(hit) => navigate(`/stocks/${encodeURIComponent(hit.symbol)}`)} />
           <Typography.Title level={3} style={{ margin: 0 }}>
@@ -458,6 +572,7 @@ export default function StockDetailPage() {
           </Typography.Title>
           {profile.board ? <Tag color="blue">{profile.board}</Tag> : null}
           <Tag>历史研究数据</Tag>
+          <Button onClick={() => setLhbOpen(true)}>龙虎榜</Button>
         </Space>
         {quote ? (
           <div className="stat-grid">
@@ -472,7 +587,7 @@ export default function StockDetailPage() {
         ) : <Empty description="暂无日线行情" />}
       </Card>
 
-      <Card title="加入自选" size="small">
+      <Card title="加入自选" size="small" className="hide-in-focus">
         <Space wrap>
           {groups.map((group) => (
             <Checkbox key={group.group_id} checked={group.added} onChange={(event) => toggle(group, event.target.checked)}>
@@ -482,7 +597,38 @@ export default function StockDetailPage() {
         </Space>
       </Card>
 
-      <Card title="行情图表">
+      <div className="focus-only stock-focus-bar">
+        <Space wrap size={12} align="center">
+          <Tag color="blue">专注模式</Tag>
+          <Typography.Text strong>
+            {profile.name || symbol} {profile.symbol || symbol}
+          </Typography.Text>
+          {quote ? (
+            <>
+              <Typography.Text>
+                最新 {num(quote.close)}{" "}
+                <Typography.Text style={{ color: color(quote.pct_change) }}>
+                  {signed(quote.pct_change)}%
+                </Typography.Text>
+              </Typography.Text>
+              <Typography.Text type="secondary">{quote.trade_date}</Typography.Text>
+            </>
+          ) : null}
+        </Space>
+        <Button size="small" icon={<FullscreenExitOutlined />} onClick={exitFocus}>
+          退出专注（Esc）
+        </Button>
+      </div>
+
+      <Card
+        title="行情图表"
+        className="stock-chart-card"
+        extra={focus ? null : (
+          <Button icon={<FullscreenOutlined />} onClick={enterFocus}>
+            专注模式
+          </Button>
+        )}
+      >
         <Space wrap style={{ marginBottom: 12 }}>
           <Segmented
             value={minute ? "" : period}
@@ -526,8 +672,8 @@ export default function StockDetailPage() {
             onChange={(dates) => setDateRange(dates ? dates.map((day) => day.format("YYYY-MM-DD")) : [null, null])}
           />
           {[
-            ["ma", "MA"], ["boll", "BOLL"], ["volume", "VOL"],
-            ["macd", "MACD"], ["kdj", "KDJ"], ["rsi", "RSI"],
+            ["ma", "MA"], ["boll", "BOLL"], ["volume", "成交额"],
+            ["macd", "MACD"], ["kdj", "KDJ"], ["rsi", "RSI"], ["turnover", "换手率"],
           ].map(([key, label]) => (
             <Checkbox
               key={key} checked={indicators[key]} disabled={period === "intraday"}
@@ -539,7 +685,10 @@ export default function StockDetailPage() {
           </Typography.Text>
         </Space>
         {period === "intraday" ? (
-          <IntradayChart payload={intraday} loading={loading} error={intradayError} />
+          <IntradayChart
+            payload={intraday} loading={loading} error={intradayError}
+            height={focus ? focusIntradayHeight : 410}
+          />
         ) : (
           <StockKLineChart
             symbol={symbol} period={period} adjust={adjust} indicators={indicators}
@@ -547,29 +696,105 @@ export default function StockDetailPage() {
             onCrosshairChange={handleChipCrosshair}
             chipDistribution={chips}
             chipLoading={chipLoading}
+            enableDrawing
+            fillHeight={focus}
           />
         )}
       </Card>
-      <Card title="主力资金流" loading={loading && !fundFlow}><FundFlowChart payload={fundFlow} /></Card>
-      <Card title="公司资料、板块归属与财报" loading={loading && !f10}><FinancialPanel payload={f10} /></Card>
-      <Card title="社区讨论" size="small">
-        {socialPosts.length === 0 ? (
-          <Empty description="暂无社区讨论（或社区采集未启用）" />
-        ) : (
-          <Table
-            rowKey="post_id"
-            size="small"
-            pagination={false}
-            dataSource={socialPosts}
-            columns={[
-              { title: "时间", dataIndex: "published_at", width: 160, render: (v) => (v ? String(v).slice(0, 16).replace("T", " ") : "-") },
-              { title: "标题", dataIndex: "title", render: (v, row) => <a href={row.url} target="_blank" rel="noreferrer">{v || "(无标题)"}</a> },
-              { title: "来源", dataIndex: "platform", width: 100, render: (v) => <Tag>{v === "taoguba" ? "淘股吧" : "同花顺"}</Tag> },
-              { title: "阅读", dataIndex: "view_count", width: 90, render: (v) => v ?? "-" },
-            ]}
-          />
-        )}
+      <Card className="hide-in-focus" title="主力资金流" loading={loading && !fundFlow}><FundFlowChart payload={fundFlow} /></Card>
+      <Card className="hide-in-focus" title="公司资料、板块归属与财报" loading={loading && !f10}><FinancialPanel payload={f10} /></Card>
+      <Card
+        className="hide-in-focus"
+        title={socialSort === "hot" ? "社区热议 · 高人气讨论" : "社区讨论 · 最新"}
+        size="small"
+        extra={
+          <Space>
+            {socialSignal ? (
+              <Space size={4}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  热度 {Number(socialSignal.heat).toFixed(1)}
+                  {socialSignal.heat_change !== null && socialSignal.heat_change !== undefined
+                    ? `（${socialSignal.heat_change >= 0 ? "+" : ""}${(socialSignal.heat_change * 100).toFixed(0)}%）`
+                    : ""}
+                </Typography.Text>
+                {socialSignal.surge ? <Tag color="volcano">热度异动</Tag> : null}
+              </Space>
+            ) : null}
+            <Segmented
+              size="small"
+              value={socialSort}
+              onChange={setSocialSort}
+              options={[{ label: "人气", value: "hot" }, { label: "最新", value: "recent" }]}
+            />
+          </Space>
+        }
+      >
+        <SocialPostList
+          posts={socialPosts}
+          comments={postComments}
+          loadComments={loadPostComments}
+          emptyText="暂无社区讨论（或社区采集未启用）"
+        />
       </Card>
-    </Space>
+      {socialTopics.length > 0 && (
+        <Card title="热门话题" size="small" className="hide-in-focus">
+          <Space direction="vertical" size={6} style={{ width: "100%" }}>
+            {socialTopics.map((topic, index) => {
+              if (topic.topic_type === "sentiment") {
+                const bull = topic.extra?.bull_strength;
+                return (
+                  <Typography.Text key={`sentiment-${index}`}>
+                    <Tag color="blue">情绪</Tag>
+                    看多强度 {bull === null || bull === undefined ? "-" : `${Math.round(Number(bull) * 100)}%`}
+                    {topic.extra?.rank_delta !== undefined && topic.extra?.rank_delta !== null
+                      ? `，排名变化 ${topic.extra.rank_delta}`
+                      : ""}
+                  </Typography.Text>
+                );
+              }
+              if (topic.topic_type === "vote") {
+                const options = topic.extra?.options || [];
+                return (
+                  <div key={`vote-${index}`}>
+                    <Tag color="orange">投票</Tag>
+                    <Typography.Text strong>{topic.title}</Typography.Text>
+                    <Typography.Text type="secondary" style={{ marginLeft: 8 }}>
+                      {topic.talk_num ?? 0} 票
+                    </Typography.Text>
+                    <div style={{ marginLeft: 56 }}>
+                      {options.map((option, optIndex) => (
+                        <Tag key={optIndex}>
+                          {option.content} · {option.votes ?? 0}
+                        </Tag>
+                      ))}
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div key={`scene-${index}`}>
+                  <Tag color="green">相关社区</Tag>
+                  <a href={topic.jump_url || "#"} target="_blank" rel="noreferrer">{topic.title}</a>
+                  <Typography.Text type="secondary" style={{ marginLeft: 8 }}>
+                    {topic.talk_num ?? 0} 条讨论
+                  </Typography.Text>
+                </div>
+              );
+            })}
+          </Space>
+        </Card>
+      )}
+      </div>
+      <Modal
+        title={`${profile.name || symbol} ${symbol} · 龙虎榜历史上榜`}
+        open={lhbOpen}
+        onCancel={() => setLhbOpen(false)}
+        footer={null}
+        width={1000}
+        destroyOnHidden
+      >
+        <StockLhbBoard symbol={symbol} name={profile.name || symbol} compact />
+      </Modal>
+    </>
   );
 }

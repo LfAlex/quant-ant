@@ -1,0 +1,10 @@
+{
+  "status_code": 0,
+  "status_msg": "ok",
+  "data": {
+    "post": {
+      "post_id": 900001,
+      "content": "<p>今天说说<span data-hx-tag=\"stock\" data-code=\"600519\" data-name=\"贵州茅台\">贵州茅台</span>和<span data-hx-tag=\"stock\" data-code=\"688101\" data-name=\"三达膜\">三达膜</span>。</p><p>正文第二段 $华东重机(002685)$ 也标一下。</p><img src=\"//example.com/a.png\"/>"
+    }
+  }
+}

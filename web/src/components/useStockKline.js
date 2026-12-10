@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errorText } from "../api.js";
+import { DEFAULT_MA_WINDOWS, maWindowsParam } from "../maWindows.js";
 
 export const MINUTE_PERIODS = ["1", "5", "10", "15", "30", "60"];
 
@@ -37,15 +38,18 @@ export function reduceKlineMessage(state, message) {
   return { ...state, ...result, lastSeq: seq };
 }
 
-function socketUrl(symbol, period, adjust) {
+function socketUrl(symbol, period, adjust, ma) {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const query = new URLSearchParams({ view: "kline", period, adjust });
+  const query = new URLSearchParams({ view: "kline", period, adjust, ma });
   return `${protocol}//${window.location.host}/ws/stocks/${encodeURIComponent(symbol)}/bars?${query}`;
 }
 
-export default function useStockKline({ symbol, period, adjust, start, end, realtime = true }) {
+export default function useStockKline({
+  symbol, period, adjust, start, end, realtime = true, maWindows = DEFAULT_MA_WINDOWS,
+}) {
   const minute = isMinutePeriod(period);
   const requestAdjust = minute ? "raw" : adjust;
+  const ma = maWindowsParam(maWindows);
   const realtimeEnabled = realtime && !minute && period !== "intraday";
   const [payload, setPayload] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -63,7 +67,7 @@ export default function useStockKline({ symbol, period, adjust, start, end, real
     setError(null);
     try {
       const result = await api.get(`/api/stocks/${encodeURIComponent(symbol)}/kline`, {
-        period, adjust: requestAdjust, start, end, limit: 500,
+        period, adjust: requestAdjust, start, end, limit: 500, ma,
       });
       if (requestId !== requestRef.current) return;
       payloadRef.current = result;
@@ -75,7 +79,7 @@ export default function useStockKline({ symbol, period, adjust, start, end, real
     } finally {
       if (requestId === requestRef.current) setLoading(false);
     }
-  }, [symbol, period, requestAdjust, start, end]);
+  }, [symbol, period, requestAdjust, start, end, ma]);
   reloadRef.current = load;
 
   useEffect(() => {
@@ -95,7 +99,7 @@ export default function useStockKline({ symbol, period, adjust, start, end, real
     const connect = () => {
       if (disposed) return;
       setRealtimeStatus("connecting");
-      socket = new WebSocket(socketUrl(symbol, period, requestAdjust));
+      socket = new WebSocket(socketUrl(symbol, period, requestAdjust, ma));
       socket.onopen = () => { lastSeq = 0; };
       socket.onmessage = (event) => {
         if (disposed) return;
@@ -144,7 +148,7 @@ export default function useStockKline({ symbol, period, adjust, start, end, real
       if (retry) window.clearTimeout(retry);
       socket?.close();
     };
-  }, [symbol, period, requestAdjust, realtimeEnabled]);
+  }, [symbol, period, requestAdjust, realtimeEnabled, ma]);
 
   return { payload, loading, error, realtimeStatus, loadVersion, increment, reload: load };
 }

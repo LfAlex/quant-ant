@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, date, datetime
@@ -18,9 +19,16 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, WebS
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.websockets import WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from quant.agent.loop import Agent, AgentClosed, AgentNotFound
+from quant.api.auth import (
+    SESSION_COOKIE,
+    AuthStore,
+    PgAuthStore,
+    session_digest,
+)
 from quant.api.repository import (
     Conflict,
     NotFound,
@@ -30,6 +38,14 @@ from quant.api.repository import (
 )
 from quant.api.schemas import (
     AgentChatRequest,
+    AlertItem,
+    AlertListResponse,
+    AlertReadResponse,
+    AlertRuleItem,
+    AlertRulesRunResponse,
+    AlertRuleUpdate,
+    AlertSubscriptionsResponse,
+    AlertSubscriptionUpdate,
     BacktestBatchCreateRequest,
     BacktestDefinitionCreateRequest,
     BacktestReportResponse,
@@ -40,6 +56,8 @@ from quant.api.schemas import (
     CloneRequest,
     ConfirmResponse,
     CorrectionsResponse,
+    DailyBriefResponse,
+    DataQualityResponse,
     DecisionHistoryItem,
     DecisionReportResponse,
     ErrorResponse,
@@ -53,6 +71,8 @@ from quant.api.schemas import (
     FactorUpdateRequest,
     HealthResponse,
     HitTrackingResponse,
+    KlineDrawingsRequest,
+    KlineDrawingsResponse,
     KlineTrainingActionRequest,
     KlineTrainingBarPage,
     KlineTrainingCareerResponse,
@@ -66,11 +86,16 @@ from quant.api.schemas import (
     LineageReplayResponse,
     LineageResponse,
     MarketOverviewResponse,
+    MarketVolumeResponse,
     NewsListResponse,
     NotifyChannelInfo,
     NotifyChannelsResponse,
     NotifyTestRequest,
     NotifyTestResponse,
+    PaperPortfolioDetail,
+    PaperPortfolioSummary,
+    PaperRebuildResponse,
+    PaperTradeItem,
     PipelineRunDetail,
     PipelineRunStarted,
     PipelineRunStartRequest,
@@ -81,6 +106,10 @@ from quant.api.schemas import (
     SentimentReviewResponse,
     SignalsResponse,
     StrategyDetail,
+    StrategyHealthEvaluateResponse,
+    StrategyHealthItem,
+    StrategyLibraryResponse,
+    StrategyParamSpec,
     StrategyStatusRequest,
     StrategySummary,
     SymbolSearchHit,
@@ -98,6 +127,7 @@ from quant.api.schemas import (
     TcaSummaryResponse,
     TopTradersReviewResponse,
     VolumeReviewResponse,
+    WalkForwardRun,
     WatchlistAddRequest,
     WatchlistAddResponse,
     WatchlistGroupDeleteRequest,
@@ -108,6 +138,8 @@ from quant.api.schemas import (
 )
 from quant.data.boards import STEPS as BOARD_STEPS
 from quant.data.calendar import latest_trade_date as calendar_latest_trade_date
+from quant.data.ingestion.base import install_network_timeouts
+from quant.factor.indicators import parse_ma_windows
 from quant.intraday.confirm import RealtimeSource, build_realtime_source
 from quant.intraday.stream import RealtimeHub
 from quant.kline_training import TrainingPeriod
@@ -128,9 +160,13 @@ from quant.strategy.store import VALID_STATUSES
 from quant.tasks.boards import execute_board_refresh, normalize_board_params
 from quant.tasks.definitions import PERIODIC_SCHEDULES, TaskDefinitionService
 from quant.tasks.dispatcher import TaskDispatcher
+from quant.tasks.index_refresh import execute_index_refresh, normalize_index_params
 from quant.tasks.ingest import execute_daily_ingest, normalize_ingest_params
 from quant.tasks.replay import execute_replay_ingest, normalize_replay_params
 from quant.tasks.service import TaskConflict, TaskNotFound, TaskService
+from quant.tasks.social_ingest import execute_social_ingest, normalize_social_params
+from quant.tasks.social_watch import execute_social_watch, normalize_social_watch_params
+from quant.tasks.walk_forward import execute_walk_forward, normalize_walk_forward_params
 from quant.tca import PERIODS, TCA_SOURCES, TcaError
 
 API_HOST = "127.0.0.1"
@@ -138,6 +174,13 @@ DEFAULT_STATIC_DIR = Path("web/dist")
 logger = logging.getLogger(__name__)
 
 _ConfigBody = Annotated[dict[str, Any], Body(description="完整策略配置 JSON")]
+
+
+def _parse_ma_query(value: str | None) -> tuple[int, ...] | None:
+    try:
+        return parse_ma_windows(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _repository_data_dir(repository: Any) -> Any:
@@ -171,9 +214,17 @@ def create_app(
     agent: Agent | None = None,
     realtime_source: RealtimeSource | None = None,
     realtime_hub: RealtimeHub | None = None,
+    auth_required: bool | None = None,
+    auth_store: AuthStore | None = None,
 ) -> FastAPI:
     """构造应用；测试注入 FakeRepository，生产默认 PgRepository。"""
     repository = repo if repo is not None else PgRepository(data_dir=data_dir)
+    if auth_required is None:
+        # 默认构造（repo=None）即生产；测试一律显式注入仓储，自动关闭鉴权。
+        disabled = os.environ.get("QUANT_AUTH_DISABLED", "").strip().lower()
+        auth_required = repo is None and disabled not in {"1", "true", "yes"}
+    if auth_required and auth_store is None:
+        auth_store = PgAuthStore()
     task_service = _repository_task_service(repository)
     cache_root = Path(_repository_data_dir(repository) or data_dir or "data") / "llm_cache"
     explainer_instance = explainer or Explainer(cache_dir=cache_root)
@@ -199,13 +250,22 @@ def create_app(
         definition_service = TaskDefinitionService(task_service, connect_fn=connect_fn)
 
         def run_backtest_task(task: dict[str, Any]) -> None:
-            request = BacktestRunRequest.model_validate(task["params"])
+            params = dict(task["params"])
+            owner = params.pop("owner", None)
+            request = BacktestRunRequest.model_validate(params)
             overrides = request.model_dump(exclude={"strategy_id"}, exclude_none=True)
             overrides.pop("confirm", None)
-            cast(Any, repository).submit_backtest(
+            # 定义里存的是创建时的版本 id；执行时解析到当前 active 版本，
+            # 避免策略更新后定时回测一直跑旧版本。
+            strategy_id = cast(Any, repository).resolve_strategy_version(
                 request.strategy_id,
+                owner,
+            )
+            cast(Any, repository).submit_backtest(
+                strategy_id,
                 overrides,
                 existing_task_id=int(task["task_id"]),
+                owner_id=owner,
             )
 
         def run_pipeline_task(task: dict[str, Any]) -> None:
@@ -251,12 +311,38 @@ def create_app(
                     connect_fn=connect_fn,
                     params=task["params"],
                 ),
+                "index_refresh": lambda task: execute_index_refresh(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    data_dir=Path(_repository_data_dir(repository) or data_dir or "data"),
+                    params=task["params"],
+                ),
+                "social_ingest": lambda task: execute_social_ingest(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    params=task["params"],
+                ),
+                "social_watch": lambda task: execute_social_watch(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    params=task["params"],
+                ),
+                "walk_forward": lambda task: execute_walk_forward(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    data_dir=Path(_repository_data_dir(repository) or data_dir or "data"),
+                    params=task["params"],
+                ),
             },
             definition_service=definition_service,
         )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        install_network_timeouts()
         if callable(getattr(type(repository), "recover_interrupted_backtests", None)):
             try:
                 recovered = cast(Any, repository).recover_interrupted_backtests()
@@ -296,6 +382,8 @@ def create_app(
     )
 
     _register_error_handlers(app)
+    app.state.auth_store = auth_store
+    app.state.auth_required = bool(auth_required)
     _register_routes(
         app,
         repository,
@@ -308,12 +396,78 @@ def create_app(
         dispatcher,
         definition_service=definition_service,
         queue_pipeline_requests=run_service is None,
+        auth_required=bool(auth_required),
+        auth_store=auth_store,
     )
+    from quant.api.routers.admin import router as admin_router
+    from quant.api.routers.auth import router as auth_router
+    from quant.api.routers.llm_review import router as llm_review_router
+    from quant.api.routers.research import router as research_router
     from quant.api.routers.social import router as social_router
 
+    app.include_router(auth_router, prefix="/api")
+    app.include_router(admin_router)
     app.include_router(social_router)
+    app.include_router(research_router)
+    app.include_router(llm_review_router)
+    _register_auth_middleware(app, auth_store, bool(auth_required))
     _mount_frontend(app, static_dir)
     return app
+
+
+AUTH_EXEMPT_PATHS = frozenset(
+    {
+        "/healthz",
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/auth/status",
+        "/api/auth/bootstrap",
+    }
+)
+# 菜单与 API 前缀的对应关系：默认角色没有任务管理菜单，请求也要一并拒绝。
+MENU_API_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("/api/tasks", "tasks.tasks"),
+    ("/api/task-definitions", "tasks.workbench"),
+    ("/api/data/quality", "tasks.data-quality"),
+    ("/api/alerts", "tasks.alerts"),
+)
+
+
+def _register_auth_middleware(
+    app: FastAPI,
+    store: AuthStore | None,
+    required: bool,
+) -> None:
+    if not required or store is None:
+        return
+
+    @app.middleware("http")
+    async def auth_gate(request: Request, call_next: Any) -> Response:
+        path = request.url.path
+        if path in AUTH_EXEMPT_PATHS or not path.startswith("/api/"):
+            return await call_next(request)
+        token = request.cookies.get(SESSION_COOKIE)
+        user = await run_in_threadpool(store.session_user, session_digest(token)) if token else None
+        if user is None:
+            return JSONResponse(status_code=401, content={"detail": "未登录或会话已过期"})
+        request.state.user = user
+        if user.get("must_change_password") and not path.startswith("/api/auth/"):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "请先修改初始密码"},
+            )
+        if not user.get("is_super"):
+            for prefix, code in MENU_API_PREFIXES:
+                if path.startswith(prefix):
+                    codes = await run_in_threadpool(
+                        store.menu_codes,
+                        int(user["user_id"]),
+                        False,
+                    )
+                    if code not in codes:
+                        return JSONResponse(status_code=403, content={"detail": "无此菜单权限"})
+                    break
+        return await call_next(request)
 
 
 def _register_error_handlers(app: FastAPI) -> None:
@@ -370,6 +524,8 @@ def _register_routes(
     dispatcher: TaskDispatcher | None = None,
     definition_service: TaskDefinitionService | None = None,
     queue_pipeline_requests: bool = True,
+    auth_required: bool = False,
+    auth_store: AuthStore | None = None,
 ) -> None:
     def _tasks() -> TaskService:
         if task_service is None:
@@ -387,6 +543,20 @@ def _register_routes(
         from quant.core.config import get_settings
 
         return build_router(get_settings())
+
+    def _owner(request: Request) -> int | None:
+        """数据归属过滤：未登录/超管/系统返回 None（不过滤），普通用户返回 user_id。"""
+        user = getattr(request.state, "user", None)
+        if not user or user.get("is_super"):
+            return None
+        return int(user["user_id"])
+
+    def _personal_key(request: Request) -> str:
+        """个人账户键（K 线训练等）：始终用当前用户，超管也不例外。"""
+        user = getattr(request.state, "user", None)
+        if not user or int(user.get("user_id") or 0) == 0:
+            return "local"
+        return str(int(user["user_id"]))
 
     @app.get("/api/notify/channels", response_model=NotifyChannelsResponse)
     def get_notify_channels() -> NotifyChannelsResponse:
@@ -434,10 +604,11 @@ def _register_routes(
 
     @app.get("/api/signals", response_model=SignalsResponse)
     def get_signals(
+        request: Request,
         strategy_id: Annotated[int | None, Query(gt=0)] = None,
         trade_date: Annotated[date | None, Query(alias="date")] = None,
     ) -> SignalsResponse:
-        return SignalsResponse(**repo.signals(strategy_id, trade_date))
+        return SignalsResponse(**repo.signals(strategy_id, trade_date, owner_id=_owner(request)))
 
     @app.get("/api/signals/hit-tracking", response_model=HitTrackingResponse)
     def get_hit_tracking(
@@ -508,10 +679,15 @@ def _register_routes(
 
     @app.get("/api/backtest/runs", response_model=BacktestRunsResponse)
     def get_backtest_runs(
+        request: Request,
         strategy_id: Annotated[int | None, Query(gt=0)] = None,
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
     ) -> BacktestRunsResponse:
-        runs = repo.list_backtest_runs(strategy_id=strategy_id, limit=limit)
+        runs = repo.list_backtest_runs(
+            strategy_id=strategy_id,
+            limit=limit,
+            owner_id=_owner(request),
+        )
         return BacktestRunsResponse(runs=[BacktestRunSummary(**item) for item in runs])
 
     @app.post(
@@ -520,9 +696,13 @@ def _register_routes(
         response_model_exclude_none=True,
         status_code=202,
     )
-    def submit_backtest(payload: BacktestRunRequest) -> BacktestSubmitResponse:
+    def submit_backtest(request: Request, payload: BacktestRunRequest) -> BacktestSubmitResponse:
         if task_service is not None:
-            task, _ = _create_task("strategy_backtest", payload.model_dump(exclude_none=True))
+            task_owner = getattr(request.state, "user", None) or {}
+            task_params = payload.model_dump(exclude_none=True)
+            if task_owner and not task_owner.get("is_super"):
+                task_params["owner"] = int(task_owner["user_id"])
+            task, _ = _create_task("strategy_backtest", task_params)
             return BacktestSubmitResponse(status=task["status"], task_id=task["task_id"])
         # 无任务表的测试/兼容仓储保留原直接提交行为；生产环境统一走队列。
         overrides = payload.model_dump(exclude={"strategy_id"}, exclude_none=True)
@@ -531,7 +711,11 @@ def _register_routes(
         if not overrides.get("confirm"):
             overrides.pop("confirm", None)
         try:
-            result = repo.submit_backtest(payload.strategy_id, overrides)
+            result = repo.submit_backtest(
+                payload.strategy_id,
+                overrides,
+                owner_id=_owner(request),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return BacktestSubmitResponse(**result)
@@ -540,15 +724,29 @@ def _register_routes(
         "/api/backtest/{run_id}/report",
         response_model=BacktestReportResponse,
     )
-    def get_backtest_report(run_id: int) -> BacktestReportResponse:
-        return BacktestReportResponse(**repo.backtest_report(run_id))
+    def get_backtest_report(request: Request, run_id: int) -> BacktestReportResponse:
+        return BacktestReportResponse(**repo.backtest_report(run_id, owner_id=_owner(request)))
 
     @app.get("/api/strategies", response_model=list[StrategySummary])
     def get_strategies(
+        request: Request,
         status: Annotated[str | None, Query()] = None,
     ) -> list[StrategySummary]:
         _check_status(status)
-        return [StrategySummary(**item) for item in repo.list_strategies(status)]
+        return [
+            StrategySummary(**item)
+            for item in repo.list_strategies(status, owner_id=_owner(request))
+        ]
+
+    @app.get("/api/strategy-library", response_model=StrategyLibraryResponse)
+    def get_strategy_library() -> StrategyLibraryResponse:
+        return StrategyLibraryResponse(**repo.strategy_library())
+
+    @app.get("/api/strategy/params", response_model=list[StrategyParamSpec])
+    def get_strategy_params() -> list[StrategyParamSpec]:
+        from quant.strategy.params import param_specs
+
+        return [StrategyParamSpec(**item) for item in param_specs()]
 
     @app.post(
         "/api/strategies",
@@ -557,16 +755,21 @@ def _register_routes(
         responses={422: {"model": ErrorResponse}},
     )
     def create_strategy(
+        request: Request,
         payload: _ConfigBody,
         status: Annotated[str, Query()] = "draft",
     ) -> SavedStrategyResponse:
         _check_status(status)
-        _validate_config(payload)
-        return SavedStrategyResponse(**repo.create_strategy(payload, status=status))
+        _validate_config(payload, _known_factor_names(repo))
+        user = getattr(request.state, "user", None) or {}
+        owner_id = int(user["user_id"]) if user else None
+        return SavedStrategyResponse(
+            **repo.create_strategy(payload, status=status, owner_id=owner_id)
+        )
 
     @app.get("/api/strategies/{strategy_id}", response_model=StrategyDetail)
-    def get_strategy(strategy_id: int) -> StrategyDetail:
-        return StrategyDetail(**repo.get_strategy(strategy_id))
+    def get_strategy(request: Request, strategy_id: int) -> StrategyDetail:
+        return StrategyDetail(**repo.get_strategy(strategy_id, owner_id=_owner(request)))
 
     @app.post(
         "/api/strategies/{strategy_id}/save",
@@ -574,34 +777,49 @@ def _register_routes(
         responses={422: {"model": ErrorResponse}},
     )
     def save_strategy(
+        request: Request,
         strategy_id: int,
         payload: _ConfigBody,
         status: Annotated[str | None, Query()] = None,
     ) -> StrategyDetail:
         _check_status(status)
-        _validate_config(payload)
-        return StrategyDetail(**repo.save_strategy(strategy_id, payload, status=status))
+        _validate_config(payload, _known_factor_names(repo))
+        return StrategyDetail(
+            **repo.save_strategy(strategy_id, payload, status=status, owner_id=_owner(request))
+        )
 
     @app.post(
         "/api/strategies/{strategy_id}/clone",
         response_model=SavedStrategyResponse,
         status_code=201,
     )
-    def clone_strategy(strategy_id: int, payload: CloneRequest) -> SavedStrategyResponse:
+    def clone_strategy(
+        request: Request,
+        strategy_id: int,
+        payload: CloneRequest,
+    ) -> SavedStrategyResponse:
         _check_status(payload.status)
-        cloned = repo.clone_strategy(strategy_id, payload.name, status=payload.status)
+        cloned = repo.clone_strategy(
+            strategy_id,
+            payload.name,
+            status=payload.status,
+            owner_id=_owner(request),
+        )
         return SavedStrategyResponse(**cloned)
 
     @app.patch("/api/strategies/{strategy_id}/status", response_model=StrategyDetail)
     def update_strategy_status(
+        request: Request,
         strategy_id: int,
         payload: StrategyStatusRequest,
     ) -> StrategyDetail:
-        return StrategyDetail(**repo.update_strategy_status(strategy_id, payload.status))
+        return StrategyDetail(
+            **repo.update_strategy_status(strategy_id, payload.status, owner_id=_owner(request))
+        )
 
     @app.delete("/api/strategies/{strategy_id}", status_code=204, response_class=Response)
-    def delete_strategy(strategy_id: int) -> Response:
-        repo.delete_strategy(strategy_id)
+    def delete_strategy(request: Request, strategy_id: int) -> Response:
+        repo.delete_strategy(strategy_id, owner_id=_owner(request))
         return Response(status_code=204)
 
     @app.get("/api/calendar/latest-trade-date")
@@ -618,6 +836,11 @@ def _register_routes(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         finally:
             conn.close()
+        return {"trade_date": day.isoformat()}
+
+    @app.get("/api/calendar/latest-data-date")
+    def get_calendar_latest_data_date() -> dict[str, str]:
+        day = cast(Any, repo).latest_data_trade_date()
         return {"trade_date": day.isoformat()}
 
     @app.get("/api/replay/latest-trade-date")
@@ -655,6 +878,13 @@ def _register_routes(
     )
     def get_sentiment_review(trade_date: date) -> SentimentReviewResponse:
         return SentimentReviewResponse(**repo.sentiment_review(trade_date))
+
+    @app.get("/api/market/volume", response_model=MarketVolumeResponse)
+    def get_market_volume(
+        start: Annotated[date, Query()],
+        end: Annotated[date, Query()],
+    ) -> MarketVolumeResponse:
+        return MarketVolumeResponse(**repo.market_volume(start, end))
 
     @app.get("/api/market/{trade_date}", response_model=MarketOverviewResponse)
     def get_market_overview(trade_date: date) -> MarketOverviewResponse:
@@ -801,6 +1031,26 @@ def _register_routes(
             normalized = normalize_board_params(params)
             name = f"板块归属刷新（{normalized['snap_date']}）"
             progress_total = len(BOARD_STEPS)
+        elif template == "index_refresh":
+            normalized = normalize_index_params(params)
+            name = f"大盘指数刷新（{normalized['trade_date']}）"
+            progress_total = len(normalized["codes"])
+        elif template == "social_ingest":
+            normalized = normalize_social_params(params)
+            name = f"社区舆情采集（{normalized['trade_date']}）"
+            progress_total = max(1, len(normalized["symbols"]))
+        elif template == "social_watch":
+            normalized = normalize_social_watch_params(params)
+            name = f"博主发言监听（{normalized['trade_date']}）"
+            progress_total = len(normalized["author_ids"]) or None
+        elif template == "walk_forward":
+            normalized = normalize_walk_forward_params(params)
+            if normalized["strategy_id"] is not None:
+                name = f"策略 {normalized['strategy_id']} walk-forward 复验"
+                progress_total = 1
+            else:
+                name = "全部启用策略 walk-forward 复验"
+                progress_total = None
         else:
             raise ValueError(f"未知任务模板 {template!r}")
         return normalized, name, progress_total
@@ -897,7 +1147,7 @@ def _register_routes(
     ) -> TaskDefinitionBatchResponse:
         try:
             strategies = (
-                repo.list_strategies()
+                repo.list_strategies("active")
                 if request.all_strategies
                 else [{"strategy_id": request.strategy_id, "name": f"策略 {request.strategy_id}"}]
             )
@@ -1019,7 +1269,7 @@ def _register_routes(
     def create_backtest_tasks(request: BacktestBatchCreateRequest) -> TaskBatchResponse:
         try:
             strategies = (
-                repo.list_strategies()
+                repo.list_strategies("active")
                 if request.all_strategies
                 else [{"strategy_id": request.strategy_id}]
             )
@@ -1127,8 +1377,10 @@ def _register_routes(
         response_model=KlineTrainingCareerResponse,
         response_model_exclude_none=True,
     )
-    def get_kline_training_career() -> KlineTrainingCareerResponse:
-        return KlineTrainingCareerResponse(**repo.get_kline_training_career())
+    def get_kline_training_career(http_request: Request) -> KlineTrainingCareerResponse:
+        return KlineTrainingCareerResponse(
+            **repo.get_kline_training_career(owner_key=_personal_key(http_request))
+        )
 
     @app.post(
         "/api/kline-training/sessions",
@@ -1137,12 +1389,19 @@ def _register_routes(
         status_code=201,
     )
     def create_kline_training_session(
+        http_request: Request,
         request: KlineTrainingCreateRequest | None = None,
+        ma: Annotated[str | None, Query()] = None,
     ) -> KlineTrainingSessionResponse:
         period = request.period if request is not None else "day"
         total_bars = request.total_bars if request is not None else 150
         return KlineTrainingSessionResponse(
-            **repo.create_kline_training(period=period, total_bars=total_bars)
+            **repo.create_kline_training(
+                period=period,
+                total_bars=total_bars,
+                ma_windows=_parse_ma_query(ma),
+                owner_key=_personal_key(http_request),
+            )
         )
 
     @app.get(
@@ -1151,12 +1410,17 @@ def _register_routes(
         response_model_exclude_none=True,
     )
     def list_kline_training_sessions(
+        http_request: Request,
         status: Annotated[Literal["active", "finished"] | None, Query()] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
     ) -> list[KlineTrainingSessionSummary]:
         return [
             KlineTrainingSessionSummary(**item)
-            for item in repo.list_kline_training(status=status, limit=limit)
+            for item in repo.list_kline_training(
+                status=status,
+                limit=limit,
+                owner_key=_personal_key(http_request),
+            )
         ]
 
     @app.get(
@@ -1165,11 +1429,18 @@ def _register_routes(
         response_model_exclude_none=True,
     )
     def get_kline_training_session(
+        http_request: Request,
         session_id: UUID,
         period: Annotated[TrainingPeriod | None, Query()] = None,
+        ma: Annotated[str | None, Query()] = None,
     ) -> KlineTrainingSessionResponse:
         return KlineTrainingSessionResponse(
-            **repo.get_kline_training(str(session_id), period=period)
+            **repo.get_kline_training(
+                str(session_id),
+                period=period,
+                ma_windows=_parse_ma_query(ma),
+                owner_key=_personal_key(http_request),
+            )
         )
 
     @app.get(
@@ -1178,15 +1449,23 @@ def _register_routes(
         response_model_exclude_none=True,
     )
     def get_kline_training_bars(
+        http_request: Request,
         session_id: UUID,
         cursor: Annotated[int, Query(ge=-1)],
         direction: Annotated[Literal["before", "after"], Query()],
         limit: Annotated[int, Query(ge=1, le=200)] = 80,
         period: Annotated[TrainingPeriod | None, Query()] = None,
+        ma: Annotated[str | None, Query()] = None,
     ) -> KlineTrainingBarPage:
         return KlineTrainingBarPage(
             **repo.get_kline_training_bars(
-                str(session_id), cursor=cursor, direction=direction, limit=limit, period=period
+                str(session_id),
+                cursor=cursor,
+                direction=direction,
+                limit=limit,
+                period=period,
+                ma_windows=_parse_ma_query(ma),
+                owner_key=_personal_key(http_request),
             )
         )
 
@@ -1196,6 +1475,7 @@ def _register_routes(
         response_model_exclude_none=True,
     )
     def get_kline_training_chips(
+        http_request: Request,
         session_id: UUID,
         cursor: Annotated[int, Query(ge=0)],
         period: Annotated[TrainingPeriod, Query()] = "day",
@@ -1203,7 +1483,47 @@ def _register_routes(
     ) -> KlineTrainingChipDistribution:
         return KlineTrainingChipDistribution(
             **repo.get_kline_training_chips(
-                str(session_id), period=period, cursor=cursor, window=window
+                str(session_id),
+                period=period,
+                cursor=cursor,
+                window=window,
+                owner_key=_personal_key(http_request),
+            )
+        )
+
+    @app.get(
+        "/api/kline-training/sessions/{session_id}/drawings",
+        response_model=KlineDrawingsResponse,
+    )
+    def get_kline_training_drawings(
+        http_request: Request,
+        session_id: UUID,
+        period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
+    ) -> KlineDrawingsResponse:
+        return KlineDrawingsResponse(
+            drawings=repo.get_kline_training_drawings(
+                str(session_id),
+                period,
+                owner_key=_personal_key(http_request),
+            )
+        )
+
+    @app.put(
+        "/api/kline-training/sessions/{session_id}/drawings",
+        response_model=KlineDrawingsResponse,
+    )
+    def save_kline_training_drawings(
+        http_request: Request,
+        session_id: UUID,
+        request: KlineDrawingsRequest,
+        period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
+    ) -> KlineDrawingsResponse:
+        return KlineDrawingsResponse(
+            drawings=repo.save_kline_training_drawings(
+                str(session_id),
+                period,
+                [item.model_dump() for item in request.drawings],
+                owner_key=_personal_key(http_request),
             )
         )
 
@@ -1213,7 +1533,10 @@ def _register_routes(
         response_model_exclude_none=True,
     )
     def act_kline_training_session(
-        session_id: UUID, request: KlineTrainingActionRequest
+        http_request: Request,
+        session_id: UUID,
+        request: KlineTrainingActionRequest,
+        ma: Annotated[str | None, Query()] = None,
     ) -> KlineTrainingSessionResponse:
         return KlineTrainingSessionResponse(
             **repo.act_kline_training(
@@ -1222,6 +1545,8 @@ def _register_routes(
                 request.expected_revision,
                 period=request.period,
                 position=request.position,
+                ma_windows=_parse_ma_query(ma),
+                owner_key=_personal_key(http_request),
             )
         )
 
@@ -1231,10 +1556,19 @@ def _register_routes(
         response_model_exclude_none=True,
     )
     def finish_kline_training_session(
-        session_id: UUID, request: KlineTrainingFinishRequest
+        http_request: Request,
+        session_id: UUID,
+        request: KlineTrainingFinishRequest,
+        ma: Annotated[str | None, Query()] = None,
     ) -> KlineTrainingSessionResponse:
         return KlineTrainingSessionResponse(
-            **repo.finish_kline_training(str(session_id), request.expected_revision)
+            **repo.finish_kline_training(
+                str(session_id),
+                request.expected_revision,
+                period=request.period,
+                ma_windows=_parse_ma_query(ma),
+                owner_key=_personal_key(http_request),
+            )
         )
 
     # ---- 个股行情 ----
@@ -1246,8 +1580,27 @@ def _register_routes(
         view: Literal["kline", "intraday"] = "kline",
         period: Literal["day", "week", "month"] = "day",
         adjust: Literal["qfq", "hfq", "raw"] = "qfq",
+        ma: str | None = None,
     ) -> None:
+        if auth_required and auth_store is not None:
+            token = websocket.cookies.get(SESSION_COOKIE)
+            user = (
+                await run_in_threadpool(auth_store.session_user, session_digest(token))
+                if token
+                else None
+            )
+            if user is None:
+                await websocket.close(code=4401)
+                return
         await websocket.accept()
+        try:
+            ma_windows = parse_ma_windows(ma)
+        except ValueError as exc:
+            await websocket.send_json(
+                {"type": "status", "seq": 0, "status": "error", "reason": str(exc)}
+            )
+            await websocket.close()
+            return
         if not realtime_hub.available:
             await websocket.send_json(
                 {
@@ -1309,6 +1662,7 @@ def _register_routes(
                             list(snapshots.values()),
                             period,
                             adjust,
+                            ma_windows,
                         )
                     except Exception as exc:  # noqa: BLE001 - 单根失败保留连接与历史图
                         message = {
@@ -1342,10 +1696,53 @@ def _register_routes(
         limit: Annotated[int, Query(ge=30, le=1500)] = 250,
         start: Annotated[date | None, Query()] = None,
         end: Annotated[date | None, Query()] = None,
+        ma: Annotated[str | None, Query()] = None,
     ) -> dict[str, Any]:
         if start is not None and end is not None and start > end:
             raise HTTPException(status_code=422, detail="起始日晚于结束日")
-        return repo.stock_kline(symbol, period, adjust, limit, start=start, end=end)
+        return repo.stock_kline(
+            symbol,
+            period,
+            adjust,
+            limit,
+            start=start,
+            end=end,
+            ma_windows=_parse_ma_query(ma),
+        )
+
+    @app.get("/api/stocks/{symbol}/drawings", response_model=KlineDrawingsResponse)
+    def get_stock_drawings(
+        http_request: Request,
+        symbol: str,
+        period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
+        adjust: Annotated[Literal["qfq", "hfq", "raw"], Query()] = "qfq",
+    ) -> KlineDrawingsResponse:
+        return KlineDrawingsResponse(
+            drawings=repo.get_stock_drawings(
+                symbol,
+                period,
+                adjust,
+                owner_key=_personal_key(http_request),
+            )
+        )
+
+    @app.put("/api/stocks/{symbol}/drawings", response_model=KlineDrawingsResponse)
+    def save_stock_drawings(
+        http_request: Request,
+        symbol: str,
+        request: KlineDrawingsRequest,
+        period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
+        adjust: Annotated[Literal["qfq", "hfq", "raw"], Query()] = "qfq",
+    ) -> KlineDrawingsResponse:
+        return KlineDrawingsResponse(
+            drawings=repo.save_stock_drawings(
+                symbol,
+                period,
+                adjust,
+                [item.model_dump() for item in request.drawings],
+                owner_key=_personal_key(http_request),
+            )
+        )
 
     @app.get("/api/stocks/{symbol}/intraday")
     def stock_intraday(symbol: str) -> dict[str, Any]:
@@ -1373,6 +1770,14 @@ def _register_routes(
     ) -> dict[str, Any]:
         return repo.stock_f10(symbol, limit)
 
+    @app.get("/api/stocks/{symbol}/lhb-history")
+    def stock_lhb_history(
+        symbol: str,
+        limit: Annotated[int, Query(ge=1, le=60)] = 20,
+    ) -> dict[str, Any]:
+        """个股历史上榜记录（日期倒序），供下钻弹窗 / 详情页龙虎榜按钮使用。"""
+        return repo.stock_lhb_history(symbol, limit)
+
     # ---- 工作台：代码补全（票 63）----
 
     @app.get("/api/symbols/search", response_model=list[SymbolSearchHit])
@@ -1391,21 +1796,29 @@ def _register_routes(
 
     @app.get("/api/watchlist", response_model=WatchlistResponse)
     def get_watchlist(
+        request: Request,
         trade_date: Annotated[date | None, Query()] = None,
         group_id: Annotated[int | None, Query(gt=0)] = None,
     ) -> WatchlistResponse:
         payload = (
-            repo.watchlist(trade_date) if group_id is None else repo.watchlist(trade_date, group_id)
+            repo.watchlist(trade_date, owner_id=_owner(request))
+            if group_id is None
+            else repo.watchlist(trade_date, group_id, owner_id=_owner(request))
         )
         return WatchlistResponse(**payload)
 
     @app.post("/api/watchlist", response_model=WatchlistAddResponse)
-    def add_watchlist(request: WatchlistAddRequest) -> WatchlistAddResponse:
+    def add_watchlist(request: WatchlistAddRequest, http_request: Request) -> WatchlistAddResponse:
         try:
             payload = (
-                repo.watchlist_add(request.symbol, request.note)
+                repo.watchlist_add(request.symbol, request.note, owner_id=_owner(http_request))
                 if request.group_id is None
-                else repo.watchlist_add(request.symbol, request.note, request.group_id)
+                else repo.watchlist_add(
+                    request.symbol,
+                    request.note,
+                    request.group_id,
+                    owner_id=_owner(http_request),
+                )
             )
             return WatchlistAddResponse(**payload)
         except NotFound as exc:
@@ -1414,50 +1827,263 @@ def _register_routes(
     @app.delete("/api/watchlist/{symbol}")
     def remove_watchlist(
         symbol: str,
+        http_request: Request,
         group_id: Annotated[int | None, Query(gt=0)] = None,
     ) -> dict[str, Any]:
         try:
             return (
-                repo.watchlist_remove(symbol)
+                repo.watchlist_remove(symbol, owner_id=_owner(http_request))
                 if group_id is None
-                else repo.watchlist_remove(symbol, group_id)
+                else repo.watchlist_remove(symbol, group_id, owner_id=_owner(http_request))
             )
         except NotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/watchlist/import", response_model=WatchlistImportResponse)
-    def import_watchlist(request: WatchlistImportRequest) -> WatchlistImportResponse:
+    def import_watchlist(
+        request: WatchlistImportRequest,
+        http_request: Request,
+    ) -> WatchlistImportResponse:
         try:
             payload = (
-                repo.watchlist_import(request.text)
+                repo.watchlist_import(request.text, owner_id=_owner(http_request))
                 if request.group_id is None
-                else repo.watchlist_import(request.text, request.group_id)
+                else repo.watchlist_import(
+                    request.text,
+                    request.group_id,
+                    owner_id=_owner(http_request),
+                )
             )
             return WatchlistImportResponse(**payload)
         except NotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/watchlist/groups")
-    def watchlist_groups() -> list[dict[str, Any]]:
-        return repo.watchlist_groups()  # type: ignore[attr-defined]
+    def watchlist_groups(http_request: Request) -> list[dict[str, Any]]:
+        return repo.watchlist_groups(owner_id=_owner(http_request))  # type: ignore[attr-defined]
 
     @app.post("/api/watchlist/groups", status_code=201)
-    def create_watchlist_group(request: WatchlistGroupRequest) -> dict[str, Any]:
-        return repo.watchlist_group_create(request.name.strip())  # type: ignore[attr-defined]
+    def create_watchlist_group(
+        request: WatchlistGroupRequest,
+        http_request: Request,
+    ) -> dict[str, Any]:
+        return repo.watchlist_group_create(  # type: ignore[attr-defined]
+            request.name.strip(),
+            owner_id=_owner(http_request),
+        )
 
     @app.post("/api/watchlist/groups/{group_id}/rename")
-    def rename_watchlist_group(group_id: int, request: WatchlistGroupRequest) -> dict[str, Any]:
-        return repo.watchlist_group_rename(group_id, request.name.strip())  # type: ignore[attr-defined]
+    def rename_watchlist_group(
+        group_id: int,
+        request: WatchlistGroupRequest,
+        http_request: Request,
+    ) -> dict[str, Any]:
+        return repo.watchlist_group_rename(  # type: ignore[attr-defined]
+            group_id,
+            request.name.strip(),
+            owner_id=_owner(http_request),
+        )
 
     @app.post("/api/watchlist/groups/{group_id}/delete")
     def delete_watchlist_group(
-        group_id: int, request: WatchlistGroupDeleteRequest
+        group_id: int,
+        request: WatchlistGroupDeleteRequest,
+        http_request: Request,
     ) -> dict[str, Any]:
-        return repo.watchlist_group_delete(group_id, request.action)  # type: ignore[attr-defined]
+        return repo.watchlist_group_delete(  # type: ignore[attr-defined]
+            group_id,
+            request.action,
+            owner_id=_owner(http_request),
+        )
 
     @app.get("/api/watchlist/membership/{symbol}")
-    def watchlist_membership(symbol: str) -> list[dict[str, Any]]:
-        return repo.watchlist_membership(symbol)  # type: ignore[attr-defined]
+    def watchlist_membership(symbol: str, http_request: Request) -> list[dict[str, Any]]:
+        return repo.watchlist_membership(  # type: ignore[attr-defined]
+            symbol,
+            owner_id=_owner(http_request),
+        )
+
+    # ---- 模拟组合（P0；跟随启用策略回放最近 90 个交易日）----
+
+    @app.get("/api/paper/portfolios", response_model=list[PaperPortfolioSummary])
+    def list_paper_portfolios(request: Request) -> list[PaperPortfolioSummary]:
+        return [
+            PaperPortfolioSummary(**item)
+            for item in repo.paper_portfolios(owner_id=_owner(request))
+        ]
+
+    @app.get("/api/paper/portfolios/{portfolio_id}", response_model=PaperPortfolioDetail)
+    def get_paper_portfolio(portfolio_id: int, request: Request) -> PaperPortfolioDetail:
+        try:
+            return PaperPortfolioDetail(
+                **repo.paper_portfolio_detail(portfolio_id, owner_id=_owner(request))
+            )
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/paper/portfolios/{portfolio_id}/trades",
+        response_model=list[PaperTradeItem],
+    )
+    def get_paper_portfolio_trades(
+        portfolio_id: int,
+        request: Request,
+        start: Annotated[date | None, Query()] = None,
+        end: Annotated[date | None, Query()] = None,
+    ) -> list[PaperTradeItem]:
+        try:
+            return [
+                PaperTradeItem(**item)
+                for item in repo.paper_portfolio_trades(
+                    portfolio_id, start, end, owner_id=_owner(request)
+                )
+            ]
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/paper/portfolios/{portfolio_id}/symbols/{symbol}/trades",
+        response_model=list[PaperTradeItem],
+    )
+    def get_paper_symbol_trades(
+        portfolio_id: int, symbol: str, request: Request
+    ) -> list[PaperTradeItem]:
+        try:
+            return [
+                PaperTradeItem(**item)
+                for item in repo.paper_portfolio_symbol_trades(
+                    portfolio_id, symbol, owner_id=_owner(request)
+                )
+            ]
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/paper/rebuild", response_model=PaperRebuildResponse)
+    def rebuild_paper(
+        trade_date: Annotated[date | None, Query()] = None,
+    ) -> PaperRebuildResponse:
+        return PaperRebuildResponse(**repo.rebuild_paper_portfolios(trade_date))
+
+    # ---- 策略健康与提醒（P0-2；P1-4 在此之上扩展规则与订阅）----
+
+    @app.get("/api/strategy/health", response_model=list[StrategyHealthItem])
+    def list_strategy_health(request: Request) -> list[StrategyHealthItem]:
+        return [
+            StrategyHealthItem(**item) for item in repo.strategy_health(owner_id=_owner(request))
+        ]
+
+    @app.post("/api/strategy/health/evaluate", response_model=StrategyHealthEvaluateResponse)
+    def run_strategy_health() -> StrategyHealthEvaluateResponse:
+        return StrategyHealthEvaluateResponse(**repo.evaluate_strategy_health())
+
+    # ---- 策略 walk-forward 复验（P2-9）----
+
+    @app.get("/api/strategy/walk-forward", response_model=list[WalkForwardRun])
+    def list_walk_forward_runs(
+        request: Request,
+        strategy_id: Annotated[int | None, Query(gt=0)] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> list[WalkForwardRun]:
+        return [
+            WalkForwardRun(**item)
+            for item in repo.walk_forward_runs(
+                strategy_id=strategy_id,
+                limit=limit,
+                owner_id=_owner(request),
+            )
+        ]
+
+    @app.get("/api/strategy/walk-forward/{wf_id}", response_model=WalkForwardRun)
+    def get_walk_forward_run(wf_id: int, request: Request) -> WalkForwardRun:
+        return WalkForwardRun(**repo.walk_forward_run(wf_id, owner_id=_owner(request)))
+
+    @app.post(
+        "/api/strategies/{strategy_id}/walk-forward",
+        response_model=TaskRunResponse,
+        status_code=202,
+    )
+    def start_strategy_walk_forward(
+        strategy_id: int,
+        http_request: Request,
+    ) -> TaskRunResponse:
+        repo.get_strategy(strategy_id, owner_id=_owner(http_request))
+        return _task_http("walk_forward", {"strategy_id": strategy_id})
+
+    @app.get("/api/alerts", response_model=AlertListResponse)
+    def list_alerts(
+        kind: str | None = None,
+        severity: str | None = None,
+        unread: bool = False,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> AlertListResponse:
+        return AlertListResponse(
+            **repo.alerts(kind=kind, severity=severity, unread=unread, limit=limit)
+        )
+
+    @app.post("/api/alerts/{alert_id}/read", response_model=AlertItem)
+    def read_alert(alert_id: int) -> AlertItem:
+        return AlertItem(**repo.mark_alert_read(alert_id))
+
+    @app.post("/api/alerts/read-all", response_model=AlertReadResponse)
+    def read_all_alerts() -> AlertReadResponse:
+        return AlertReadResponse(**repo.mark_all_alerts_read())
+
+    ALERT_KINDS = ("strategy_health", "data_quality", "task", "social", "system")
+
+    def _subscription_payload(subs: dict[str, list[str]]) -> AlertSubscriptionsResponse:
+        return AlertSubscriptionsResponse(
+            available_channels=_router().channel_names,
+            kinds=list(ALERT_KINDS),
+            subscriptions=subs,
+        )
+
+    @app.get("/api/alerts/rules", response_model=list[AlertRuleItem])
+    def list_alert_rules() -> list[AlertRuleItem]:
+        return [AlertRuleItem(**row) for row in repo.alert_rules()]
+
+    # 先注册 rules/run，避免被 rules/{rule_key} 抢先匹配
+    @app.post("/api/alerts/rules/run", response_model=AlertRulesRunResponse)
+    def run_alert_rules() -> AlertRulesRunResponse:
+        return AlertRulesRunResponse(**repo.run_alert_rules(router=_router()))
+
+    @app.post("/api/alerts/rules/{rule_key}", response_model=AlertRuleItem)
+    def update_alert_rule(rule_key: str, payload: AlertRuleUpdate) -> AlertRuleItem:
+        return AlertRuleItem(**repo.set_alert_rule(rule_key, payload.enabled))
+
+    @app.get("/api/alerts/subscriptions", response_model=AlertSubscriptionsResponse)
+    def get_alert_subscriptions() -> AlertSubscriptionsResponse:
+        return _subscription_payload(repo.alert_subscriptions())
+
+    @app.put("/api/alerts/subscriptions/{kind}", response_model=AlertSubscriptionsResponse)
+    def update_alert_subscription(
+        kind: str, payload: AlertSubscriptionUpdate
+    ) -> AlertSubscriptionsResponse:
+        if kind not in ALERT_KINDS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"未知告警类型 {kind!r}，可选：{list(ALERT_KINDS)}",
+            )
+        available = _router().channel_names
+        unknown = [name for name in payload.channels if name not in available]
+        if unknown:
+            raise HTTPException(
+                status_code=422,
+                detail=f"通知通道未配置：{unknown}；可选：{available}",
+            )
+        subs = repo.set_alert_subscription(kind, payload.channels, available)
+        return _subscription_payload(subs)
+
+    @app.get("/api/brief", response_model=DailyBriefResponse)
+    def get_daily_brief(
+        today: Annotated[date | None, Query()] = None,
+    ) -> DailyBriefResponse:
+        return DailyBriefResponse(**repo.daily_brief(today))
+
+    @app.get("/api/data/quality", response_model=DataQualityResponse)
+    def get_data_quality(
+        today: Annotated[date | None, Query()] = None,
+    ) -> DataQualityResponse:
+        return DataQualityResponse(**repo.data_quality(today))
 
     # ---- 工作台：报告索引（票 63；须在 /api/reports/{kind} 之前注册）----
 
@@ -1556,13 +2182,17 @@ def _register_routes(
         )
 
     @app.get("/api/lineage/{strategy_id}", response_model=LineageResponse)
-    def get_lineage(strategy_id: int) -> LineageResponse:
-        return LineageResponse(**repo.lineage(strategy_id))
+    def get_lineage(strategy_id: int, request: Request) -> LineageResponse:
+        return LineageResponse(**repo.lineage(strategy_id, owner_id=_owner(request)))
 
     @app.post("/api/replay", response_model=LineageReplayResponse)
-    def post_replay(payload: LineageReplayRequest) -> LineageReplayResponse:
+    def post_replay(payload: LineageReplayRequest, request: Request) -> LineageReplayResponse:
         return LineageReplayResponse(
-            **repo.replay_lineage(payload.strategy_id, payload.data_snapshot_date)
+            **repo.replay_lineage(
+                payload.strategy_id,
+                payload.data_snapshot_date,
+                owner_id=_owner(request),
+            )
         )
 
     @app.get("/api/corrections", response_model=CorrectionsResponse)
@@ -1575,10 +2205,41 @@ def _register_routes(
         return CorrectionsResponse(corrections=repo.corrections(factor_name, start, end, limit))
 
 
-def _validate_config(payload: Mapping[str, Any]) -> None:
-    errors = validate_strategy_config(payload)
+def _validate_config(payload: Mapping[str, Any], known_factors: set[str] | None = None) -> None:
+    errors = validate_strategy_config(payload, known_factors=known_factors)
+    if not errors:
+        errors = _exit_rule_value_errors(payload)
     if errors:
         raise HTTPException(status_code=422, detail=errors)
+
+
+def _exit_rule_value_errors(payload: Mapping[str, Any]) -> list[str]:
+    """保存/新建时止损、止盈各至少保留一条；读取历史配置不受此限制。"""
+    exit_rules = payload.get("exit_rules")
+    if not isinstance(exit_rules, Mapping):
+        return []
+    errors: list[str] = []
+    stop_conditions = exit_rules.get("stop_loss_conditions")
+    if stop_conditions is not None and not stop_conditions:
+        errors.append("启用退出规则时至少需要保留一个止损条件")
+    take_profit_conditions = exit_rules.get("take_profit_conditions")
+    if take_profit_conditions is not None:
+        has_take_profit = bool(take_profit_conditions)
+    else:
+        has_take_profit = (
+            exit_rules.get("take_profit_r") is not None
+            or (exit_rules.get("trailing_take_profit") or "none") != "none"
+            or bool(exit_rules.get("climax_exit"))
+        )
+    if not has_take_profit:
+        errors.append("启用退出规则时至少需要保留一个止盈条件")
+    return errors
+
+
+def _known_factor_names(repository: Any) -> set[str] | None:
+    """策略保存校验的因子清单：优先数据库 active 注册表，测试替身则退回代码包扫描。"""
+    getter = getattr(repository, "active_factor_names", None)
+    return getter() if callable(getter) else None
 
 
 def _check_status(status: str | None) -> None:

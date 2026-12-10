@@ -6,6 +6,7 @@ import {
   Card,
   Col,
   Descriptions,
+  Drawer,
   Empty,
   Row,
   Select,
@@ -21,6 +22,7 @@ import dayjs from "dayjs";
 import { ArrowLeftOutlined, DownloadOutlined, PlusOutlined } from "@ant-design/icons";
 import EChart from "../components/EChart.jsx";
 import LineageModal from "../components/LineageModal.jsx";
+import StockKLineChart from "../components/StockKLineChart.jsx";
 import StockLink from "../components/StockLink.jsx";
 import { api, downloadPdf, errorText } from "../api.js";
 
@@ -28,12 +30,14 @@ const STATUS_COLORS = {
   running: "processing",
   done: "success",
   failed: "error",
+  cancelled: "warning",
 };
 
 const STATUS_LABELS = {
   running: "执行中",
   done: "已完成",
   failed: "失败",
+  cancelled: "已取消",
 };
 
 const STATUS_OPTIONS = Object.entries(STATUS_LABELS).map(([value, label]) => ({
@@ -75,6 +79,328 @@ export function filterBacktestRuns(runs, { strategyId, status } = {}) {
   );
 }
 
+export function formatMoney(value, digits = 2) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "-";
+  }
+  return Number(value).toLocaleString("zh-CN", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+const round2 = (value) => Math.round(Number(value) * 100) / 100;
+
+/**
+ * 旧报告没有 symbol_stats 时，用成交流水按 FIFO 估算个股盈亏。
+ * 后端新报告直接带 symbol_stats（含持仓期回撤），不经过这里。
+ */
+export function buildSymbolStatsFromTrades(trades = []) {
+  const books = new Map();
+  const ensure = (symbol) => {
+    if (!books.has(symbol)) {
+      books.set(symbol, {
+        symbol,
+        trades: 0,
+        buys: 0,
+        sells: 0,
+        buy_amount: 0,
+        lots: [],
+        realized: 0,
+        wins: 0,
+        losses: 0,
+        winSum: 0,
+        lossSum: 0,
+        holdingSum: 0,
+        holdingQty: 0,
+        firstTradeDate: null,
+        lastTradeDate: null,
+      });
+    }
+    return books.get(symbol);
+  };
+  trades.forEach((trade) => {
+    if (!trade?.symbol) return;
+    const book = ensure(trade.symbol);
+    book.trades += 1;
+    book.firstTradeDate = book.firstTradeDate || trade.trade_date;
+    book.lastTradeDate = trade.trade_date;
+    const quantity = Number(trade.quantity) || 0;
+    const price = Number(trade.price) || 0;
+    if (trade.side === "buy") {
+      book.buys += 1;
+      book.buy_amount += price * quantity;
+      book.lots.push({ quantity, price, date: trade.trade_date });
+      return;
+    }
+    book.sells += 1;
+    let remaining = quantity;
+    let pnl = 0;
+    while (remaining > 0 && book.lots.length) {
+      const lot = book.lots[0];
+      const matched = Math.min(remaining, lot.quantity);
+      pnl += (price - lot.price) * matched;
+      if (lot.date && trade.trade_date) {
+        const days = Math.max(0, dayjs(trade.trade_date).diff(dayjs(lot.date), "day"));
+        book.holdingSum += days * matched;
+        book.holdingQty += matched;
+      }
+      lot.quantity -= matched;
+      remaining -= matched;
+      if (lot.quantity <= 0) book.lots.shift();
+    }
+    if (remaining > 0) pnl += price * remaining;
+    pnl -= Number(trade.fee) || 0;
+    book.realized += pnl;
+    if (pnl > 0) {
+      book.wins += 1;
+      book.winSum += pnl;
+    } else if (pnl < 0) {
+      book.losses += 1;
+      book.lossSum += Math.abs(pnl);
+    }
+  });
+  return [...books.values()]
+    .map((book) => {
+      const decided = book.wins + book.losses;
+      return {
+        symbol: book.symbol,
+        trades: book.trades,
+        buys: book.buys,
+        sells: book.sells,
+        buy_amount: round2(book.buy_amount),
+        realized_pnl: round2(book.realized),
+        open_quantity: book.lots.reduce((sum, lot) => sum + lot.quantity, 0),
+        open_pnl: 0,
+        total_pnl: round2(book.realized),
+        return_pct: book.buy_amount > 0 ? book.realized / book.buy_amount : null,
+        win_rate: decided ? book.wins / decided : null,
+        profit_loss_ratio:
+          book.losses > 0 ? book.winSum / (book.lossSum / book.losses) : null,
+        avg_holding_days: book.holdingQty > 0 ? book.holdingSum / book.holdingQty : null,
+        max_drawdown_pct: null,
+        first_trade_date: book.firstTradeDate,
+        last_trade_date: book.lastTradeDate,
+      };
+    })
+    .sort((a, b) => (b.total_pnl || 0) - (a.total_pnl || 0));
+}
+
+export function resolveSymbolStats(report) {
+  const stored = report?.symbol_stats;
+  if (Array.isArray(stored) && stored.length) {
+    return stored;
+  }
+  return buildSymbolStatsFromTrades(report?.trades);
+}
+
+const UP_COLOR = "#d9363e";
+const DOWN_COLOR = "#159a75";
+
+export function valueColor(value) {
+  const number = Number(value);
+  if (
+    value === null ||
+    value === undefined ||
+    Number.isNaN(number) ||
+    number === 0
+  ) {
+    return undefined;
+  }
+  return { color: number > 0 ? UP_COLOR : DOWN_COLOR };
+}
+
+const detailTradeColumns = [
+  { title: "日期", dataIndex: "trade_date", width: 110 },
+  {
+    title: "方向",
+    dataIndex: "side",
+    width: 80,
+    render: (value) => (
+      <Tag color={value === "buy" ? "red" : "green"}>
+        {value === "buy" ? "买入" : "卖出"}
+      </Tag>
+    ),
+  },
+  { title: "数量", dataIndex: "quantity", width: 90 },
+  { title: "价格", dataIndex: "price", width: 90 },
+  {
+    title: "成本",
+    dataIndex: "cost",
+    width: 90,
+    render: (value) => (value === null || value === undefined ? "-" : num(value, 2)),
+  },
+  {
+    title: "盈亏",
+    dataIndex: "pnl",
+    width: 110,
+    render: (value) => (
+      <span style={valueColor(value)}>
+        {value === null || value === undefined ? "-" : formatMoney(value)}
+      </span>
+    ),
+  },
+  {
+    title: "持有(日)",
+    dataIndex: "holding_days",
+    width: 90,
+    render: (value) => (value === null || value === undefined ? "-" : value),
+  },
+  { title: "费用", dataIndex: "fee", width: 90, render: (value) => num(value, 2) },
+  {
+    title: "退出原因",
+    dataIndex: "exit_reason",
+    width: 100,
+    render: (value) => (value ? EXIT_REASON_LABELS[value] || value : "-"),
+  },
+];
+
+function StockDetailDrawer({ open, onClose, stat, trades, name, start, end }) {
+  if (!stat) {
+    return null;
+  }
+  const metrics = [
+    ["已实现盈亏", formatMoney(stat.realized_pnl), stat.realized_pnl],
+    ["收益率", pct(stat.return_pct), stat.return_pct],
+    ["最大回撤", pct(stat.max_drawdown_pct), stat.max_drawdown_pct],
+    [
+      "胜率",
+      stat.win_rate === null || stat.win_rate === undefined ? "-" : pct(stat.win_rate, 1),
+      stat.win_rate,
+    ],
+    [
+      "盈亏比",
+      stat.profit_loss_ratio === null || stat.profit_loss_ratio === undefined
+        ? "-"
+        : num(stat.profit_loss_ratio, 2),
+      0,
+    ],
+    [
+      "平均持有",
+      stat.avg_holding_days === null || stat.avg_holding_days === undefined
+        ? "-"
+        : `${num(stat.avg_holding_days, 1)} 日`,
+      0,
+    ],
+    ["操作笔数", stat.trades, 0],
+    ["期末持仓", stat.open_quantity ? `${stat.open_quantity} 股` : "已清仓", 0],
+  ];
+  return (
+    <Drawer
+      open={open}
+      onClose={onClose}
+      width={1000}
+      title={`${name || "名称加载中"}（${stat.symbol}）`}
+      extra={
+        <Tag color={stat.open_quantity ? "processing" : "success"}>
+          {stat.open_quantity ? "持仓中" : "已清仓"}
+        </Tag>
+      }
+    >
+      <Space direction="vertical" size={16} style={{ width: "100%" }}>
+        <Row gutter={[16, 16]}>
+          {metrics.map(([title, value, source]) => (
+            <Col key={title} xs={12} sm={8} lg={6}>
+              <Statistic
+                title={title}
+                value={value}
+                valueStyle={{ fontSize: 20, ...valueColor(source) }}
+              />
+            </Col>
+          ))}
+        </Row>
+        <Card title="K 线交易记录" size="small">
+          <StockKLineChart
+            symbol={stat.symbol}
+            period="day"
+            adjust="qfq"
+            realtime={false}
+            start={start}
+            end={end}
+            tradeMarkers={trades}
+            showTradeCost
+          />
+        </Card>
+        <Card title={`操作明细（${trades.length}）`} size="small">
+          <Table
+            size="small"
+            rowKey={(record, index) => `${record.trade_date}-${record.side}-${index}`}
+            dataSource={trades}
+            columns={detailTradeColumns}
+            pagination={{ defaultPageSize: 10, hideOnSinglePage: true }}
+            locale={{ emptyText: <Empty description="该股没有成交记录" /> }}
+            scroll={{ x: 900 }}
+          />
+        </Card>
+      </Space>
+    </Drawer>
+  );
+}
+
+export const EXIT_REASON_LABELS = {
+  rebalance: "调仓卖出",
+  stop_loss: "止损",
+  take_profit: "止盈",
+  max_holding: "持有到期",
+  donchian_exit: "跌破通道新低",
+  ma_break: "跌破均线",
+  box_break: "跌破箱底",
+  climax_exit: "爆量滞涨止盈",
+  trailing_stop: "跟踪止盈",
+};
+
+export function describeExitRules(rules) {
+  if (!rules) {
+    return "未启用（按调仓卖出）";
+  }
+  const parts = [];
+  if (rules.stop_loss_mode === "candle_low") {
+    parts.push(`结构性止损 前 ${rules.stop_lookback || 10} 根阳线低点`);
+  } else if (rules.stop_loss_mode === "structure") {
+    parts.push(`结构止损 前 ${rules.structure_lookback || 20} 日低点 − ATR 缓冲`);
+  } else if (rules.stop_loss_mode === "atr") {
+    parts.push(`ATR 止损 ${rules.atr_stop_mult || 2}×ATR${rules.atr_window || 14}`);
+  } else if (rules.stop_loss_mode === "ma_break") {
+    parts.push(`跌破 MA${rules.ma_break_window || 20} ${rules.ma_break_confirm_days || 1} 日确认`);
+  } else if (rules.stop_loss_mode === "box_break") {
+    parts.push(`跌破 ${rules.box_lookback || 20} 日箱底`);
+  } else if (rules.stop_loss_mode === "donchian_10") {
+    parts.push(`跌破 ${rules.donchian_window || 10} 日通道新低`);
+  } else if (rules.stop_loss !== null && rules.stop_loss !== undefined) {
+    parts.push(`止损 ${Number((rules.stop_loss * 100).toFixed(2))}%`);
+  }
+  if (rules.take_profit_r !== null && rules.take_profit_r !== undefined) {
+    parts.push(`止盈 ${rules.take_profit_r}R`);
+  }
+  if (rules.trailing_take_profit === "ratchet") {
+    parts.push("1R 保本 / 2R 吊灯跟踪");
+  } else if (rules.trailing_take_profit === "breakeven") {
+    parts.push("1R 保本");
+  } else if (rules.trailing_take_profit === "atr") {
+    parts.push(`ATR 吊灯跟踪 ${rules.trailing_atr_mult || 2}×ATR`);
+  }
+  if (rules.exit_stack?.length) {
+    parts.push(`分层仲裁：${rules.exit_stack.join("/")}`);
+  }
+  if (rules.max_holding_days !== null && rules.max_holding_days !== undefined) {
+    parts.push(`最长持有 ${rules.max_holding_days} 日`);
+  }
+  if (rules.cooldown_days) {
+    parts.push(`冷却 ${rules.cooldown_days} 日`);
+  }
+  return parts.length ? parts.join(" · ") : "已启用";
+}
+
+export function formatExitReasons(reasons) {
+  const entries = Object.entries(reasons || {}).filter(([, count]) => Number(count) > 0);
+  if (!entries.length) {
+    return "-";
+  }
+  return entries
+    .map(([reason, count]) => `${EXIT_REASON_LABELS[reason] || reason} × ${count}`)
+    .join(" · ");
+}
+
 function drawdownSeries(nav) {
   let peak = -Infinity;
   return nav.map((point) => {
@@ -87,10 +413,14 @@ function drawdownSeries(nav) {
 function MetricsCards({ metrics }) {
   const items = [
     { title: "总收益", value: metrics.total_return, percent: true },
+    { title: "基准收益", value: metrics.benchmark_return ?? "-", percent: true },
+    { title: "超额收益", value: metrics.active_return ?? "-", percent: true },
     { title: "年化收益", value: metrics.annualized_return, percent: true },
     { title: "夏普", value: metrics.sharpe_ratio, digits: 3 },
     { title: "最大回撤", value: metrics.max_drawdown, percent: true },
-    { title: "期末净值", value: metrics.final_nav, digits: 4 },
+    { title: "胜率", value: metrics.win_rate ?? "-", percent: true },
+    { title: "盈亏比", value: metrics.profit_loss_ratio ?? "-", digits: 2 },
+    { title: "期末资产", value: metrics.final_nav, digits: 2 },
     { title: "交易笔数", value: metrics.n_trades, digits: 0 },
   ];
   return (
@@ -111,16 +441,9 @@ function MetricsCards({ metrics }) {
 
 function ValidationPanel({ validation }) {
   if (!validation) {
-    return (
-      <Card title="验证九条结论">
-        <Empty description="本次回测未附带验证九条报告">
-          <Typography.Text type="secondary">
-            验证九条（样本内外 / Walk-forward / 参数高原 / 成本敏感性 / 多重检验 /
-            牛熊分段 / 容量 / 压力）由 M2 验证流程产出并挂接配置版本，可在验证报告生成后查看。
-          </Typography.Text>
-        </Empty>
-      </Card>
-    );
+    // 回测执行链路目前不产出 M2 验证报告，没有数据时不展示空面板，
+    // 避免用户误以为“验证不通过”。
+    return null;
   }
   const checks = Object.values(validation.checks || {});
   const m2Checks = validation.m2_checks || [];
@@ -197,7 +520,8 @@ export default function BacktestPage() {
   const [reportError, setReportError] = useState(null);
   const [reportDownloading, setReportDownloading] = useState(null);
   const reportRequest = useRef(0);
-
+  const [detailSymbol, setDetailSymbol] = useState(null);
+  const [symbolNames, setSymbolNames] = useState({});
   const isDetail = Boolean(runId);
 
   const handleReport = async (kind) => {
@@ -283,6 +607,7 @@ export default function BacktestPage() {
       return undefined;
     }
     setReport(null);
+    setDetailSymbol(null);
     loadReport(runId);
     return () => {
       reportRequest.current += 1;
@@ -313,11 +638,53 @@ export default function BacktestPage() {
     return () => window.clearInterval(timer);
   }, [loadReport, reportRunning, runId]);
 
+  const symbolStats = useMemo(() => resolveSymbolStats(report), [report]);
+  const stockSymbols = useMemo(
+    () => symbolStats.map((item) => item.symbol),
+    [symbolStats]
+  );
+  const stockSymbolKey = stockSymbols.join(",");
+
+  useEffect(() => {
+    if (!stockSymbols.length) return undefined;
+    let cancelled = false;
+    Promise.all(
+      stockSymbols.map((symbol) =>
+        api
+          .get("/api/symbols/search", { q: symbol, limit: 10 })
+          .then((rows) => [symbol, (rows || []).find((row) => row.symbol === symbol)?.name || ""])
+          .catch(() => [symbol, ""])
+      )
+    ).then((entries) => {
+      if (!cancelled) setSymbolNames(Object.fromEntries(entries));
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stockSymbolKey]);
+
+  const detailStat = useMemo(
+    () => symbolStats.find((item) => item.symbol === detailSymbol) || null,
+    [detailSymbol, symbolStats]
+  );
+
+  const detailTrades = useMemo(
+    () =>
+      detailSymbol
+        ? (report?.trades || []).filter((trade) => trade.symbol === detailSymbol)
+        : [],
+    [detailSymbol, report]
+  );
+
   const navOption = useMemo(() => {
     const nav = report?.nav ?? [];
     if (nav.length === 0) {
       return null;
     }
+    // nav 存的是账户总资产（元）；曲线按首日归一为净值，避免百万起点造成误读。
+    const base = Number(nav[0].value) || 0;
+    const normalized = (value) => (base > 0 ? Number(value) / base : 0);
     return {
       tooltip: { trigger: "axis" },
       grid: { left: 56, right: 20, top: 30, bottom: 40 },
@@ -330,7 +697,7 @@ export default function BacktestPage() {
           type: "line",
           showSymbol: false,
           smooth: true,
-          data: nav.map((point) => Number(point.value)),
+          data: nav.map((point) => normalized(point.value)),
           itemStyle: { color: "#2f6fed" },
           areaStyle: { opacity: 0.12 },
         },
@@ -471,6 +838,105 @@ export default function BacktestPage() {
     { title: "数量", dataIndex: "quantity", width: 90 },
     { title: "价格", dataIndex: "price", width: 100 },
     { title: "费用", dataIndex: "fee", width: 100 },
+    {
+      title: "盈亏",
+      dataIndex: "pnl",
+      width: 110,
+      render: (value) => (
+        <span style={valueColor(value)}>
+          {value === null || value === undefined ? "-" : formatMoney(value)}
+        </span>
+      ),
+    },
+    {
+      title: "退出原因",
+      dataIndex: "exit_reason",
+      width: 110,
+      render: (value) => (value ? EXIT_REASON_LABELS[value] || value : "-"),
+    },
+  ];
+
+  const symbolStatColumns = [
+    {
+      title: "股票",
+      dataIndex: "symbol",
+      width: 200,
+      render: (value) => (symbolNames[value] ? `${symbolNames[value]}（${value}）` : value),
+    },
+    {
+      title: "操作笔数",
+      dataIndex: "trades",
+      width: 100,
+      sorter: (a, b) => a.trades - b.trades,
+    },
+    {
+      title: "已实现盈亏",
+      dataIndex: "realized_pnl",
+      width: 130,
+      defaultSortOrder: "descend",
+      sorter: (a, b) => (a.realized_pnl ?? 0) - (b.realized_pnl ?? 0),
+      render: (value) => (
+        <span style={valueColor(value)}>{formatMoney(value)}</span>
+      ),
+    },
+    {
+      title: "收益率",
+      dataIndex: "return_pct",
+      width: 100,
+      sorter: (a, b) => (a.return_pct ?? 0) - (b.return_pct ?? 0),
+      render: (value) => <span style={valueColor(value)}>{pct(value)}</span>,
+    },
+    {
+      title: "最大回撤",
+      dataIndex: "max_drawdown_pct",
+      width: 100,
+      sorter: (a, b) => (a.max_drawdown_pct ?? 0) - (b.max_drawdown_pct ?? 0),
+      render: (value) => pct(value),
+    },
+    {
+      title: "胜率",
+      dataIndex: "win_rate",
+      width: 90,
+      sorter: (a, b) => (a.win_rate ?? 0) - (b.win_rate ?? 0),
+      render: (value) =>
+        value === null || value === undefined ? "-" : pct(value, 1),
+    },
+    {
+      title: "盈亏比",
+      dataIndex: "profit_loss_ratio",
+      width: 90,
+      sorter: (a, b) => (a.profit_loss_ratio ?? 0) - (b.profit_loss_ratio ?? 0),
+      render: (value) =>
+        value === null || value === undefined ? "-" : num(value, 2),
+    },
+    {
+      title: "平均持有",
+      dataIndex: "avg_holding_days",
+      width: 100,
+      sorter: (a, b) => (a.avg_holding_days ?? 0) - (b.avg_holding_days ?? 0),
+      render: (value) =>
+        value === null || value === undefined ? "-" : `${num(value, 1)} 日`,
+    },
+    {
+      title: "状态",
+      dataIndex: "open_quantity",
+      width: 90,
+      render: (value) => (
+        <Tag color={value ? "processing" : "success"}>
+          {value ? "持仓中" : "已清仓"}
+        </Tag>
+      ),
+    },
+    {
+      title: "操作",
+      key: "action",
+      width: 100,
+      render: (_, record) => (
+        <Button type="link" size="small" onClick={() => setDetailSymbol(record.symbol)}>
+          查看详情
+        </Button>
+      ),
+    },
   ];
 
   const metrics = report?.metrics || {};
@@ -554,7 +1020,7 @@ export default function BacktestPage() {
             columns={runColumns}
             scroll={{ x: 1500 }}
             pagination={{
-              pageSize: 10,
+              defaultPageSize: 10,
               showSizeChanger: false,
               showTotal: (total) => `共 ${total} 条`,
             }}
@@ -607,6 +1073,14 @@ export default function BacktestPage() {
           description={run.error || "后台执行异常，请查看服务日志"}
         />
       ) : null}
+      {run?.status === "cancelled" ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={`回测 #${run.run_id} 已取消`}
+          description={run.error || "运行在安全边界被取消，结果未落盘。"}
+        />
+      ) : null}
 
       {report && run?.status === "done" ? (
         <>
@@ -645,6 +1119,12 @@ export default function BacktestPage() {
               <Descriptions.Item label="策略">{run?.strategy_name || "-"}</Descriptions.Item>
               <Descriptions.Item label="成交价">
                 {run?.params?.deal || "-"}
+              </Descriptions.Item>
+              <Descriptions.Item label="退出规则">
+                {describeExitRules(report?.exit_rules)}
+              </Descriptions.Item>
+              <Descriptions.Item label="退出原因">
+                {formatExitReasons(report?.exit_reasons)}
               </Descriptions.Item>
               <Descriptions.Item label="调仓次数">
                 {metrics.n_rebalances ?? "-"}
@@ -694,16 +1174,53 @@ export default function BacktestPage() {
 
           <ValidationPanel validation={report.validation} />
 
+          <Card
+            title={`个股盈亏（${symbolStats.length}）`}
+            extra={
+              <Typography.Text type="secondary">
+                点击行查看该股 K 线与操作明细
+              </Typography.Text>
+            }
+          >
+            <Table
+              size="small"
+              rowKey="symbol"
+              dataSource={symbolStats}
+              columns={symbolStatColumns}
+              onRow={(record) => ({
+                onClick: () => setDetailSymbol(record.symbol),
+                style: { cursor: "pointer" },
+              })}
+              pagination={
+                symbolStats.length > 20
+                  ? { defaultPageSize: 20, showSizeChanger: false }
+                  : false
+              }
+              scroll={{ x: 1200 }}
+              locale={{ emptyText: <Empty description="报告中没有成交流水" /> }}
+            />
+          </Card>
+
           <Card title={`成交明细（${(report.trades || []).length}）`}>
             <Table
               size="small"
               rowKey="key"
               dataSource={report.trades || []}
               columns={tradeColumns}
-              pagination={{ pageSize: 12, showSizeChanger: false }}
+              pagination={{ defaultPageSize: 12, showSizeChanger: false }}
               locale={{ emptyText: <Empty description="报告中没有成交记录" /> }}
             />
           </Card>
+
+          <StockDetailDrawer
+            open={Boolean(detailStat)}
+            onClose={() => setDetailSymbol(null)}
+            stat={detailStat}
+            trades={detailTrades}
+            name={detailStat ? symbolNames[detailStat.symbol] : ""}
+            start={run?.params?.start}
+            end={run?.params?.end}
+          />
         </>
       ) : null}
     </div>

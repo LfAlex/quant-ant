@@ -3,6 +3,8 @@ import {
   buildFactorPayload,
   buildFactorsUrl,
   deleteFactorRequest,
+  factorMissingText,
+  factorRuleVersion,
   factorSelectLabel,
   saveFactorRequest,
   sourceTypeText,
@@ -68,6 +70,19 @@ describe("factor search requests", () => {
     expect(buildFactorsUrl("  动量 RSI/%_?&  ")).toBe(
       "/api/factors?q=%E5%8A%A8%E9%87%8F%20RSI%2F%25_%3F%26",
     );
+  });
+});
+
+describe("factor catalog metadata", () => {
+  it("prefers the stored rule version and falls back to the numeric version", () => {
+    expect(factorRuleVersion({ rule_version: "v3.1", version: 2 })).toBe("v3.1");
+    expect(factorRuleVersion({ version: 4 })).toBe("v4");
+  });
+
+  it("joins missing-data flags or shows a dash", () => {
+    expect(factorMissingText(["cyq90", "cyq70"])).toBe("cyq90、cyq70");
+    expect(factorMissingText([])).toBe("-");
+    expect(factorMissingText(undefined)).toBe("-");
   });
 });
 

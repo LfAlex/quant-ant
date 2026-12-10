@@ -18,7 +18,14 @@ from quant.data.social.store import load_scores, upsert_author_stat
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCHEMA = "ticket69_test"
-TABLES = ("social_post", "social_author", "social_author_stat", "social_author_score")
+TABLES = (
+    "social_post",
+    "social_author",
+    "social_author_stat",
+    "social_author_score",
+    "social_post_comment",
+    "social_stock_topic",
+)
 SCORE_DATE = date(2026, 11, 27)
 
 

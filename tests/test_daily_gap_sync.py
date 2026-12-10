@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
+from quant.data.ingestion import daily_sync
 from quant.data.ingestion.daily_sync import (
     ExactSyncCancelled,
     iter_symbols_exact_parallel,
@@ -19,6 +20,16 @@ from quant.data.store import read_daily, read_daily_range, store_daily
 from quant.tasks.ingest import execute_daily_ingest, normalize_ingest_params
 
 SYMBOL = "000001.SZ"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_external_probes(monkeypatch):
+    """测试默认不访问停复牌公告，需要时由用例自行覆盖。"""
+    monkeypatch.setattr(
+        "akshare.news_trade_notify_suspend_baidu",
+        lambda date: pd.DataFrame(columns=["股票代码", "停牌时间", "复牌时间"]),
+    )
+    daily_sync._suspend_feed_cache.clear()
 
 
 def _frame(days, *, volume=100, tradestatus=1):
@@ -48,6 +59,12 @@ def _controlled_test_worker(
         time.sleep(0.05)
     store_daily(Path(data_dir), symbol, _frame([start]))
     connection.send(("ok", 1, None))
+
+
+def _double_source_failure_worker(
+    data_dir, log_dir, symbol, start, end, expected_days, connection, **kwargs
+):
+    connection.send(("error", 0, "RuntimeError: 双源均失败"))
 
 
 class _FakeOrchestrator:
@@ -107,7 +124,8 @@ def test_exact_sync_fills_middle_gap_by_requesting_only_missing_day(tmp_path):
     item = sync_symbol_exact(orchestrator, tmp_path, SYMBOL, start, date(2024, 1, 5), days)
 
     assert item[2] == "ok"
-    assert orchestrator.calls == [(SYMBOL, missing_day, missing_day)]
+    # 多取一个前置交易日，让适配器能算出缺口首日的涨跌幅/振幅
+    assert orchestrator.calls == [(SYMBOL, date(2024, 1, 2), missing_day)]
     stored = read_daily(tmp_path, SYMBOL)
     assert stored is not None
     assert set(stored["date"]) == days
@@ -124,8 +142,8 @@ def test_exact_sync_requests_only_consecutive_missing_segments(tmp_path):
 
     assert item[2] == "ok"
     assert orchestrator.calls == [
-        (SYMBOL, date(2024, 1, 2), date(2024, 1, 3)),
-        (SYMBOL, date(2024, 1, 5), date(2024, 1, 6)),
+        (SYMBOL, date(2024, 1, 1), date(2024, 1, 3)),
+        (SYMBOL, date(2024, 1, 4), date(2024, 1, 6)),
     ]
     stored = read_daily(tmp_path, SYMBOL)
     assert stored is not None
@@ -217,6 +235,255 @@ def test_exact_sync_missing_after_refill_is_failure(tmp_path):
 
     assert item[2].startswith("error: 回补后仍缺失 1 个交易日")
     assert "2024-01-03" in item[2]
+
+
+def test_exact_sync_halted_stock_missing_days_is_empty(tmp_path):
+    halted_day = date(2024, 1, 2)
+    missing_day = date(2024, 1, 3)
+    store_daily(tmp_path, SYMBOL, _frame([halted_day], volume=0, tradestatus=0))
+    orchestrator = _FakeOrchestrator(_frame([halted_day]))
+
+    item = sync_symbol_exact(
+        orchestrator,
+        tmp_path,
+        SYMBOL,
+        date(2024, 1, 1),
+        missing_day,
+        {halted_day, missing_day},
+    )
+
+    assert item == (SYMBOL, 0, "empty")
+    assert len(orchestrator.calls) == 1
+
+
+def test_exact_sync_halted_stock_double_source_failure_is_empty(tmp_path):
+    class EmptySource:
+        def fetch_daily(self, symbol, start, end):
+            return pd.DataFrame()
+
+    halted_day = date(2024, 1, 2)
+    store_daily(tmp_path, SYMBOL, _frame([halted_day], volume=0, tradestatus=0))
+    orchestrator = SourceOrchestrator(
+        primary=EmptySource(), fallback=EmptySource(), log_dir=tmp_path / "logs"
+    )
+
+    item = sync_symbol_exact(
+        orchestrator,
+        tmp_path,
+        SYMBOL,
+        date(2024, 1, 1),
+        date(2024, 1, 3),
+        {halted_day, date(2024, 1, 3)},
+    )
+
+    assert item == (SYMBOL, 0, "empty")
+
+
+def test_exact_sync_trading_stock_missing_days_still_fail(tmp_path):
+    trading_day = date(2024, 1, 2)
+    store_daily(tmp_path, SYMBOL, _frame([trading_day]))
+    orchestrator = _FakeOrchestrator(_frame([trading_day]))
+
+    item = sync_symbol_exact(
+        orchestrator,
+        tmp_path,
+        SYMBOL,
+        date(2024, 1, 1),
+        date(2024, 1, 3),
+        {trading_day, date(2024, 1, 3)},
+    )
+
+    assert item[2].startswith("error: 回补后仍缺失 1 个交易日")
+
+
+def _frame_without_status(days):
+    days = list(days)
+    return pd.DataFrame(
+        {
+            "date": days,
+            "close": [1.0] * len(days),
+            "volume": [100] * len(days),
+        }
+    )
+
+
+def test_exact_sync_tail_gap_without_status_uses_quote_probe(tmp_path, monkeypatch):
+    """北交所等无 tradestatus 的标的：快照状态为停牌时尾部缺口按空数据跳过。"""
+    last_bar = date(2024, 1, 2)
+    missing_day = date(2024, 1, 3)
+    store_daily(tmp_path, SYMBOL, _frame_without_status([last_bar]))
+    orchestrator = _FakeOrchestrator(_frame([last_bar]))
+    probed = []
+
+    def fake_probe(symbol):
+        probed.append(symbol)
+        return True
+
+    monkeypatch.setattr("quant.data.ingestion.daily_sync._quote_suspended", fake_probe)
+
+    item = sync_symbol_exact(
+        orchestrator, tmp_path, SYMBOL, last_bar, missing_day, {last_bar, missing_day}
+    )
+
+    assert item == (SYMBOL, 0, "empty")
+    assert probed == [SYMBOL]
+
+
+def test_exact_sync_tail_gap_without_status_keeps_failure_when_trading(tmp_path, monkeypatch):
+    """快照未停牌时尾部缺口仍按失败处理，不能静默吞掉真实数据缺口。"""
+    last_bar = date(2024, 1, 2)
+    missing_day = date(2024, 1, 3)
+    store_daily(tmp_path, SYMBOL, _frame_without_status([last_bar]))
+    orchestrator = _FakeOrchestrator(_frame([last_bar]))
+    monkeypatch.setattr("quant.data.ingestion.daily_sync._quote_suspended", lambda symbol: False)
+
+    item = sync_symbol_exact(
+        orchestrator, tmp_path, SYMBOL, last_bar, missing_day, {last_bar, missing_day}
+    )
+
+    assert item[2].startswith("error: 回补后仍缺失 1 个交易日")
+
+
+def test_exact_sync_internal_gap_without_status_never_probes_quote(tmp_path, monkeypatch):
+    """内部缺口不查快照：最后一根日线之前缺数据一律按失败处理。"""
+    store_daily(
+        tmp_path,
+        SYMBOL,
+        _frame_without_status([date(2024, 1, 2), date(2024, 1, 5)]),
+    )
+    orchestrator = _FakeOrchestrator(_frame([date(2024, 1, 2), date(2024, 1, 5)]))
+    probed = []
+    monkeypatch.setattr(
+        "quant.data.ingestion.daily_sync._quote_suspended",
+        lambda symbol: probed.append(symbol) or True,
+    )
+
+    item = sync_symbol_exact(
+        orchestrator,
+        tmp_path,
+        SYMBOL,
+        date(2024, 1, 2),
+        date(2024, 1, 5),
+        {date(2024, 1, 2), date(2024, 1, 4), date(2024, 1, 5)},
+    )
+
+    assert "2024-01-04" in item[2]
+    assert probed == []
+
+
+def test_quote_suspended_reads_tencent_status_mark(monkeypatch):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            fields = [""] * 41
+            fields[1] = "*ST田野"
+            fields[3] = "1.00"
+            fields[6] = "0"
+            fields[40] = "S"
+            body = "~".join(fields)
+            return f'v_bj920023="{body}";'.encode("gbk")
+
+    called = []
+
+    def fake_urlopen(request, timeout):
+        called.append(request.full_url)
+        return Response()
+
+    monkeypatch.setattr("quant.data.ingestion.daily_sync.urllib.request.urlopen", fake_urlopen)
+    from quant.data.ingestion.daily_sync import _quote_suspended
+
+    assert _quote_suspended("920023.BJ") is True
+    assert called == ["https://qt.gtimg.cn/q=bj920023"]
+    assert _quote_suspended("600000") is False
+
+
+def test_exact_sync_internal_gap_covered_by_suspension_announcement_is_empty(tmp_path, monkeypatch):
+    """复牌后停牌日无法补回：公告确认停牌的内部缺口按空数据跳过。"""
+
+    def fake_records(day):
+        if day == date(2024, 1, 3):
+            return [("000001", date(2024, 1, 3), date(2024, 1, 4))]
+        return []
+
+    monkeypatch.setattr("quant.data.ingestion.daily_sync._suspend_records", fake_records)
+    days = {date(2024, 1, 2), date(2024, 1, 4)}
+    store_daily(tmp_path, SYMBOL, _frame_without_status(sorted(days)))
+    orchestrator = _FakeOrchestrator(_frame(sorted(days)))
+
+    item = sync_symbol_exact(
+        orchestrator,
+        tmp_path,
+        SYMBOL,
+        date(2024, 1, 2),
+        date(2024, 1, 4),
+        {*days, date(2024, 1, 3)},
+    )
+
+    assert item == (SYMBOL, 0, "empty")
+
+
+def test_suspended_by_announcement_matches_spanning_record(monkeypatch):
+    frame = pd.DataFrame(
+        {"股票代码": [920023], "停牌时间": ["2024-01-02"], "复牌时间": ["2024-01-05"]}
+    )
+    calls = []
+
+    def fake_feed(date):
+        calls.append(date)
+        return frame
+
+    monkeypatch.setattr("akshare.news_trade_notify_suspend_baidu", fake_feed)
+
+    assert daily_sync._suspended_by_announcement("920023.BJ", {date(2024, 1, 2), date(2024, 1, 4)})
+    cached_calls = len(calls)
+    assert daily_sync._suspended_by_announcement("920023.BJ", {date(2024, 1, 2), date(2024, 1, 4)})
+    # 公告按公告日缓存，同一缺口重复复核不再请求
+    assert len(calls) == cached_calls
+    assert not daily_sync._suspended_by_announcement("920023.BJ", {date(2024, 1, 5)})
+    assert not daily_sync._suspended_by_announcement("000001.SZ", {date(2024, 1, 3)})
+
+
+def test_suspend_records_parse_codes_and_open_ended_suspension(monkeypatch):
+    frame = pd.DataFrame(
+        {
+            "股票代码": ["000001", 920023, "300750"],
+            "停牌时间": ["2024-01-02", "2024-01-03", None],
+            "复牌时间": ["2024-01-04", None, "2024-01-05"],
+        }
+    )
+    monkeypatch.setattr("akshare.news_trade_notify_suspend_baidu", lambda date: frame)
+    daily_sync._suspend_feed_cache.clear()
+
+    records = daily_sync._suspend_records(date(2024, 1, 3))
+
+    assert records == [
+        ("000001", date(2024, 1, 2), date(2024, 1, 4)),
+        ("920023", date(2024, 1, 3), None),
+    ]
+    assert daily_sync._suspend_records(date(2024, 1, 3)) == records
+
+
+def test_exact_sync_halted_stock_internal_gap_still_fails(tmp_path):
+    halted_day = date(2024, 1, 5)
+    store_daily(tmp_path, SYMBOL, _frame([halted_day], volume=0, tradestatus=0))
+    orchestrator = _FakeOrchestrator(_frame([halted_day]))
+
+    item = sync_symbol_exact(
+        orchestrator,
+        tmp_path,
+        SYMBOL,
+        date(2024, 1, 2),
+        halted_day,
+        {date(2024, 1, 2), halted_day},
+    )
+
+    assert item[2].startswith("error: 回补后仍缺失 1 个交易日")
+    assert "2024-01-02" in item[2]
 
 
 def test_exact_sync_merges_fallback_suspension_rows(tmp_path):
@@ -442,6 +709,43 @@ def test_execute_retry_chain_success_remains_skipped(tmp_path, monkeypatch):
     assert orchestrator.calls == []
 
 
+def test_execute_treats_halted_empty_result_as_skipped(tmp_path, monkeypatch):
+    day = date(2024, 1, 2)
+    conn = _FakeConnection({SYMBOL: date(2000, 1, 1)})
+    service = _FakeTaskService("once")
+    monkeypatch.setattr("quant.tasks.ingest.open_days", lambda *args: {day})
+
+    def halted_results(*args, **kwargs):
+        kwargs["on_start"](SYMBOL)
+        yield (
+            (SYMBOL, 0, "empty"),
+            {
+                "expected_days": 1,
+                "missing_days": 1,
+                "remaining_days": 1,
+            },
+        )
+
+    monkeypatch.setattr("quant.tasks.ingest.iter_symbols_exact_parallel", halted_results)
+
+    execute_daily_ingest(
+        task_service=service,
+        task_id=1,
+        connect_fn=lambda: conn,
+        data_dir=tmp_path,
+        params={"symbols": [SYMBOL], "start": day.isoformat(), "end": day.isoformat()},
+    )
+
+    assert service.terminal[0] == "succeeded"
+    assert service.terminal[1]["empty"] == 1
+    assert service.terminal[1]["failures"] == {}
+    unit_key, status, kwargs = service.work_records[-1]
+    assert unit_key == f"symbol:{SYMBOL}"
+    assert status == "skipped"
+    assert kwargs["error"] is None
+    assert kwargs["result"]["status"] == "empty"
+
+
 def test_ingest_backfill_days_default_zero_and_validation():
     normalized = normalize_ingest_params({"symbols": [SYMBOL]})
     assert normalized["backfill_days"] == 30
@@ -510,6 +814,29 @@ def test_exact_parallel_abnormal_exit_is_isolated(tmp_path):
 
     assert "exitcode=7" in results[0][0][2]
     assert results[1][0][2] == "ok"
+
+
+def test_exact_parallel_halted_stock_worker_error_is_empty(tmp_path):
+    halted_day = date(2024, 1, 2)
+    store_daily(tmp_path, SYMBOL, _frame([halted_day], volume=0, tradestatus=0))
+
+    results = list(
+        iter_symbols_exact_parallel(
+            tmp_path,
+            [SYMBOL],
+            halted_day,
+            date(2024, 1, 3),
+            {SYMBOL: {halted_day, date(2024, 1, 3)}},
+            end_by_symbol={SYMBOL: date(2024, 1, 3)},
+            workers=1,
+            symbol_timeout_seconds=10,
+            log_dir=tmp_path / "logs",
+            _worker_target=_double_source_failure_worker,
+        )
+    )
+
+    assert results[0][0] == (SYMBOL, 0, "empty")
+    assert results[0][1]["remaining_days"] == 1
 
 
 def test_exact_parallel_yields_completed_results_out_of_order(tmp_path):

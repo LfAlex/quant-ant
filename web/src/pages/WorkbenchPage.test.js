@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import dayjs from "dayjs";
 import {
+  activeStrategyRows,
   buildDailyPipelineParams,
   buildDefinitionBody,
   buildDependencyOptions,
@@ -19,8 +20,20 @@ import {
   scheduleText,
 } from "./WorkbenchPage.jsx";
 
-describe("task definition schedule defaults and text", () => {
-  it("defaults every template to trading-day T with offset zero", () => {
+describe("task strategy options", () => {
+  it("keeps only active strategies for the backtest strategy picker", () => {
+    expect(
+      activeStrategyRows([
+        { strategy_id: 1, name: "A", status: "active" },
+        { strategy_id: 2, name: "B", status: "draft" },
+        { strategy_id: 3, name: "C", status: "retired" },
+      ]).map((row) => row.strategy_id)
+    ).toEqual([1]);
+    expect(activeStrategyRows(null)).toEqual([]);
+  });
+});
+
+describe("task definition schedule defaults and text", () => {  it("defaults every template to trading-day T with offset zero", () => {
     expect(defaultTradeDateOffset("daily_ingest")).toBe(0);
     expect(defaultTradeDateOffset("replay_ingest")).toBe(0);
     expect(defaultTradeDateOffset("daily_pipeline")).toBe(0);

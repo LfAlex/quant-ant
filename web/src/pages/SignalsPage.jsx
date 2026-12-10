@@ -18,7 +18,8 @@ import {
   Typography,
   message,
 } from "antd";
-import EChart from "../components/EChart.jsx";
+import dayjs from "dayjs";
+import EChart from "../components/EChart.jsx";import MarketVolumePanel from "../components/MarketVolumePanel.jsx";
 import StockLink from "../components/StockLink.jsx";
 import StockSearch from "../components/StockSearch.jsx";
 import StockKLineChart from "../components/StockKLineChart.jsx";
@@ -68,9 +69,9 @@ const INDEX_PERIODS = [
 
 const MINUTE_PERIODS = ["1", "5", "10", "15", "30", "60"];
 
-function MarketIndexPanel() {
+function MarketIndexPanel({ embedded = false }) {
   const [symbol, setSymbol] = useState(MARKET_INDEXES[0].symbol);
-  const [period, setPeriod] = useState("intraday");
+  const [period, setPeriod] = useState("day");
   const [payload, setPayload] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -96,8 +97,8 @@ function MarketIndexPanel() {
     };
   }, [period, symbol]);
 
-  return (
-    <Card title="大盘指数">
+  const content = (
+    <>
       {/* 先选指数，再选周期：指数决定了数据可用范围，顺序不能反 */}
       <Tabs
         activeKey={symbol}
@@ -134,6 +135,38 @@ function MarketIndexPanel() {
           indicators={INDEX_INDICATORS}
         />
       )}
+    </>
+  );
+  return embedded ? <div>{content}</div> : <Card title="大盘指数">{content}</Card>;
+}
+
+// 大盘指数 / 市场量能共用一个大容器：两个面板始终挂载（进入页面即并发预加载），
+// 切换只改 CSS 可见性 —— 不卸载组件、不重发请求，也不用 display:none 让图表拿到 0 尺寸。
+export function MarketBoard() {
+  const [tab, setTab] = useState("index");
+  return (
+    <Card className="market-switcher">
+      <div className="market-switcher-head">
+        <Segmented
+          value={tab}
+          onChange={setTab}
+          options={[
+            { label: "大盘指数", value: "index" },
+            { label: "市场量能", value: "volume" },
+          ]}
+        />
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          两个模块默认同时加载，切换无需等待
+        </Typography.Text>
+      </div>
+      <div className="market-pane-stack">
+        <div className={`market-pane ${tab === "index" ? "is-active" : ""}`}>
+          <MarketIndexPanel embedded />
+        </div>
+        <div className={`market-pane ${tab === "volume" ? "is-active" : ""}`}>
+          <MarketVolumePanel embedded />
+        </div>
+      </div>
     </Card>
   );
 }
@@ -243,6 +276,10 @@ export default function SignalsPage() {
           return;
         }
         setPayload(signalsPayload);
+        // 未指定日期时后端返回最近有数据的交易日，把它回填到日期条件里，口径可见。
+        if (signalsPayload.trade_date) {
+          setTradeDate((previous) => previous || dayjs(signalsPayload.trade_date));
+        }
         setHitTracking(tracking);
         setSelectedSymbol((previous) => {
           if (symbolParam && signalsPayload.signals.some((row) => row.symbol === symbolParam)) {
@@ -463,7 +500,7 @@ export default function SignalsPage() {
         </div>
       </Card>
 
-      <MarketIndexPanel />
+      <MarketBoard />
 
       <div className="stat-grid">
         <Card>
@@ -525,7 +562,7 @@ export default function SignalsPage() {
               loading={loading}
               dataSource={signals}
               columns={columns}
-              pagination={{ pageSize: 20, showSizeChanger: false }}
+              pagination={{ defaultPageSize: 20, showSizeChanger: false }}
               onRow={(record) => ({
                 onClick: () => setSelectedSymbol(record.symbol),
                 style: {

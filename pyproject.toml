@@ -25,6 +25,7 @@ dependencies = [
     "loguru>=0.7",
     "psycopg[binary]>=3.2",
     "reportlab>=4.2",
+    "lunar-python==1.4.9",
 ]
 
 [project.optional-dependencies]

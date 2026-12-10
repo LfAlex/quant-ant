@@ -460,8 +460,11 @@ def test_build_watchlist_empty_returns_empty(pg: psycopg.Connection, tmp_path: P
 def test_build_watchlist_default_requires_calendar_but_explicit_date_still_works(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("quant.watchlist.service.default_group_id", lambda conn: 1)
-    monkeypatch.setattr("quant.watchlist.service.list_items", lambda conn, group_id: [])
+    monkeypatch.setattr("quant.watchlist.service.default_group_id", lambda conn, owner_id=None: 1)
+    monkeypatch.setattr(
+        "quant.watchlist.service.list_items",
+        lambda conn, group_id, owner_id=None: [],
+    )
 
     def missing_calendar(conn, on_or_before=None) -> date:
         raise ValueError("交易日历缺失")

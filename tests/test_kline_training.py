@@ -109,6 +109,56 @@ def test_invalid_total_bars_is_rejected() -> None:
         create_snapshot(_daily(), "600000.SH", "测试银行", total_bars=30, rng=random.Random(7))
 
 
+def test_snapshot_window_can_be_limited_to_cached_minute_range() -> None:
+    raw = _daily()
+    baseline = create_snapshot(raw, "600000.SH", "测试银行", rng=random.Random(7))
+    warmup = max(0, baseline["training_start"] - 60)
+    coverage = (
+        date.fromisoformat(baseline["all_bars"][warmup]["date"]),
+        date.fromisoformat(baseline["bars"][-1]["date"]),
+    )
+
+    snapshot = create_snapshot(
+        raw, "600000.SH", "测试银行", rng=random.Random(1), minute_coverage=coverage
+    )
+    assert snapshot["training_start"] == baseline["training_start"]
+    first = date.fromisoformat(snapshot["all_bars"][warmup]["date"])
+    last = date.fromisoformat(snapshot["bars"][-1]["date"])
+    assert (first, last) == coverage
+
+    with pytest.raises(TrainingError, match="没有满足"):
+        create_snapshot(
+            raw,
+            "600000.SH",
+            "测试银行",
+            rng=random.Random(1),
+            minute_coverage=(coverage[0], coverage[0]),
+        )
+
+
+def test_snapshot_skips_windows_unaffordable_with_given_cash() -> None:
+    raw = _daily(price=100.0)
+    snapshot = create_snapshot(
+        raw,
+        "600000.SH",
+        "测试银行",
+        rng=random.Random(7),
+        affordable_cash=Decimal("13000"),
+    )
+    first_close = Decimal(str(snapshot["bars"][0]["close"]))
+    assert max_affordable_quantity("600000.SH", Decimal("13000"), first_close) >= 100
+
+    # 资金买不起一手时宁可跳过该窗口，也不推荐开局无法交易的股票。
+    with pytest.raises(TrainingError, match="历史窗口"):
+        create_snapshot(
+            raw,
+            "600000.SH",
+            "测试银行",
+            rng=random.Random(7),
+            affordable_cash=Decimal("10000"),
+        )
+
+
 def test_account_return_reflects_current_total_equity() -> None:
     session = _session()
     assert Decimal("10000") == INITIAL_CASH
@@ -202,6 +252,34 @@ def test_repeated_buy_aggregates_position_cost_and_allows_rebuy_after_partial_se
     third = session.apply_action("buy", 3, position="half")
     assert third["quantity"] > 0
     assert session.quantity == remaining + third["quantity"]
+
+
+def test_high_price_full_buy_half_sell_then_half_buy_falls_back_to_one_lot() -> None:
+    """高价股全仓买入后，半仓预算不足一手时应回退用全部现金买一手。"""
+    session = _session(price=30.0)
+    first = session.apply_action("buy", 0, position="full")
+    assert first["quantity"] > 0
+    session.apply_action("sell", 1, position="half")
+    cash_after_sell = session.cash
+    # 半仓预算买不到一手，但总现金够买一手
+    half_cash = cash_after_sell / 2
+    price = Decimal(str(first["price"]))
+    assert max_affordable_quantity(session.symbol, half_cash, price) < 100
+    third = session.apply_action("buy", 2, position="half")
+    assert third["quantity"] >= 100
+    assert third["quantity"] == max_affordable_quantity(
+        session.symbol, cash_after_sell, Decimal(str(third["price"]))
+    )
+
+
+def test_partial_sell_of_single_lot_sells_one_lot() -> None:
+    """持仓仅 1 手时半仓卖出应保底卖 1 手，而不是报数量不足。"""
+    session = _session(price=60.0)
+    session.apply_action("buy", 0, position="full")
+    assert session.quantity == 100
+    sold = session.apply_action("sell", 1, position="half")
+    assert sold["quantity"] == 100
+    assert session.quantity == 0
 
 
 @pytest.mark.parametrize(("position", "denominator"), [("half", 2), ("third", 3), ("quarter", 4)])
@@ -494,7 +572,7 @@ def test_partial_period_and_indicators_do_not_use_future_daily_prices(period: st
 
 
 @pytest.mark.parametrize("period", ["week", "month"])
-def test_tail_period_is_disabled_without_mutation(period: str) -> None:
+def test_tail_period_reveals_to_training_end_instead_of_disabling(period: str) -> None:
     session = _session()
     final_key = _period_id(session.bars[-1]["date"], period)
     session.current_index = next(
@@ -502,12 +580,20 @@ def test_tail_period_is_disabled_without_mutation(period: str) -> None:
         for index in range(0, len(session.bars) - 1)
         if _period_id(session.bars[index]["date"], period) == final_key
     )
-    assert session.next_available()[period] is False
-    assert session.next_available()["day"] is True
-    before = session.to_response(period)  # type: ignore[arg-type]
-    with pytest.raises(TrainingConflict, match="切换日线"):
-        session.apply_action("hold", 0, period)  # type: ignore[arg-type]
-    assert session.to_response(period) == before  # type: ignore[arg-type]
+    # 尾段没有下一个周/月时不再禁用操作，直接揭示到训练结束。
+    assert session.next_available()[period] is True
+    record = session.apply_action("hold", 0, period)  # type: ignore[arg-type]
+    assert record["revealed_index"] == len(session.bars) - 1
+    assert session.current_index == len(session.bars) - 1
+    assert session.status == "finished"
+
+
+def test_last_training_day_has_no_tradable_period() -> None:
+    session = _session()
+    session.current_index = len(session.bars) - 1
+    assert not any(session.next_available().values())
+    with pytest.raises(TrainingConflict, match="最后一个交易日"):
+        session.apply_action("hold", 0, "week")
 
 
 def test_v3_active_session_keeps_legacy_warmup_progress() -> None:
@@ -669,6 +755,20 @@ def test_v5_partial_daily_view_does_not_use_future_daily_or_minute_prices() -> N
     assert session.to_response("week")["bars"][-1] == before
 
 
+@pytest.mark.parametrize("period", ["week", "month"])
+def test_v5_tail_period_remains_actionable(period: str) -> None:
+    session = _v5_session()
+    keys = [_period_id(bar["date"], period) for bar in session.bars]
+    decision = keys.index(keys[-2])  # 倒数第二个周期：下一次操作即进入尾段
+    session.current_index = decision
+    session.minute_cursor = session._minute_day_bounds(decision)[1]
+    assert session.next_available()[period] is True
+    record = session.apply_action("hold", 0, period)  # type: ignore[arg-type]
+    assert record["revealed_index"] == len(session.bars) - 1
+    assert session.minute_cursor == len(session.minute_bars) - 1
+    assert session.status == "finished"
+
+
 def test_v5_chip_distribution_uses_only_revealed_partial_day() -> None:
     session = _v5_session()
     session.apply_action("hold", 0, "5")
@@ -756,3 +856,28 @@ def test_v5_minute_history_pages_use_period_cursor_and_reject_missing_days() -> 
     minutes = minutes[minutes["datetime"].dt.date.astype(str) != missing_day]
     with pytest.raises(TrainingError, match="逐日对应"):
         create_minute_snapshot(daily, minutes)
+
+
+def test_custom_ma_windows_apply_to_daily_weekly_and_minute_views() -> None:
+    session = _session()
+    windows = (3, 7)
+    for period in ("day", "week", "month"):
+        last = session.to_response(period, ma_windows=windows)["bars"][-1]
+        assert set(last["ma"]) == {"3", "7"}
+        assert last["ma"]["3"] is not None
+
+    assert set(session.to_response("day")["bars"][-1]["ma"]) == {"5", "10", "20", "60"}
+
+    session.finish(0)
+    page = session.bar_page(10, "before", 5, ma_windows=windows)
+    assert page["bars"]
+    assert all(set(bar["ma"]) == {"3", "7"} for bar in page["bars"])
+
+    minute = _v5_session()
+    payload = minute.to_response("intraday", ma_windows=windows)
+    assert payload["bars"]
+    assert all(set(bar["ma"]) == {"3", "7"} for bar in payload["bars"])
+    first_cursor = payload["bars"][0]["cursor"]
+    minute_page = minute.bar_page(first_cursor, "before", 3, period="5", ma_windows=windows)
+    assert minute_page["bars"]
+    assert all(set(bar["ma"]) == {"3", "7"} for bar in minute_page["bars"])

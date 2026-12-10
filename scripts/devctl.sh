@@ -5,6 +5,7 @@
 #   scripts/devctl.sh start   [all|api|web]   # 后台启动（默认 all）
 #   scripts/devctl.sh stop    [all|api|web]   # 优雅停止，10 秒后强杀
 #   scripts/devctl.sh restart [all|api|web]
+#   scripts/devctl.sh lan                     # 局域网启动 Web，供同 Wi-Fi 的 iPad/手机访问
 #   scripts/devctl.sh status                  # 进程 / 端口 / 健康检查
 #   scripts/devctl.sh logs    [api|web] [-f]  # 查看日志，-f 跟随
 #   scripts/devctl.sh build                   # 构建前端产物，由 API 托管
@@ -18,6 +19,7 @@ RUN_DIR="$ROOT/.run"
 LOG_DIR="$ROOT/logs/dev"
 API_PORT="${API_PORT:-8000}"
 WEB_PORT="${WEB_PORT:-5173}"
+WEB_HOST="${WEB_HOST:-127.0.0.1}"
 API_PID="$RUN_DIR/api.pid"
 WEB_PID="$RUN_DIR/web.pid"
 API_LOG="$LOG_DIR/api.log"
@@ -185,13 +187,13 @@ start_web() {
     check_web_env || return 1
 
     # 直接跑 vite.js 而非 npm run dev，避免 npm 包一层导致 PID 与信号传递失真
-    nohup bash -c "cd '$ROOT/web' && exec '$NODE' '$VITE_JS' --host 127.0.0.1 --port '$WEB_PORT'" \
+    nohup bash -c "cd '$ROOT/web' && exec '$NODE' '$VITE_JS' --host '$WEB_HOST' --port '$WEB_PORT'" \
         >>"$WEB_LOG" 2>&1 &
     pid=$!
     echo "$pid" >"$WEB_PID"
 
     if wait_port "$WEB_PORT" 40; then
-        info "Web   已启动  pid $pid  http://127.0.0.1:$WEB_PORT  (日志 $WEB_LOG)"
+        info "Web   已启动  pid $pid  http://127.0.0.1:$WEB_PORT  (监听 $WEB_HOST，日志 $WEB_LOG)"
         return 0
     fi
     err "Web 40 秒内未监听 ${WEB_PORT}，最近日志："
@@ -275,6 +277,45 @@ show_status() {
 
 # ---------- 入口 ----------
 
+lan_ip() {
+    local iface ip
+    iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
+    if [ -n "$iface" ]; then
+        ip="$(ipconfig getifaddr "$iface" 2>/dev/null)"
+        [ -n "$ip" ] && { printf '%s' "$ip"; return 0; }
+    fi
+    for iface in en0 en1 en2; do
+        ip="$(ipconfig getifaddr "$iface" 2>/dev/null)"
+        [ -n "$ip" ] && { printf '%s' "$ip"; return 0; }
+    done
+    return 1
+}
+
+# 局域网模式：Web 监听 0.0.0.0 供同 Wi-Fi 设备访问；API 仍只监听本机，由 Vite 代理。
+cmd_lan() {
+    local ip
+    if [ -n "$(port_pids "$API_PORT")" ] \
+        && curl -s -o /dev/null -m 3 "http://127.0.0.1:$API_PORT/healthz" 2>/dev/null; then
+        info "API   已在监听 $API_PORT，复用现有进程"
+    else
+        info "API   未就绪，先启动本机 API ..."
+        start_api || return 1
+    fi
+
+    stop_web
+    WEB_HOST=0.0.0.0 start_web || return 1
+
+    ip="$(lan_ip)"
+    echo
+    if [ -n "$ip" ]; then
+        info "局域网访问  http://$ip:$WEB_PORT"
+        info "同一 Wi-Fi 的 iPad / 手机打开上面地址；连不上时先允许 macOS 防火墙放行 node。"
+    else
+        info "未取到局域网 IP：用 ipconfig getifaddr en0 查看后访问 http://<IP>:$WEB_PORT"
+    fi
+    info "API 仍只监听 127.0.0.1:$API_PORT，由 Vite 代理 /api、/healthz、/ws。"
+}
+
 usage() {
     sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
@@ -326,6 +367,7 @@ case "${1:-}" in
     start) shift; cmd_start "$@" ;;
     stop) shift; cmd_stop "$@" ;;
     restart) shift; cmd_restart "$@" ;;
+    lan) cmd_lan ;;
     status) show_status ;;
     logs) shift; cmd_logs "$@" ;;
     build) cmd_build ;;

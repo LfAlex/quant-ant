@@ -187,8 +187,15 @@ class Matcher:
         self,
         order: Order,
         bar: BarData,
+        fill_base: Decimal | None = None,
     ) -> Decimal:
-        """计算成交价格。"""
+        """计算成交价格。
+
+        `fill_base` 供止损/止盈等触发单使用：成交价以触发价为基准，
+        仍在子类里叠加滑点与冲击成本。
+        """
+        if fill_base is not None:
+            return fill_base
         if self.deal_timing == DealTiming.T1_OPEN:
             # T+1 开盘价成交（这里简化为当前 bar 开盘价）
             return bar.open
@@ -200,6 +207,8 @@ class Matcher:
         self,
         order: Order,
         bar: BarData,
+        *,
+        fill_base: Decimal | None = None,
     ) -> Order:
         """撮合订单。"""
         market_rule = self.get_market_rule(order.symbol)
@@ -227,7 +236,7 @@ class Matcher:
 
         # 计算成交数量和价格
         fill_qty = self.calculate_fill_quantity(order, bar)
-        fill_price = self.calculate_fill_price(order, bar)
+        fill_price = self.calculate_fill_price(order, bar, fill_base)
 
         # 更新订单状态
         order.filled_quantity += fill_qty

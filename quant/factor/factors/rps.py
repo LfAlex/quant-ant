@@ -41,3 +41,32 @@ def rps_120(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         return pd.DataFrame()
     ret = close.pct_change(window, fill_method=None)
     return ret.rank(axis=1, pct=True)  # type: ignore[return-value]
+
+
+@register_factor_decorator(
+    name="rps_20",
+    display_name="20日相对强度",
+    description=(
+        "定义：个股20日涨幅在当日样本中的相对位置，输出0—1的截面百分位。"
+        "计算：先以fill_method=None计算20交易日收盘价涨跌幅，再按交易日rank(axis=1, pct=True)；"
+        "与rps_120同族不同窗口，输出为小数（手册RPS 80对应0.80）。"
+        "数据：FactorData.qfq_close前复权日线收盘价面板。"
+        "判断意义：越接近1代表短期涨幅越领先，用于趋势回踩类战法的相对强度过滤。"
+    ),
+    category="tech",
+    params={"window": 20},
+    preprocess=["zscore"],
+    metadata={
+        "definition": "20 日涨幅截面百分位",
+        "family": "momentum",
+        "history_days": 60,
+    },
+)
+def rps_20(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
+    """RPS20 = 20 日涨幅的截面 rank(pct=True)。"""
+    window = int(params.get("window", 20))
+    close = data.qfq_close
+    if close is None or close.empty:
+        return pd.DataFrame()
+    ret = close.pct_change(window, fill_method=None)
+    return ret.rank(axis=1, pct=True)  # type: ignore[return-value]

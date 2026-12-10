@@ -17,6 +17,7 @@ import {
 } from "antd";
 import { DownloadOutlined } from "@ant-design/icons";
 import EChart from "../components/EChart.jsx";
+import StockLink from "../components/StockLink.jsx";
 import { api, downloadPdf, errorText } from "../api.js";
 import useLatestTradeDate from "../hooks/useLatestTradeDate.js";
 
@@ -179,7 +180,7 @@ export function compareNullableNumbers(left, right) {
 
 export function buildEtfColumns(proxy) {
   return [
-    { title: "ETF", dataIndex: "name", width: 180 },
+    { title: "ETF", dataIndex: "name", width: 180, render: (value, row) => <StockLink symbol={row.symbol} name={value} showCode={false} /> },
     { title: "代码", dataIndex: "symbol", width: 110 },
     ...(proxy?.trade_dates || []).map((day, index) => ({
       title: day.slice(5),
@@ -209,7 +210,7 @@ export function buildEtfColumns(proxy) {
 }
 
 export default function MarketPage() {
-  const { tradeDate, setTradeDate, error: calendarError } = useLatestTradeDate();
+  const { tradeDate, setTradeDate, error: calendarError } = useLatestTradeDate(undefined, { dataOnly: true });
   const [payload, setPayload] = useState(null);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(null);
@@ -619,7 +620,7 @@ export default function MarketPage() {
               dataSource={nationalTeamProxy.items}
               columns={etfColumns}
               scroll={{ x: 760 }}
-              pagination={{ pageSize: 8, showSizeChanger: false }}
+              pagination={{ defaultPageSize: 8, showSizeChanger: false }}
             />
           </>
         ) : (
@@ -634,7 +635,7 @@ export default function MarketPage() {
           dataSource={industryRows}
           columns={industryColumns}
           scroll={{ x: 1000 }}
-          pagination={{ pageSize: 10, showSizeChanger: false }}
+          pagination={{ defaultPageSize: 10, showSizeChanger: false }}
           locale={{ emptyText: <Empty description="暂无行业明细" /> }}
         />
       </Card>

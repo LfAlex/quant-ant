@@ -198,13 +198,18 @@ class _FakeRepo:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
 
-    def lineage(self, strategy_id: int) -> dict[str, Any]:
+    def lineage(self, strategy_id: int, owner_id: int | None = None) -> dict[str, Any]:
         self.calls.append(("lineage", strategy_id))
         if strategy_id != 7:
             raise NotFound(f"策略 {strategy_id} 不存在")
         return dict(LINEAGE)
 
-    def replay_lineage(self, strategy_id: int, snapshot: date | None = None) -> dict[str, Any]:
+    def replay_lineage(
+        self,
+        strategy_id: int,
+        snapshot: date | None = None,
+        owner_id: int | None = None,
+    ) -> dict[str, Any]:
         self.calls.append(("replay_lineage", (strategy_id, snapshot)))
         return {
             **LINEAGE,

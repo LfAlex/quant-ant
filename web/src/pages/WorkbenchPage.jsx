@@ -29,6 +29,7 @@ import { PlayCircleOutlined, QuestionCircleOutlined, ReloadOutlined } from "@ant
 import dayjs from "dayjs";
 import { api, errorText } from "../api.js";
 import StockSearch from "../components/StockSearch.jsx";
+import { useStockDrawer } from "../components/stockDrawerContext.js";
 import useLatestTradeDate from "../hooks/useLatestTradeDate.js";
 
 const TEMPLATES = [
@@ -37,6 +38,10 @@ const TEMPLATES = [
   { value: "strategy_backtest", label: "策略回测" },
   { value: "daily_pipeline", label: "日终主链路" },
   { value: "board_refresh", label: "板块归属刷新" },
+  { value: "index_refresh", label: "大盘指数刷新" },
+  { value: "social_ingest", label: "社区舆情采集" },
+  { value: "social_watch", label: "博主发言监听" },
+  { value: "walk_forward", label: "策略复验（walk-forward）" },
 ];
 
 const DAILY_PIPELINE_HELP = (
@@ -112,6 +117,10 @@ export function defaultTradeDateOffset() {
 
 export function defaultAutoRetryLimit(template) {
   return template === "daily_ingest" ? 3 : 0;
+}
+
+export function activeStrategyRows(rows) {
+  return (Array.isArray(rows) ? rows : []).filter((row) => row?.status === "active");
 }
 
 export function formatTradeDateOffset(offset) {
@@ -257,7 +266,7 @@ export async function deleteTaskDefinition(client, definitionId) {
 export default function WorkbenchPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const { tradeDate: latestTradeDate, error: calendarError } = useLatestTradeDate();
+  const { tradeDate: latestTradeDate, error: calendarError } = useLatestTradeDate(undefined, { dataOnly: true });
   const [template, setTemplate] = useState(() => validTemplate(searchParams.get("template")));
   const [name, setName] = useState("");
   const [ingestRange, setIngestRange] = useState([dayjs("2007-01-01"), null]);
@@ -265,6 +274,7 @@ export default function WorkbenchPage() {
   const [backtestRange, setBacktestRange] = useState();
   const [stockScope, setStockScope] = useState("symbols");
   const [stocks, setStocks] = useState([]);
+  const drawer = useStockDrawer();
   const [channels, setChannels] = useState(REPLAY_CHANNELS.map((item) => item.value));
   const [tradeDate, setTradeDate] = useState(null);
   const [mode, setMode] = useState("manual");
@@ -293,6 +303,11 @@ export default function WorkbenchPage() {
   const [autoRetryLimit, setAutoRetryLimit] = useState(() => defaultAutoRetryLimit(validTemplate(searchParams.get("template"))));
   const [autoRetryIntervalSeconds, setAutoRetryIntervalSeconds] = useState(300);
   const [dependsOnDefinitionIds, setDependsOnDefinitionIds] = useState([]);
+  const [wfStrategyId, setWfStrategyId] = useState(null);
+  const [wfFolds, setWfFolds] = useState(4);
+  const [wfTrainMonths, setWfTrainMonths] = useState(6);
+  const [wfTestMonths, setWfTestMonths] = useState(3);
+  const [wfRebalance, setWfRebalance] = useState("monthly");
   const [submitting, setSubmitting] = useState(false);
   const [definitions, setDefinitions] = useState([]);
   const [definitionsLoading, setDefinitionsLoading] = useState(false);
@@ -302,6 +317,7 @@ export default function WorkbenchPage() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [runDefinition, setRunDefinition] = useState(null);
   const [manualDate, setManualDate] = useState(null);
+  const activeStrategies = activeStrategyRows(strategies);
 
   const loadDefinitions = useCallback(async () => {
     setDefinitionsLoading(true);
@@ -359,15 +375,18 @@ export default function WorkbenchPage() {
         if (cancelled) return;
         const list = rows || [];
         setStrategies(list);
+        const active = activeStrategyRows(list);
         const requested = Number(searchParams.get("strategy"));
         const preferred =
-          list.find((row) => row.strategy_id === requested) ||
-          list.find((row) => row.status === "active") ||
-          list[0];
+          active.find((row) => row.strategy_id === requested) || active[0];
         if (preferred) {
           setStrategyId((current) =>
-            list.some((row) => row.strategy_id === current) ? current : preferred.strategy_id
+            active.some((row) => row.strategy_id === current)
+              ? current
+              : preferred.strategy_id
           );
+        } else {
+          setStrategyId(null);
         }
       })
       .catch((error) => message.error(`加载策略失败：${errorText(error)}`));
@@ -450,6 +469,11 @@ export default function WorkbenchPage() {
     setAutoRetryLimit(defaultAutoRetryLimit(requestedTemplate));
     setAutoRetryIntervalSeconds(300);
     setDependsOnDefinitionIds([]);
+    setWfStrategyId(null);
+    setWfFolds(4);
+    setWfTrainMonths(6);
+    setWfTestMonths(3);
+    setWfRebalance("monthly");
   };
 
   const openCreate = () => {
@@ -496,6 +520,11 @@ export default function WorkbenchPage() {
         : [latestTradeDate?.subtract(19, "day") || null, latestTradeDate]
     );
     setTradeDate(params.trade_date ? dayjs(params.trade_date) : latestTradeDate);
+    setWfStrategyId(params.strategy_id ?? null);
+    setWfFolds(params.folds ?? 4);
+    setWfTrainMonths(params.train_months ?? 6);
+    setWfTestMonths(params.test_months ?? 3);
+    setWfRebalance(params.rebalance || "monthly");
     setMode(params.mode || "manual");
     setForce(Boolean(params.force));
     setEditorOpen(true);
@@ -599,6 +628,15 @@ export default function WorkbenchPage() {
               params.start = ingestRange[0].format("YYYY-MM-DD");
               params.end = ingestRange[1].format("YYYY-MM-DD");
             }
+          } else if (template === "walk_forward") {
+            params = {
+              all_active: !wfStrategyId,
+              ...(wfStrategyId ? { strategy_id: wfStrategyId } : {}),
+              folds: wfFolds,
+              train_months: wfTrainMonths,
+              test_months: wfTestMonths,
+              rebalance: wfRebalance,
+            };
           } else if (template === "replay_ingest") {
             params = { channels, backfill_days: backfillDays };
             if (!periodic) {
@@ -881,8 +919,11 @@ export default function WorkbenchPage() {
                 <Tag
                   key={stock.symbol}
                   closable
+                  style={{ cursor: "pointer" }}
+                  onClick={() => drawer?.openStockDrawer?.({ symbol: stock.symbol, name: stock.name })}
                   onClose={(event) => {
                     event.preventDefault();
+                    event.stopPropagation();
                     setStocks((current) => current.filter((item) => item.symbol !== stock.symbol));
                   }}
                 >
@@ -1019,6 +1060,43 @@ export default function WorkbenchPage() {
               </>
             ) : null}
 
+            {template === "walk_forward" ? (
+              <>
+                <Col xs={24} md={12}>
+                  <Form.Item label="策略范围" extra="留空复验全部启用中的策略；指定单个策略则只复验该配置。">
+                    <Select
+                      allowClear
+                      value={wfStrategyId}
+                      onChange={setWfStrategyId}
+                      placeholder="全部启用策略"
+                      options={strategies.map((row) => ({ value: row.strategy_id, label: `${row.name} v${row.version} · ${row.status}` }))}
+                      notFoundContent={<Empty description="尚无策略，请到策略配置创建" />}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} md={6}>
+                  <Form.Item label="折叠数" extra="每个折叠 = 训练段 + 样本外检验段">
+                    <InputNumber value={wfFolds} onChange={(value) => setWfFolds(value ?? 4)} min={1} max={12} precision={0} style={{ width: "100%" }} />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} md={6}>
+                  <Form.Item label="训练月数">
+                    <InputNumber value={wfTrainMonths} onChange={(value) => setWfTrainMonths(value ?? 6)} min={1} max={36} precision={0} style={{ width: "100%" }} />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} md={6}>
+                  <Form.Item label="样本外月数">
+                    <InputNumber value={wfTestMonths} onChange={(value) => setWfTestMonths(value ?? 3)} min={1} max={12} precision={0} style={{ width: "100%" }} />
+                  </Form.Item>
+                </Col>
+                <Col xs={12} md={6}>
+                  <Form.Item label="调仓频率">
+                    <Select value={wfRebalance} onChange={setWfRebalance} options={REBALANCE_OPTIONS} />
+                  </Form.Item>
+                </Col>
+              </>
+            ) : null}
+
             {template === "strategy_backtest" ? (
               <>
                 <Col xs={24} md={12}>
@@ -1039,9 +1117,9 @@ export default function WorkbenchPage() {
                       <Select
                         value={strategyId}
                         onChange={setStrategyId}
-                        placeholder="选择策略"
-                        options={strategies.map((row) => ({ value: row.strategy_id, label: `${row.name} v${row.version} · ${row.status}` }))}
-                        notFoundContent={<Empty description="尚无策略，请到策略配置创建" />}
+                        placeholder="选择激活策略"
+                        options={activeStrategies.map((row) => ({ value: row.strategy_id, label: `${row.name} v${row.version} · ${row.status}` }))}
+                        notFoundContent={<Empty description="暂无激活策略，请先到策略配置激活" />}
                       />
                     </Form.Item>
                   </Col>
@@ -1226,7 +1304,7 @@ export default function WorkbenchPage() {
           dataSource={definitions}
           columns={definitionColumns}
           scroll={{ x: 1850 }}
-          pagination={{ pageSize: 10, hideOnSinglePage: true }}
+          pagination={{ defaultPageSize: 10, hideOnSinglePage: true }}
           locale={{ emptyText: <Empty description="暂无已保存的任务配置" /> }}
           expandable={{
             expandedRowRender: (definition) => (

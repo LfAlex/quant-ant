@@ -27,6 +27,7 @@ from pydantic import (
 
 from quant.factor.preprocess import KNOWN_PREPROCESS_STEPS
 from quant.lineage import compute_dict_hash
+from quant.strategy.params import resolve_params
 
 WEIGHT_SUM_TOLERANCE = 1e-6
 VALID_BOARDS = ("主板", "创业板", "科创板", "北交所")
@@ -208,6 +209,209 @@ class ConfirmRules(BaseModel):
         return v
 
 
+class StopCondition(BaseModel):
+    """单个止损条件；join 表示与上一条件的关系（首个条件固定为 and）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["pct", "candle_low", "donchian_10", "atr", "structure", "ma_break", "box_break"]
+    join: Literal["and", "or"] = "and"
+
+
+class TakeProfitCondition(BaseModel):
+    """单个止盈条件；join 表示与上一条件的关系（首个条件固定为 and）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["fixed_r", "trailing", "climax_exit"]
+    join: Literal["and", "or"] = "and"
+
+
+class ExitRules(BaseModel):
+    """持仓退出规则；配置后回测按「买入持有到规则触发」运行。
+
+    - stop_loss_mode：pct=按持仓均价百分比止损；candle_low=按买入前最近一根
+      阳线（收盘高于开盘）的最低价止损，找不到阳线时回退到 stop_loss 百分比；
+      donchian_10=海龟离场，昨日收盘跌破前 donchian_window 日最低价则次日开盘卖出；
+      atr=入场价 − atr_stop_mult × ATR(atr_window)；structure=入场前 structure_lookback
+      日摆动低点与前阳线低点取低，再减 structure_stop_beta × ATR；
+      ma_break=收盘连续跌破均线（可留 ATR 缓冲）次日开盘卖出；
+      box_break=收盘跌破箱体下沿（可留 ATR 缓冲）次日开盘卖出
+    - stop_loss：相对持仓均价的止损跌幅（0.08 = 8%），各结构止损模式下作为兜底
+    - stop_lookback：candle_low 模式下向前寻找阳线的最大交易日数
+    - donchian_window：donchian_10 模式下回看的最低价格窗口（不含昨日）
+    - atr_stop_mult：atr 模式止损距离的 ATR 倍数（手册短线 1.5、波段 2.5）
+    - atr_window：ATR 计算窗口（默认 14）
+    - structure_lookback：structure 模式摆动低点回看交易日数
+    - structure_stop_beta：structure 模式在结构低点下方再留的 ATR 缓冲（手册 0.3–0.5）
+    - ma_break_window / ma_break_confirm_days：均线周期与连续跌破确认天数
+    - ma_break_atr_beta：均线破位需低于 MA − β×ATR，0 表示只看均线
+    - box_lookback / box_break_atr_beta：箱体回看天数与箱底下方的 ATR 缓冲
+    - trailing_take_profit：none=不跟踪；breakeven=浮盈 ≥1R 后止损上移至成本；
+      atr=吊灯止损 max(入场后最高价) − trailing_atr_mult × ATR（次日生效）；
+      ratchet=浮盈 ≥1R 上移至成本、≥2R 切吊灯，只上移不下移
+    - trailing_atr_mult：atr 跟踪止损的 ATR 倍数
+    - time_stop_requires_below_1r：为真时最长持有仅在浮盈未达 1R 时触发
+    - climax_exit：爆量滞涨/顶背驰条件止盈（须配合 exit_stack 或止盈条件启用）
+    - climax_*：爆量（量比或成交量 z-score）与滞涨/背驰判定参数
+    - exit_stack：启用分层仲裁的退出条件列表；None=保持旧顺序与旧行为
+    - stop_loss_conditions / take_profit_conditions：多条件退出；每项含类型与 join。
+      join=and 表示与上一条件同时满足，or 表示或（开启新组）；组内与、组间或，
+      因此首项之外全部 and 等价旧「全部触发」，全部 or 等价「任一触发」。
+      为空（None）时沿用 stop_loss_mode 与 take_profit_r/trailing_take_profit/climax_exit
+      的单条件口径；空列表表示该组已清空，保存接口会要求止损、止盈各至少一条。
+      止盈条件取值：fixed_r=固定 R 目标、trailing=跟踪止盈、
+      climax_exit=爆量滞涨/顶背驰止盈。最长持有仍是独立时间退出，不参与与/或
+    - d_max：ATR% 准入上限（0.15 = 15%），超过只过滤信号、不改变仓位；None=不过滤
+    - take_profit_r：止盈 = 均价 + R ×（均价 - 止损价），依赖止损价可计算
+    - max_holding_days：自买入起最长持有交易日数
+    - cooldown_days：退出后再次入选 TopN 时，冷却期内不重新买入
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    stop_loss_mode: Literal[
+        "pct", "candle_low", "donchian_10", "atr", "structure", "ma_break", "box_break"
+    ] = "pct"
+    stop_loss_conditions: list[StopCondition] | None = None
+    take_profit_conditions: list[TakeProfitCondition] | None = None
+    stop_loss: float | None = Field(default=None, gt=0, le=0.5)
+    stop_lookback: int = Field(default=10, ge=1, le=60)
+    donchian_window: int = Field(default=10, ge=2, le=120)
+    atr_stop_mult: float = Field(default=2.0, gt=0, le=10)
+    atr_window: int = Field(default=14, ge=5, le=120)
+    structure_lookback: int = Field(default=20, ge=2, le=120)
+    structure_stop_beta: float = Field(default=0.4, ge=0, le=1)
+    ma_break_window: int = Field(default=20, ge=2, le=250)
+    ma_break_confirm_days: int = Field(default=1, ge=1, le=10)
+    ma_break_atr_beta: float = Field(default=0.3, ge=0, le=2)
+    box_lookback: int = Field(default=20, ge=2, le=250)
+    box_break_atr_beta: float = Field(default=0.5, ge=0, le=2)
+    trailing_take_profit: Literal["none", "breakeven", "atr", "ratchet"] = "none"
+    trailing_atr_mult: float = Field(default=2.0, gt=0, le=10)
+    time_stop_requires_below_1r: bool = False
+    climax_exit: bool = False
+    climax_volume_ratio: float = Field(default=2.5, gt=1, le=20)
+    climax_volume_z: float = Field(default=3.0, ge=0, le=10)
+    climax_stall_gain: float = Field(default=0.01, ge=0, le=0.2)
+    climax_shadow_ratio: float = Field(default=2.0, gt=0, le=20)
+    climax_divergence_lookback: int = Field(default=20, ge=2, le=120)
+    exit_stack: (
+        list[
+            Literal[
+                "ma_break",
+                "box_break",
+                "climax_exit",
+                "trailing",
+                "stop_loss",
+                "take_profit",
+                "donchian_exit",
+                "max_holding",
+            ]
+        ]
+        | None
+    ) = None
+    d_max: float | None = Field(default=None, gt=0, le=0.5)
+    take_profit_r: float | None = Field(default=None, gt=0, le=20)
+    max_holding_days: int | None = Field(default=None, ge=1, le=504)
+    cooldown_days: int = Field(default=0, ge=0, le=120)
+
+    @field_validator("exit_stack")
+    @classmethod
+    def _check_exit_stack(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return v
+        duplicates = sorted({item for item in v if v.count(item) > 1})
+        if duplicates:
+            raise ValueError(f"exit_stack 条件重复：{duplicates}")
+        return v
+
+    @field_validator("stop_loss_conditions", "take_profit_conditions")
+    @classmethod
+    def _check_mode_lists(cls, v: list[Any] | None, info) -> list[Any] | None:
+        if v is None:
+            return v
+        # 允许整组清空（由「至少保留一个止损/止盈或最长持有」兜底校验），只拦重复类型
+        modes = [condition.mode for condition in v]
+        duplicates = sorted({mode for mode in modes if modes.count(mode) > 1})
+        if duplicates:
+            raise ValueError(f"{info.field_name} 条件重复：{duplicates}")
+        return v
+
+    def effective_stop_conditions(self) -> list[StopCondition]:
+        """本次生效的止损条件；旧配置回落到单值 stop_loss_mode。"""
+        if self.stop_loss_conditions is not None:
+            return list(self.stop_loss_conditions)
+        return [StopCondition(mode=self.stop_loss_mode)]
+
+    def effective_take_profit_conditions(self) -> list[TakeProfitCondition]:
+        """本次生效的止盈条件；旧配置由固定 R/跟踪/爆量三个开关推导。"""
+        if self.take_profit_conditions is not None:
+            return list(self.take_profit_conditions)
+        conditions: list[TakeProfitCondition] = []
+        if self.take_profit_r is not None:
+            conditions.append(TakeProfitCondition(mode="fixed_r"))
+        if self.trailing_take_profit != "none":
+            conditions.append(TakeProfitCondition(mode="trailing"))
+        if self.climax_exit:
+            conditions.append(TakeProfitCondition(mode="climax_exit"))
+        return conditions
+
+    def effective_stop_modes(self) -> list[str]:
+        return [condition.mode for condition in self.effective_stop_conditions()]
+
+    def effective_take_profit_modes(self) -> list[str]:
+        return [condition.mode for condition in self.effective_take_profit_conditions()]
+
+    def uses_multi_exit(self) -> bool:
+        return self.stop_loss_conditions is not None or self.take_profit_conditions is not None
+
+    @model_validator(mode="after")
+    def _check_rules(self) -> ExitRules:
+        if self.exit_stack is not None and self.uses_multi_exit():
+            raise ValueError(
+                "exit_stack 与 stop_loss_conditions/take_profit_conditions 不能同时配置"
+            )
+        # 首个条件没有「前一条」，统一按 and 处理，避免歧义配置进入回测
+        if self.stop_loss_conditions:
+            self.stop_loss_conditions[0].join = "and"
+        if self.take_profit_conditions:
+            self.take_profit_conditions[0].join = "and"
+
+        stops = self.effective_stop_modes()
+        take_profits = self.effective_take_profit_modes()
+        has_stop_source = self.stop_loss is not None or any(mode != "pct" for mode in stops)
+        if self.stop_loss_conditions is not None and "pct" in stops and self.stop_loss is None:
+            raise ValueError("多条件止损中的百分比止损需要 stop_loss")
+        if self.take_profit_r is not None and not has_stop_source:
+            raise ValueError("take_profit_r 需要同时配置 stop_loss（用于计算 R）")
+        if self.trailing_take_profit in ("breakeven", "ratchet") and not has_stop_source:
+            raise ValueError(
+                f"{self.trailing_take_profit} 跟踪止损需要可计算的初始止损"
+                "（stop_loss 或结构/ATR/均线/箱体止损）"
+            )
+        if (
+            self.take_profit_r is not None
+            and self.stop_loss is None
+            and all(mode in ("ma_break", "box_break") for mode in stops)
+        ):
+            raise ValueError("均线/箱体止损配 take_profit_r 时需要 stop_loss 作为 R 基准")
+        if "fixed_r" in take_profits and self.take_profit_r is None:
+            raise ValueError("止盈条件 fixed_r 需要同时配置 take_profit_r")
+        if "trailing" in take_profits and self.trailing_take_profit == "none":
+            raise ValueError("止盈条件 trailing 需要选择 breakeven/atr/ratchet 之一")
+        if self.take_profit_conditions is not None:
+            if self.climax_exit != ("climax_exit" in take_profits):
+                raise ValueError(
+                    "climax_exit 开关与 take_profit_conditions 中的 climax_exit 必须同时配置"
+                )
+        elif self.climax_exit != ("climax_exit" in (self.exit_stack or [])):
+            raise ValueError("climax_exit 开关与 exit_stack 中的 climax_exit 必须同时配置")
+        if not has_stop_source and not take_profits and self.max_holding_days is None:
+            raise ValueError("至少配置 stop_loss / take_profit_r / max_holding_days 之一")
+        return self
+
+
 class BacktestParams(BaseModel):
     """回测参数（随策略配置版本化）。"""
 
@@ -245,12 +449,19 @@ class StrategyConfig(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     universe: str = Field(default="全A可交易", min_length=1)
     style: Literal["swing", "short_term"] = "swing"
+    degraded: bool = False
+    degraded_reason: str | None = Field(default=None, max_length=64)
+    entry_timing: Literal["close_next_open", "auction_925", "intraday"] = "close_next_open"
+    auto_grade: Literal["A", "B", "C"] | None = None
+    required_fields: list[str] = Field(default_factory=list)
+    params: dict[str, float | int] = Field(default_factory=dict)
     factors: list[FactorWeight] = Field(min_length=1)
     filters: FilterConfig = Field(default_factory=FilterConfig)
     selection: SelectionConfig = Field(default_factory=SelectionConfig)
     portfolio: PortfolioConfig = Field(default_factory=PortfolioConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     confirm: ConfirmRules | None = None
+    exit_rules: ExitRules | None = None
     backtest: BacktestParams = Field(default_factory=BacktestParams)
 
     @field_validator("factors")
@@ -285,6 +496,11 @@ class StrategyConfig(BaseModel):
         if self.style == "short_term" and self.confirm is None:
             problems.append("打板/短线策略（style=short_term）必须配置 confirm 次日确认规则")
 
+        try:
+            resolve_params(self.params)
+        except ValueError as exc:
+            problems.append(str(exc))
+
         if problems:
             raise ValueError("；".join(problems))
         return self
@@ -294,8 +510,20 @@ class StrategyConfig(BaseModel):
         return [f.name for f in self.factors]
 
     def to_dict(self) -> dict[str, Any]:
-        """可 JSON 序列化的配置字典（日期转 ISO 字符串）。"""
-        return self.model_dump(mode="json")
+        """可 JSON 序列化的配置字典（日期转 ISO 字符串）。
+
+        新增字段保持默认值时不出现在字典里，避免既有配置 hash 因升级而变化。
+        """
+        data = self.model_dump(mode="json")
+        if self.entry_timing == "close_next_open":
+            data.pop("entry_timing", None)
+        if self.auto_grade is None:
+            data.pop("auto_grade", None)
+        if not self.required_fields:
+            data.pop("required_fields", None)
+        if not self.params:
+            data.pop("params", None)
+        return data
 
     @property
     def config_hash(self) -> str:

@@ -43,8 +43,9 @@ class ICStats:
 class DecileReturns:
     """十分组收益。"""
 
-    decile_means: dict[int, float] = field(default_factory=dict)  # decile → mean return
+    decile_means: dict[int, float] = field(default_factory=dict)  # 首期持有期：decile → mean
     holding_periods: list[int] = field(default_factory=list)  # [1, 5, 20]
+    decile_means_by_period: dict[int, dict[int, float]] = field(default_factory=dict)
 
 
 @dataclass
@@ -167,7 +168,9 @@ def compute_decile_returns(
         if f.empty or len(f) < 10:
             continue
 
-        deciles = pd.qcut(f, q=10, labels=False, duplicates="drop") + 1
+        deciles = (pd.qcut(f, q=10, labels=False, duplicates="drop") + 1).dropna()
+        if deciles.empty:
+            continue
 
         for hp in holding_periods:
             if i + hp >= len(common_dates):
@@ -189,15 +192,23 @@ def compute_decile_returns(
                     decile_sums[hp][d] += r
                     decile_counts[hp][d] += 1
 
-    decile_means: dict[int, float] = {}
+    decile_means_by_period: dict[int, dict[int, float]] = {}
     for hp in holding_periods:
+        means: dict[int, float] = {}
         for d in range(1, 11):
             if decile_counts[hp][d] > 0:
-                decile_means[d] = decile_sums[hp][d] / decile_counts[hp][d]
+                means[d] = decile_sums[hp][d] / decile_counts[hp][d]
             else:
-                decile_means[d] = 0.0
+                means[d] = 0.0
+        decile_means_by_period[hp] = means
 
-    return DecileReturns(decile_means=decile_means, holding_periods=holding_periods)
+    # decile_means 保留首期持有期的口径，避免多持有期互相覆盖。
+    primary = holding_periods[0] if holding_periods else None
+    return DecileReturns(
+        decile_means=decile_means_by_period.get(primary, {}),
+        holding_periods=holding_periods,
+        decile_means_by_period=decile_means_by_period,
+    )
 
 
 def compute_decay_curve(
@@ -225,8 +236,10 @@ def compute_parameter_plateau(
     base_params: dict[str, Any],
     param_name: str,
     performance_metric: str = "ic_mean",
+    *,
+    forward_returns: pd.DataFrame,
 ) -> ParameterPlateau:
-    """参数高原分析：核心参数 ±20% 性能波动。"""
+    """参数高原分析：核心参数 ±20% 相对基准收益的 IC 波动。"""
     base_val = base_params.get(param_name)
     if base_val is None:
         return ParameterPlateau()
@@ -239,7 +252,8 @@ def compute_parameter_plateau(
         new_params[param_name] = new_val
 
         result = factor_func(data, new_params)
-        ic_series = compute_ic(result, result, method="spearman")
+        # 必须拿参数变体去对真实未来收益算 IC；用 result 和自身求相关恒为 1。
+        ic_series = compute_ic(result, forward_returns, method="spearman")
         ic_stats = compute_ic_stats(ic_series)
 
         perf = getattr(ic_stats, performance_metric, 0.0)
@@ -292,6 +306,7 @@ def store_diagnostics(
     decile_returns: DecileReturns | None = None,
     decay_curve: DecayCurve | None = None,
     rolling_diag: RollingDiagnostics | None = None,
+    parameter_plateau: ParameterPlateau | None = None,
 ) -> None:
     """诊断结果落盘 Parquet。"""
     diag_dir = data_dir / "diagnostics" / factor_name
@@ -313,6 +328,12 @@ def store_diagnostics(
     if decile_returns:
         dr_df = pd.DataFrame([decile_returns.decile_means])
         dr_df.to_parquet(diag_dir / "decile_returns.parquet", index=False)
+        by_period = decile_returns.decile_means_by_period
+        if by_period:
+            rows = [{"holding_period": hp, **means} for hp, means in sorted(by_period.items())]
+            pd.DataFrame(rows).to_parquet(
+                diag_dir / "decile_returns_by_period.parquet", index=False
+            )
 
     if decay_curve:
         dc_df = pd.DataFrame([decay_curve.decay_ic])
@@ -325,6 +346,19 @@ def store_diagnostics(
         if rolling_diag.review_flags:
             flags_df = pd.DataFrame({"review_date": rolling_diag.review_flags})
             flags_df.to_parquet(diag_dir / "review_flags.parquet", index=False)
+
+    if parameter_plateau is not None:
+        (diag_dir / "parameter_plateau.json").write_text(
+            json.dumps(
+                {
+                    "base_params": parameter_plateau.base_params,
+                    "variations": parameter_plateau.variations,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
 
 def load_diagnostics(data_dir: Path, factor_name: str) -> dict[str, Any]:
@@ -339,6 +373,10 @@ def load_diagnostics(data_dir: Path, factor_name: str) -> dict[str, Any]:
     dr_path = diag_dir / "decile_returns.parquet"
     if dr_path.exists():
         result["decile_returns"] = pd.read_parquet(dr_path)
+
+    drp_path = diag_dir / "decile_returns_by_period.parquet"
+    if drp_path.exists():
+        result["decile_returns_by_period"] = pd.read_parquet(drp_path)
 
     dc_path = diag_dir / "decay_curve.parquet"
     if dc_path.exists():

@@ -90,10 +90,19 @@ class FakeClickHouseClient:
         self.rows.extend(data)
 
     def query_df(self, query: str, parameters: dict | None = None) -> pd.DataFrame:
-        assert "ORDER BY symbol, datetime" in query
         params = parameters or {}
         frame = pd.DataFrame(self.rows, columns=MINUTE_COLUMNS)
         frame["datetime"] = pd.to_datetime(frame["datetime"])
+        if "min(datetime)" in query:
+            grouped = frame.groupby("symbol")["datetime"]
+            return pd.DataFrame(
+                {
+                    "symbol": grouped.min().index,
+                    "first_day": grouped.min().to_numpy(),
+                    "last_day": grouped.max().to_numpy(),
+                }
+            )
+        assert "ORDER BY symbol, datetime" in query
         if "symbols" in params:
             frame = frame[frame["symbol"].isin(params["symbols"])]
         if "start" in params:
@@ -197,6 +206,16 @@ def test_parquet_layout(tmp_path):
     store.write(sample_frame())
     assert (tmp_path / "minute" / "date=2026-10-26" / "symbol=600000.SH.parquet").exists()
     assert (tmp_path / "minute" / "date=2026-10-27" / "symbol=600000.SH.parquet").exists()
+
+
+def test_coverage_reports_cached_symbol_range(store):
+    store.write(sample_frame())
+    coverage = store.coverage(["600000.SH", "000001.SZ", "600519.SH"])
+    assert coverage["600000.SH"] == (date(2026, 10, 26), date(2026, 10, 27))
+    assert coverage["000001.SZ"] == (date(2026, 10, 26), date(2026, 10, 26))
+    assert "600519.SH" not in coverage
+    assert store.coverage(None)["600000.SH"] == (date(2026, 10, 26), date(2026, 10, 27))
+    assert store.coverage([]) == {}
 
 
 def test_clickhouse_sql_and_schema():

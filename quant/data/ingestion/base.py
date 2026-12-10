@@ -121,6 +121,78 @@ class RateLimiter:
         self._last = time.monotonic()
 
 
+HTTP_TIMEOUT_SECONDS = 30.0
+DNS_TIMEOUT_SECONDS = 15.0
+
+_REQUEST_TIMEOUT_MARK = "_quant_default_timeout"
+_GAI_TIMEOUT_MARK = "_quant_default_timeout"
+
+
+def install_network_timeouts(
+    *,
+    http_timeout: float = HTTP_TIMEOUT_SECONDS,
+    dns_timeout: float = DNS_TIMEOUT_SECONDS,
+) -> None:
+    """给第三方抓取库补默认网络超时（幂等，重复安装只生效第一次）。
+
+    akshare 底层的 requests 调用大多不传 timeout，连接/读取会无限期阻塞；
+    requests 的 timeout 也覆盖不到 getaddrinfo——macOS 上 mDNS 解析不返回时
+    线程会停在 `__select_nocancel` 上数小时（2026-11-30 日终任务卡死即此）。
+    因此 DNS 解析单独放到守护线程里限时等待；超时的守护线程随解析结束自行退出。
+    """
+    _install_requests_timeout(http_timeout)
+    _install_getaddrinfo_timeout(dns_timeout)
+
+
+def _install_requests_timeout(seconds: float) -> None:
+    import requests
+
+    session_cls = requests.Session
+    if getattr(session_cls.request, _REQUEST_TIMEOUT_MARK, False):
+        return
+    original = session_cls.request
+
+    def request(self, method, url, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = seconds
+        return original(self, method, url, **kwargs)
+
+    setattr(request, _REQUEST_TIMEOUT_MARK, True)
+    session_cls.request = request
+
+
+def _install_getaddrinfo_timeout(seconds: float) -> None:
+    import socket
+
+    if getattr(socket.getaddrinfo, _GAI_TIMEOUT_MARK, False):
+        return
+    original = socket.getaddrinfo
+
+    def getaddrinfo(*args, **kwargs):
+        outcome: list[Any] = []
+        failure: list[BaseException] = []
+        finished = threading.Event()
+
+        def resolve() -> None:
+            try:
+                outcome.append(original(*args, **kwargs))
+            except BaseException as exc:  # noqa: BLE001 - 原样回抛给调用方
+                failure.append(exc)
+            finally:
+                finished.set()
+
+        threading.Thread(target=resolve, name="dns-resolve", daemon=True).start()
+        if not finished.wait(seconds):
+            host = args[0] if args else kwargs.get("host", "")
+            raise TimeoutError(f"DNS 解析超过 {seconds:.0f}s 未返回：{host}")
+        if failure:
+            raise failure[0]
+        return outcome[0]
+
+    setattr(getaddrinfo, _GAI_TIMEOUT_MARK, True)
+    socket.getaddrinfo = getaddrinfo
+
+
 @contextmanager
 def fetch_budget(seconds: int) -> Iterator[None]:
     """POSIX 主线程内的硬超时；其余场景退化为无超时（不误伤非生产调用方）。

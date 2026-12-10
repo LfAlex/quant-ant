@@ -28,14 +28,23 @@ from quant.core.config import get_settings
 from quant.core.db import get_conn
 from quant.core.logger import logger, setup_logger
 from quant.core.version import code_version
-from quant.data.social import PROVIDER_NAMES, SHANGHAI, build_providers, load_authors
+from quant.data.social import (
+    PROVIDER_NAMES,
+    SHANGHAI,
+    build_providers,
+    load_authors,
+    load_watches,
+)
 from quant.data.social.pool import resolve_symbol_pool
 from quant.data.social.runner import (
     run_social_discover,
     run_social_snapshot,
     run_social_track,
+    run_social_watch,
 )
 from quant.data.social.score import score_authors
+from quant.data.social.signals import compute_stock_signals
+from quant.notify import build_router
 
 EXIT_OK = 0
 EXIT_DEGRADED = 2
@@ -105,6 +114,7 @@ def _score_main(args, settings, root: Path, providers) -> int:
         rows = []
         for name in dict.fromkeys(platforms):
             rows.extend(score_authors(conn, score_date=score_date, platform=name))
+        signals = compute_stock_signals(conn, trade_date=score_date)
         if args.dry_run:
             conn.rollback()
         else:
@@ -114,6 +124,7 @@ def _score_main(args, settings, root: Path, providers) -> int:
         "score_date": score_date.isoformat(),
         "authors": len(rows),
         "tiers": {t: sum(1 for r in rows if r["tier"] == t) for t in ("A", "B", "C")},
+        "signals": signals,
         "code_version": code_version(),
     }
     path = args.json or (root / "reports" / f"social_score_{score_date.isoformat()}.json")
@@ -145,35 +156,82 @@ def _track_main(args, settings, root: Path, providers) -> int:
 
 
 def _snapshot_main(args, settings, root: Path, providers) -> int:
-    """票 68：周频粉丝快照。榜单先来，再逐作者补主页。"""
+    """票 68：周频粉丝快照。榜单先来，再逐作者补主页（两个平台都跑）。"""
     stat_date = args.date or date.today()
+    reports = []
     with get_conn() as conn:
-        author_ids = [str(row["author_id"]) for row in load_authors(conn)]
-        provider = providers[0]
-        if not hasattr(provider, "rank_authors"):
-            logger.warning("平台 {} 不支持粉丝快照，跳过", provider.name)
-            return EXIT_NO_PROVIDERS
-        report = run_social_snapshot(
+        for provider in providers:
+            rows = load_authors(conn, platform=provider.platform)
+            report = run_social_snapshot(
+                conn,
+                provider,
+                stat_date=stat_date,
+                author_ids=[str(row["author_id"]) for row in rows],
+                include_rank=hasattr(provider, "rank_authors"),
+                profile_urls={
+                    str(row["author_id"]): str(row.get("profile_url") or "") for row in rows
+                },
+                dry_run=args.dry_run,
+            )
+            reports.append(report)
+            logger.info(
+                "粉丝快照 {} {}：榜单 {} 人，主页 {} 人（已知 {} / 未知 {}），失败 {}，落库 {} 行",
+                stat_date,
+                provider.platform,
+                report.rank_authors,
+                report.profiles,
+                report.known,
+                report.unknown,
+                report.failed,
+                report.written,
+            )
+        if not args.dry_run:
+            conn.commit()
+    summary = {
+        "stat_date": stat_date.isoformat(),
+        "reports": {report.platform: report.to_dict() for report in reports},
+        "code_version": code_version(),
+    }
+    path = args.json or (root / "reports" / f"social_fans_{stat_date.isoformat()}.json")
+    _write_report(summary, path)
+    return EXIT_DEGRADED if any(report.failed > 0 for report in reports) else EXIT_OK
+
+
+def _watch_main(args, settings, root: Path, providers) -> int:
+    """博主发言监听：首轮建基线，之后有新帖才发提醒（走配置的通知通道）。"""
+    biz_date = args.date or date.today()
+    with get_conn() as conn:
+        targets = load_watches(conn, platforms=[p.platform for p in providers])
+        logger.info("监听名单：{} 位博主", len(targets))
+        notify = None if args.dry_run else build_router(settings, conn=conn).send
+        report = run_social_watch(
             conn,
-            provider,
-            stat_date=stat_date,
-            author_ids=author_ids,
+            providers,
+            biz_date=biz_date,
+            authors=targets,
+            pages=args.pages or 1,
+            lookback_days=settings.social_lookback_days,
+            max_consecutive_failures=args.max_consecutive_failures,
             dry_run=args.dry_run,
+            notify=notify,
         )
         if not args.dry_run:
             conn.commit()
     summary = _summary(report)
     logger.info(
-        "粉丝快照 {}：榜单 {} 人，主页 {} 人（已知 {} / 未知 {}），失败 {}，落库 {} 行",
-        report.stat_date,
-        report.rank_authors,
-        report.profiles,
-        report.known,
-        report.unknown,
+        "博主监听 {}：{} 人，ok {} / empty {} / failed {}，首检基线 {}，"
+        "新发言 {} 条（入库 {}），提醒 {} 条",
+        report.biz_date,
+        report.authors,
+        report.ok,
+        report.empty,
         report.failed,
-        report.written,
+        report.baseline,
+        report.new_items,
+        report.inserted,
+        report.notified,
     )
-    path = args.json or (root / "reports" / f"social_fans_{stat_date.isoformat()}.json")
+    path = args.json or (root / "reports" / f"social_watch_{biz_date.isoformat()}.json")
     _write_report(summary, path)
     return EXIT_DEGRADED if report.failed > 0 else EXIT_OK
 
@@ -187,9 +245,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--all", action="store_true", help="全市场（慎用，会显著增加请求量）")
     parser.add_argument(
         "--task",
-        choices=("discover", "snapshot-fans", "score", "track"),
+        choices=("discover", "snapshot-fans", "score", "track", "watch"),
         default="discover",
-        help="discover=讨论采集；snapshot-fans=粉丝快照；score=博主评分；track=头部作者跟踪",
+        help=(
+            "discover=讨论采集；snapshot-fans=粉丝快照；score=博主评分；"
+            "track=头部作者跟踪；watch=监听博主新发言"
+        ),
     )
     parser.add_argument("--platforms", default=None, help="逗号分隔，覆盖 QUANT_SOCIAL_PLATFORMS")
     parser.add_argument("--pages", type=int, default=None, help="每只股翻页数")
@@ -239,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
         return _score_main(args, settings, root, providers)
     if args.task == "track":
         return _track_main(args, settings, root, providers)
+    if args.task == "watch":
+        return _watch_main(args, settings, root, providers)
     pages = args.pages or settings.social_pages
     cap = args.symbols_limit or settings.social_symbols_limit
     started = time.monotonic()

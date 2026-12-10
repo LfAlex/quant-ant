@@ -17,6 +17,7 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.logger import logger
+from quant.data.lhb_scope import LHB_NET_AMOUNT_SQL
 from quant.data.news.base import SHANGHAI
 from quant.factor.storage import load_factor_values
 from quant.reporting.decision import (
@@ -353,7 +354,8 @@ def _verify_lhb(
 ) -> tuple[str, Any, str | None]:
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT sum(net_amount) FROM top_traders WHERE trade_date = %s AND symbol = %s",
+            "SELECT " + LHB_NET_AMOUNT_SQL + " FROM top_traders "
+            "WHERE trade_date = %s AND symbol = %s",
             (trade_date, symbol),
         )
         row = cur.fetchone()

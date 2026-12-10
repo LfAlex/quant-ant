@@ -15,20 +15,30 @@ import psycopg
 import pytest
 
 from quant.core.config import get_settings
-from quant.data.social import SocialAttempt, SocialPost
+from quant.data.social import SocialAttempt, SocialComment, SocialPost, SocialTopic
 from quant.data.social.store import (
     day_window,
     load_attempts,
     load_authors,
     load_known_post_ids,
+    load_post_comments,
     load_posts,
+    load_stock_topics,
     record_attempt,
+    save_stock_topics,
+    store_comments,
     store_posts,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCHEMA = "ticket67_test"
-TABLES = ("social_post", "social_author", "social_fetch_attempt")
+TABLES = (
+    "social_post",
+    "social_author",
+    "social_fetch_attempt",
+    "social_post_comment",
+    "social_stock_topic",
+)
 BIZ_DATE = date(2026, 11, 27)
 SYMBOL = "000001.SZ"
 
@@ -74,6 +84,7 @@ def _post(
     author_id: str = "a1",
     published: datetime | None = None,
     fans: int | None = None,
+    profile: str | None = None,
 ) -> SocialPost:
     return SocialPost(
         platform="taoguba",
@@ -85,6 +96,7 @@ def _post(
         symbol=SYMBOL,
         title="帖子标题",
         author_fans=fans,
+        author_profile_url=profile,
     )
 
 
@@ -123,6 +135,16 @@ def test_unknown_fans_is_null_not_zero(pg: psycopg.Connection) -> None:
     assert [row["author_id"] for row in load_authors(pg)] == ["a2", "a1"]
 
 
+def test_platform_profile_url_wins_and_is_not_downgraded(pg: psycopg.Connection) -> None:
+    """平台带回的真实主页优先；后续没带主页的帖子不能把它降级成按 id 拼的地址。"""
+    real = "https://www.tgb.cn/blog/u9"
+    store_posts(pg, [_post("p1", author_id="u9", profile=real)])
+    assert {row["author_id"]: row for row in load_authors(pg)}["u9"]["profile_url"] == real
+
+    store_posts(pg, [_post("p2", author_id="u9")])
+    assert {row["author_id"]: row for row in load_authors(pg)}["u9"]["profile_url"] == real
+
+
 def test_load_posts_respects_pit(pg: psycopg.Connection) -> None:
     today = datetime(2026, 11, 27, 15, tzinfo=SHANGHAI)
     store_posts(
@@ -134,6 +156,44 @@ def test_load_posts_respects_pit(pg: psycopg.Connection) -> None:
     )
     rows = load_posts(pg, symbol=SYMBOL, until=today)
     assert [row["post_id"] for row in rows] == ["old"]
+
+
+def test_load_posts_joins_author_name_and_derives_tag_title(pg: psycopg.Connection) -> None:
+    """作者展示名来自 social_author；标题只有 `$股票(代码)$` 时从正文首行推导。"""
+    tagged = SocialPost(
+        platform="ths",
+        post_id="tag-1",
+        author_id="u9",
+        author_name="重生之散户一哥",
+        url="https://c.10jqka.com.cn/m/post/discussDetail/?contentId=tag-1",
+        published_at=datetime(2026, 11, 26, 9, tzinfo=SHANGHAI),
+        symbol=SYMBOL,
+        title="$华东重机(002685)$",
+        body="$华东重机(002685)$\n11月27日复盘记录及周一计划\n正文全文",
+        images=("https://image.tgb.cn/img/2026/11/26/demo.jpg",),
+    )
+    store_posts(pg, [tagged])
+    row = load_posts(pg, symbol=SYMBOL)[0]
+
+    assert row["author_name"] == "重生之散户一哥"
+    assert row["title"] == "11月27日复盘记录及周一计划"
+    assert row["body"] == tagged.body
+    assert row["images"] == ["https://image.tgb.cn/img/2026/11/26/demo.jpg"]
+
+    # 后续抓取只拿到 ID 当名字时，不能把已有真名覆盖掉。
+    retry = SocialPost(
+        platform="ths",
+        post_id="tag-1",
+        author_id="u9",
+        author_name="u9",
+        url=tagged.url,
+        published_at=tagged.published_at,
+        symbol=SYMBOL,
+        title=tagged.title,
+        body=tagged.body,
+    )
+    store_posts(pg, [retry])
+    assert load_posts(pg, symbol=SYMBOL)[0]["author_name"] == "重生之散户一哥"
 
 
 def test_attempt_ledger_upserts_same_key(pg: psycopg.Connection) -> None:
@@ -156,6 +216,79 @@ def test_known_post_ids_feeds_incremental_stop(pg: psycopg.Connection) -> None:
     store_posts(pg, [_post("p1"), _post("p2")])
     assert load_known_post_ids(pg, "taoguba", SYMBOL) == frozenset({"p1", "p2"})
     assert load_known_post_ids(pg, "ths", SYMBOL) == frozenset()
+
+
+def test_store_posts_refreshes_hot_rank_without_double_counting(pg: psycopg.Connection) -> None:
+    hot = SocialPost(
+        platform="ths",
+        post_id="hot-1",
+        author_id="a1",
+        author_name="作者甲",
+        url="https://t.10jqka.com.cn/post/hot-1",
+        published_at=datetime(2026, 11, 26, 9, tzinfo=SHANGHAI),
+        symbol=SYMBOL,
+        title="热榜帖子",
+        reply_count=10,
+        hot_rank=1,
+    )
+    assert store_posts(pg, [hot]) == 1
+    later = SocialPost(
+        platform="ths",
+        post_id="hot-1",
+        author_id="a1",
+        author_name="作者甲",
+        url=hot.url,
+        published_at=hot.published_at,
+        symbol=SYMBOL,
+        title=hot.title,
+        reply_count=15,
+        hot_rank=3,
+    )
+    assert store_posts(pg, [later]) == 0
+    row = load_posts(pg, symbol=SYMBOL)[0]
+    assert row["hot_rank"] == 3
+    assert row["reply_count"] == 15
+
+
+def test_store_comments_is_idempotent(pg: psycopg.Connection) -> None:
+    comment = SocialComment(
+        platform="ths",
+        post_id="P1",
+        author_id="u1",
+        author_name="甲",
+        content="看好",
+        comment_id="c1",
+        published_at=datetime(2026, 11, 26, 9, tzinfo=SHANGHAI),
+    )
+    assert store_comments(pg, [comment]) == 1
+    assert store_comments(pg, [comment]) == 1
+    rows = load_post_comments(pg, platform="ths", post_id="P1")
+    assert len(rows) == 1
+    assert rows[0]["content"] == "看好"
+
+
+def test_save_stock_topics_overwrites_same_key(pg: psycopg.Connection) -> None:
+    first = SocialTopic(
+        platform="ths",
+        symbol=SYMBOL,
+        topic_date=BIZ_DATE,
+        topic_type="scene",
+        title="机器人概念",
+        talk_num=10,
+    )
+    later = SocialTopic(
+        platform="ths",
+        symbol=SYMBOL,
+        topic_date=BIZ_DATE,
+        topic_type="scene",
+        title="机器人概念",
+        talk_num=20,
+    )
+    save_stock_topics(pg, [first])
+    save_stock_topics(pg, [later])
+    rows = load_stock_topics(pg, SYMBOL)
+    assert len(rows) == 1
+    assert rows[0]["talk_num"] == 20
 
 
 def test_strip_nul_cleans_nested_text() -> None:

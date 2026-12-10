@@ -46,6 +46,21 @@ def _daily(rows: int = 90) -> pd.DataFrame:
     )
 
 
+def test_build_kline_skips_suspended_sessions() -> None:
+    raw = _daily(5)
+    suspended = str(raw.loc[2, "date"])
+    raw.loc[2, ["open", "high", "low", "close"]] = raw.loc[1, "close"]
+    raw.loc[2, ["volume", "amount"]] = 0
+
+    bars = build_kline(raw, "000001.SZ", adjust="raw", limit=10)
+
+    assert len(bars) == 4
+    assert suspended not in [bar["date"] for bar in bars]
+    assert [bar["date"] for bar in bars] == [
+        str(day) for day in raw["date"] if str(day) != suspended
+    ]
+
+
 @pytest.mark.parametrize(
     "symbol", ["000001.SH", "399001.SZ", "000688.SH", "399006.SZ", "899050.BJ"]
 )
@@ -149,6 +164,28 @@ def test_chip_distribution_historical_end_excludes_future_bars() -> None:
 
     assert payload["as_of"] == end.isoformat()
     assert payload["latest_close"] == pytest.approx(raw["close"].iloc[29])
+
+
+def test_chip_distribution_supports_market_index(monkeypatch, tmp_path) -> None:
+    raw = _daily()
+    monkeypatch.setattr(
+        "quant.stock_detail.load_index_daily",
+        lambda _data_dir, _symbol: raw.rename(columns={"date": "trade_date"}),
+    )
+    service = StockDetailService(cast(Any, None), tmp_path, indicator_store=_MemoryIndicatorStore())
+
+    def unexpected_stock_query(*_args):
+        raise AssertionError("指数筹码不应查询股票资料或公司行为")
+
+    monkeypatch.setattr(service, "_profile", unexpected_stock_query)
+    monkeypatch.setattr(service, "_events", unexpected_stock_query)
+
+    payload = service.chips("000001.sh", window=60)
+
+    assert payload["symbol"] == "000001.SH"
+    assert payload["as_of"] == raw["date"].iloc[-1].isoformat()
+    assert len(payload["points"]) > 0
+    assert payload["average_cost"] > 0
 
 
 class _ChipRepository:
@@ -302,6 +339,27 @@ def test_index_kline_skips_stock_profile_and_corporate_events(monkeypatch, tmp_p
     assert payload["bars"][-1]["close"] == pytest.approx(raw["close"].iloc[-1])
 
 
+def test_index_overview_uses_index_profile_and_quote(monkeypatch, tmp_path) -> None:
+    raw = _daily()
+    monkeypatch.setattr(
+        "quant.stock_detail.load_index_daily",
+        lambda _data_dir, _symbol: raw.rename(columns={"date": "trade_date"}),
+    )
+    service = StockDetailService(cast(Any, None), tmp_path, indicator_store=_MemoryIndicatorStore())
+
+    def unexpected_stock_query(*_args):
+        raise AssertionError("指数概览不应查询股票资料")
+
+    monkeypatch.setattr(service, "_profile", unexpected_stock_query)
+
+    payload = service.overview("000001.sh")
+
+    assert payload["profile"]["name"] == "上证指数"
+    assert payload["profile"]["board"] == "指数"
+    assert payload["quote"]["trade_date"] == raw["date"].iloc[-1].isoformat()
+    assert payload["quote"]["amount"] > 0
+
+
 def test_indicator_cache_miss_writes_then_hit_skips_recalculation(monkeypatch) -> None:
     store = _MemoryIndicatorStore()
     service = _KlineService(_daily(), store)
@@ -353,6 +411,31 @@ def test_indicator_cache_failures_return_identical_python_values(
     assert degraded["indicators"] == baseline["indicators"]
     assert degraded["indicator_meta"]["source"] == "python"
     assert degraded["indicator_meta"]["cache"] == "python_fallback"
+
+
+def test_build_kline_supports_custom_ma_windows() -> None:
+    raw = _daily(80)
+    bars = build_kline(raw, "000001.SZ", adjust="raw", limit=10, ma_windows=(3, 7))
+
+    assert bars
+    assert all(set(bar["ma"]) == {"3", "7"} for bar in bars)
+    assert bars[-1]["ma"]["3"] is not None
+
+    view = aligned_kline_view(bars, (3, 7))
+    assert set(view["indicators"]["ma"]) == {"3", "7"}
+    assert len(view["indicators"]["ma"]["7"]) == len(bars)
+
+
+def test_custom_ma_windows_bypass_indicator_cache() -> None:
+    store = _MemoryIndicatorStore()
+    service = _KlineService(_daily(), store)
+
+    payload = service.kline("600000.SH", "day", "raw", 100, ma_windows=(3, 7))
+
+    assert payload["indicator_meta"]["cache"] == "disabled"
+    assert set(payload["bars"][-1]["ma"]) == {"3", "7"}
+    assert set(payload["indicators"]["ma"]) == {"3", "7"}
+    assert store.writes == []
 
 
 class _MemoryMinuteStore:
@@ -618,6 +701,7 @@ class _RealtimeRepository:
         snapshots: list[dict[str, Any]],
         period: str,
         adjust: str,
+        ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         copied = [dict(item) for item in snapshots]
         self.calls.append((symbol, copied, period, adjust))
@@ -936,6 +1020,8 @@ class _F10Cursor:
                 "SH",
                 "主板",
                 date(1999, 11, 10),
+                "一九九九年十月初二",
+                None,
             )
         elif "FROM financial_report" in query:
             self.all = [_REPORT]

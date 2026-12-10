@@ -93,8 +93,17 @@ class NotifyRouter:
             names = tuple(self._channels)
         return [name for name in names if name in self._channels]
 
-    def send(self, message: NotifyMessage) -> NotifyReport:
-        names = self.resolve(message.kind)
+    def send(
+        self,
+        message: NotifyMessage,
+        *,
+        channels: Sequence[str] | None = None,
+    ) -> NotifyReport:
+        """按 kind 路由投递；channels 显式给出时只走这些通道（订阅优先）。"""
+        if channels is None:
+            names = self.resolve(message.kind)
+        else:
+            names = [name for name in channels if name in self._channels]
         if not names:
             return NotifyReport(kind=message.kind)
 

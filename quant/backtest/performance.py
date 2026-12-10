@@ -35,6 +35,8 @@ class PerformanceMetrics:
     volatility: float  # 波动率
     win_rate: float  # 胜率
     profit_loss_ratio: float  # 盈亏比
+    benchmark_return: float = 0.0  # 基准区间累计收益
+    active_return: float = 0.0  # 相对基准的超额收益
     dsr: float | None = None  # DSR（需要试验次数）
 
     def to_dict(self) -> dict[str, Any]:
@@ -49,6 +51,8 @@ class PerformanceMetrics:
             "volatility": self.volatility,
             "win_rate": self.win_rate,
             "profit_loss_ratio": self.profit_loss_ratio,
+            "benchmark_return": self.benchmark_return,
+            "active_return": self.active_return,
             "dsr": self.dsr,
         }
 
@@ -165,26 +169,60 @@ class PerformanceCalculator:
         return total_volume / avg_nav
 
     def calculate_win_rate(self, trades: list[dict[str, Any]]) -> float:
-        """计算胜率。"""
-        if not trades:
+        """计算胜率：按 FIFO 配对平仓交易，盈利笔数 / 已平仓笔数。"""
+        pnls = self._closed_trade_pnls(trades)
+        if not pnls:
             return 0.0
-
-        # 简化：假设所有卖出交易都计算盈亏
-        sell_trades = [t for t in trades if t.get("side") == "sell"]
-        if not sell_trades:
-            return 0.0
-
-        # 这里需要更复杂的逻辑来计算每笔交易的盈亏
-        # 简化为返回 0.5
-        return 0.5
+        return sum(1 for pnl in pnls if pnl > 0) / len(pnls)
 
     def calculate_profit_loss_ratio(self, trades: list[dict[str, Any]]) -> float:
-        """计算盈亏比。"""
-        if not trades:
+        """计算盈亏比：平均盈利 / 平均亏损绝对值；无亏损时返回 0。"""
+        pnls = self._closed_trade_pnls(trades)
+        wins = [pnl for pnl in pnls if pnl > 0]
+        losses = [pnl for pnl in pnls if pnl < 0]
+        if not wins or not losses:
             return 0.0
+        avg_win = sum(wins) / len(wins)
+        avg_loss = abs(sum(losses) / len(losses))
+        if avg_loss == 0:
+            return 0.0
+        return avg_win / avg_loss
 
-        # 简化：返回 1.0
-        return 1.0
+    def _closed_trade_pnls(self, trades: list[dict[str, Any]]) -> list[float]:
+        """按标的 FIFO 配对买卖，返回每笔已平仓部分的盈亏（含费用）。"""
+        lots: dict[str, list[list[float]]] = {}
+        pnls: list[float] = []
+        for trade in trades:
+            symbol = str(trade.get("symbol") or "")
+            side = str(trade.get("side") or "")
+            quantity = int(trade.get("quantity") or 0)
+            price = float(trade.get("price") or 0)
+            fee = float(trade.get("fee") or 0)
+            if quantity <= 0:
+                continue
+            if side == "buy":
+                lots.setdefault(symbol, []).append([float(quantity), price, fee])
+                continue
+            if side != "sell":
+                continue
+            remaining = quantity
+            matched = 0
+            cost = 0.0
+            while remaining > 0 and lots.get(symbol):
+                lot = lots[symbol][0]
+                take = min(remaining, int(lot[0]))
+                unit_cost = lot[1] + (lot[2] / lot[0] if lot[0] else 0.0)
+                cost += take * unit_cost
+                lot[0] -= take
+                remaining -= take
+                matched += take
+                if lot[0] <= 0:
+                    lots[symbol].pop(0)
+            if matched <= 0:
+                continue
+            sell_fee = fee * matched / quantity
+            pnls.append(price * matched - sell_fee - cost)
+        return pnls
 
     def calculate_dsr(
         self,
@@ -197,7 +235,7 @@ class PerformanceCalculator:
 
         参考：Bailey and López de Prado (2014)
         """
-        if n_trials <= 0:
+        if n_trials <= 1:
             return 0.0
 
         # 简化的 DSR 计算
@@ -290,8 +328,15 @@ class PerformanceCalculator:
         profit_loss_ratio = self.calculate_profit_loss_ratio(trades)
 
         information_ratio = 0.0
+        benchmark_return = 0.0
+        active_return = 0.0
         if benchmark_returns is not None:
             information_ratio = self.calculate_information_ratio(daily_returns, benchmark_returns)
+            common_index = daily_returns.index.intersection(benchmark_returns.index)
+            if len(common_index) > 0:
+                portfolio_window = float((1 + daily_returns.loc[common_index]).prod() - 1)
+                benchmark_return = float((1 + benchmark_returns.loc[common_index]).prod() - 1)
+                active_return = portfolio_window - benchmark_return
 
         dsr = None
         if n_trials is not None:
@@ -307,5 +352,7 @@ class PerformanceCalculator:
             volatility=volatility,
             win_rate=win_rate,
             profit_loss_ratio=profit_loss_ratio,
+            benchmark_return=benchmark_return,
+            active_return=active_return,
             dsr=dsr,
         )

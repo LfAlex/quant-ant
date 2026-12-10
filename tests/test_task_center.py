@@ -22,8 +22,8 @@ from quant.backtest.strategy_runner import (
 )
 from quant.core.config import get_settings
 from quant.factor.registry import FactorSpec, register_factor
-from quant.pipeline import DailyPipeline, InMemoryRunStore, PipelineSettings
-from quant.tasks.definitions import TaskDefinitionService
+from quant.pipeline import STEP_NAMES, DailyPipeline, InMemoryRunStore, PipelineSettings
+from quant.tasks.definitions import TaskDefinitionService, _replay_earliest_missing
 from quant.tasks.dispatcher import TaskDispatcher
 from quant.tasks.ingest import normalize_ingest_params
 from quant.tasks.replay import execute_replay_ingest, normalize_replay_params
@@ -187,6 +187,77 @@ def test_replay_params_default_backfill_and_validate_nonnegative_integer() -> No
     for invalid in (-1, 1.5, "invalid", True):
         with pytest.raises(ValueError, match="backfill_days"):
             normalize_replay_params({**params, "backfill_days": invalid})
+
+
+def _insert_trade_days(pg, days):
+    with pg.cursor() as cur:
+        cur.executemany(
+            f"INSERT INTO {SCHEMA}.trade_calendar (cal_date, is_open) VALUES (%s, true)",
+            [(day,) for day in days],
+        )
+
+
+def _insert_coverage(pg, rows):
+    with pg.cursor() as cur:
+        cur.executemany(
+            f"INSERT INTO {SCHEMA}.alt_data_coverage (trade_date, channel, row_count) "
+            "VALUES (%s, %s, %s)",
+            rows,
+        )
+
+
+def test_replay_earliest_missing_skips_already_covered_days(pg) -> None:
+    target = date(2026, 11, 13)
+    days = [date(2026, 11, 11), date(2026, 11, 12), date(2026, 11, 13)]
+    _insert_trade_days(pg, days)
+    _insert_coverage(
+        pg,
+        [
+            (date(2026, 11, 11), "limit_pool", 10),
+            (date(2026, 11, 11), "top_traders", 5),
+            (date(2026, 11, 12), "limit_pool", 8),
+            (date(2026, 11, 12), "top_traders", 4),
+            (date(2026, 11, 12), "margin", 2),
+        ],
+    )
+    assert _replay_earliest_missing(pg, target, 5, ["limit_pool", "top_traders", "margin"]) == date(
+        2026, 11, 11
+    )
+
+
+def test_replay_earliest_missing_narrows_to_first_missing_day(pg) -> None:
+    target = date(2026, 11, 13)
+    days = [date(2026, 11, 9), date(2026, 11, 10), date(2026, 11, 13)]
+    _insert_trade_days(pg, days)
+    _insert_coverage(
+        pg,
+        [
+            (date(2026, 11, 9), "limit_pool", 1),
+            (date(2026, 11, 9), "top_traders", 1),
+            (date(2026, 11, 9), "margin", 1),
+        ],
+    )
+    assert _replay_earliest_missing(pg, target, 5, ["limit_pool", "top_traders", "margin"]) == date(
+        2026, 11, 10
+    )
+
+
+def test_replay_earliest_missing_falls_back_to_target_when_all_covered(pg) -> None:
+    target = date(2026, 11, 13)
+    days = [date(2026, 11, 12), date(2026, 11, 13)]
+    _insert_trade_days(pg, days)
+    _insert_coverage(
+        pg,
+        [(day, channel, 1) for day in days for channel in ("limit_pool", "top_traders", "margin")],
+    )
+    assert (
+        _replay_earliest_missing(pg, target, 5, ["limit_pool", "top_traders", "margin"]) == target
+    )
+
+
+def test_replay_earliest_missing_zero_backfill_returns_target(pg) -> None:
+    target = date(2026, 11, 13)
+    assert _replay_earliest_missing(pg, target, 0, ["limit_pool"]) == target
 
 
 def test_ingest_backfill_is_unbounded_and_rejects_bool_and_fraction() -> None:
@@ -682,8 +753,10 @@ def test_auto_retry_only_schedules_ingest_failures_below_limit(pg, connect) -> N
     after = datetime.now(UTC)
     assert failed["auto_retry_limit"] == 2
     assert failed["auto_retry_interval_seconds"] == 45
-    assert before + timedelta(seconds=45) <= failed["next_retry_at"]
-    assert failed["next_retry_at"] <= after + timedelta(seconds=45)
+    # next_retry_at 带 Asia/Shanghai 时区，先统一到 UTC 再比较。
+    next_retry_utc = failed["next_retry_at"].astimezone(UTC)
+    assert before + timedelta(seconds=45) <= next_retry_utc
+    assert next_retry_utc <= after + timedelta(seconds=45)
 
     capped = service.create(
         name="已达上限", kind="replay_ingest", auto_retry_limit=2, retry_attempt=2
@@ -1115,6 +1188,109 @@ def test_board_refresh_can_be_created_via_unified_queue(pg, connect, tmp_path) -
     assert task["params"]["include_concepts"] is True
 
 
+def test_index_refresh_can_be_created_via_unified_queue(pg, connect, tmp_path) -> None:
+    """大盘指数刷新立即执行也要能走 /api/tasks。"""
+    service = TaskService(connect_fn=connect)
+    repository = SimpleNamespace(task_service=service, _connect=connect, data_dir=tmp_path)
+    client = TestClient(create_app(repo=repository))
+
+    created = client.post(
+        "/api/tasks",
+        json={
+            "template": "index_refresh",
+            "params": {"trade_date": "2026-11-27", "codes": ["000001.SH"]},
+        },
+    )
+    assert created.status_code == 202, created.text
+    assert created.json()["status"] == "queued"
+    task = service.get(created.json()["task_id"])
+    assert task["kind"] == "index_refresh"
+    assert task["params"]["trade_date"] == "2026-11-27"
+    assert task["params"]["codes"] == ["000001.SH"]
+    assert task["params"]["lookback_days"] == 3
+
+
+def test_social_ingest_can_be_created_via_unified_queue(pg, connect, tmp_path) -> None:
+    """社区舆情采集立即执行也要能走 /api/tasks，和定时定义共用同一套归一化。"""
+    service = TaskService(connect_fn=connect)
+    repository = SimpleNamespace(task_service=service, _connect=connect, data_dir=tmp_path)
+    client = TestClient(create_app(repo=repository))
+
+    created = client.post(
+        "/api/tasks",
+        json={
+            "template": "social_ingest",
+            "params": {
+                "trade_date": "2026-11-27",
+                "platforms": ["taoguba"],
+                "symbols": ["000001.SZ"],
+                "pages": 1,
+            },
+        },
+    )
+    assert created.status_code == 202, created.text
+    assert created.json()["status"] == "queued"
+    task = service.get(created.json()["task_id"])
+    assert task["kind"] == "social_ingest"
+    assert task["params"]["platforms"] == ["taoguba"]
+    assert task["params"]["symbols"] == ["000001.SZ"]
+    assert task["params"]["pages"] == 1
+    assert task["params"]["resume"] is True
+
+
+def test_social_watch_can_be_created_via_unified_queue(pg, connect, tmp_path) -> None:
+    """博主监听同样走统一队列；默认监听两个平台、只回看 3 天。"""
+    service = TaskService(connect_fn=connect)
+    repository = SimpleNamespace(task_service=service, _connect=connect, data_dir=tmp_path)
+    client = TestClient(create_app(repo=repository))
+
+    created = client.post(
+        "/api/tasks",
+        json={
+            "template": "social_watch",
+            "params": {"trade_date": "2026-11-29", "platforms": ["taoguba"], "pages": 1},
+        },
+    )
+    assert created.status_code == 202, created.text
+    task = service.get(created.json()["task_id"])
+    assert task["kind"] == "social_watch"
+    assert task["name"] == "博主发言监听（2026-11-29）"
+    assert task["params"]["platforms"] == ["taoguba"]
+    assert task["params"]["lookback_days"] == 3
+    assert task["params"]["notify"] is True
+
+
+def test_walk_forward_can_be_created_via_unified_queue(pg, connect, tmp_path) -> None:
+    """策略复验进统一队列；默认复验全部启用策略、4 折季度样本外。"""
+    service = TaskService(connect_fn=connect)
+    repository = SimpleNamespace(task_service=service, _connect=connect, data_dir=tmp_path)
+    client = TestClient(create_app(repo=repository))
+
+    created = client.post(
+        "/api/tasks",
+        json={"template": "walk_forward", "params": {"strategy_id": 12, "folds": 2}},
+    )
+    assert created.status_code == 202, created.text
+    task = service.get(created.json()["task_id"])
+    assert task["kind"] == "walk_forward"
+    assert task["name"] == "策略 12 walk-forward 复验"
+    assert task["params"] == {
+        "strategy_id": 12,
+        "all_active": False,
+        "folds": 2,
+        "train_months": 6,
+        "test_months": 3,
+        "rebalance": "monthly",
+    }
+
+    all_active = client.post("/api/tasks", json={"template": "walk_forward", "params": {}})
+    assert all_active.status_code == 202, all_active.text
+    task = service.get(all_active.json()["task_id"])
+    assert task["name"] == "全部启用策略 walk-forward 复验"
+    assert task["params"]["all_active"] is True
+    assert task["params"]["strategy_id"] is None
+
+
 def test_legacy_submit_endpoints_use_unified_queue(pg, connect, tmp_path) -> None:
     service = TaskService(connect_fn=connect)
     repository = SimpleNamespace(task_service=service, _connect=connect, data_dir=tmp_path)
@@ -1223,6 +1399,13 @@ def test_daily_definition_resolves_trading_date_offset(pg, connect, offset, expe
                 "INSERT INTO trade_calendar (cal_date, is_open) VALUES (%s, %s)",
                 (day, is_open),
             )
+        # 历史已覆盖时不再重复回补，只有目标日缺失才从目标日开始。
+        for covered in (date(2026, 11, 12), date(2026, 11, 13)):
+            cur.execute(
+                "INSERT INTO alt_data_coverage (trade_date, channel, row_count) "
+                "VALUES (%s, 'limit_pool', 1)",
+                (covered,),
+            )
     service = TaskService(connect_fn=connect)
     definitions = TaskDefinitionService(service, connect_fn=connect)
     definition, _ = definitions.create(
@@ -1242,10 +1425,7 @@ def test_daily_definition_resolves_trading_date_offset(pg, connect, offset, expe
     tasks = definitions.materialize_due()
     assert len(tasks) == 1
     assert definition["params"]["backfill_days"] == 30
-    assert (
-        tasks[0]["params"]["start"]
-        == (date.fromisoformat(expected) - timedelta(days=30)).isoformat()
-    )
+    assert tasks[0]["params"]["start"] == expected
     assert tasks[0]["params"]["end"] == expected
     assert tasks[0]["occurrence_key"] == "daily:2026-11-13"
     assert expected in tasks[0]["name"]
@@ -1265,6 +1445,12 @@ def test_closed_day_materializes_latest_trade_date_and_preserves_manual_schedule
             cur.execute(
                 "INSERT INTO trade_calendar (cal_date, is_open) VALUES (%s, %s)",
                 (day, is_open),
+            )
+        for covered in (date(2026, 11, 12), date(2026, 11, 13)):
+            cur.execute(
+                "INSERT INTO alt_data_coverage (trade_date, channel, row_count) "
+                "VALUES (%s, 'limit_pool', 1)",
+                (covered,),
             )
     service = TaskService(connect_fn=connect)
     definitions = TaskDefinitionService(service, connect_fn=connect)
@@ -1306,7 +1492,7 @@ def test_closed_day_materializes_latest_trade_date_and_preserves_manual_schedule
         )
     closed_tasks = definitions.materialize_due()
     assert len(closed_tasks) == 1
-    assert closed_tasks[0]["params"]["start"] == "2026-10-14"
+    assert closed_tasks[0]["params"]["start"] == "2026-11-13"
     assert closed_tasks[0]["params"]["end"] == "2026-11-13"
     assert closed_tasks[0]["occurrence_key"] == "daily:2026-11-14"
     assert len(service.list()) == 3
@@ -1998,7 +2184,7 @@ def test_pipeline_stops_before_next_step_when_cancelled(tmp_path) -> None:
 
     def on_step(current: int, total: int, step: Any) -> None:
         nonlocal cancelled
-        assert total == 12
+        assert total == len(STEP_NAMES)
         assert current == 1
         cancelled = True
 
@@ -2009,7 +2195,7 @@ def test_pipeline_stops_before_next_step_when_cancelled(tmp_path) -> None:
     )
     assert result.status == "cancelled"
     assert backend.calls == ["ingest"]
-    assert [step.status for step in result.steps[1:]] == ["skipped"] * 11
+    assert [step.status for step in result.steps[1:]] == ["skipped"] * (len(STEP_NAMES) - 1)
 
 
 class _EmptyStrategy:

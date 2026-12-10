@@ -62,6 +62,91 @@ body,
   z-index: 10;
 }
 
+.app-tabbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px 0;
+  background: #fff;
+  border-bottom: 1px solid #e8ebf2;
+  position: sticky;
+  top: 64px;
+  z-index: 9;
+}
+
+.app-tabbar .ant-tabs {
+  flex: 1;
+  min-width: 0;
+}
+
+.app-tabbar .ant-tabs-nav {
+  margin-bottom: 6px;
+}
+
+.app-tabbar .ant-tabs-nav::before {
+  border-bottom: none;
+}
+
+.app-tabbar .ant-tabs-tab {
+  padding: 4px 10px !important;
+  border-radius: 6px;
+}
+
+.app-tabbar .ant-tabs-tab .ant-tabs-tab-remove {
+  margin-left: 6px;
+}
+
+.app-tab-label {
+  display: inline-block;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.app-tabbar-more {
+  color: #7a8499;
+}
+
+.app-tabbar-empty {
+  padding-bottom: 8px;
+  font-size: 12px;
+}
+
+.login-shell {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 24px;
+  background: linear-gradient(135deg, #eef3ff 0%, #f7f9fc 55%, #eef7f0 100%);
+}
+
+.login-card {
+  width: min(400px, 100%);
+  box-shadow: 0 18px 48px rgba(31, 56, 102, 0.12);
+  border-radius: 16px;
+}
+
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #1f3866;
+}
+
+.login-brand .brand-mark {
+  color: #fff;
+}
+
+.login-brand .brand-title {
+  color: #1f3866;
+}
+
+.login-brand .brand-sub {
+  color: #7a8499;
+}
+
 .app-content {
   padding: 20px 24px 40px;
 }
@@ -93,6 +178,49 @@ body,
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 12px;
+}
+
+.brief-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  gap: 16px;
+}
+
+/* 大盘指数 / 市场量能切换容器：两个面板同格叠放，隐藏态仍保有真实宽高 */
+.market-switcher-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.market-pane-stack {
+  display: grid;
+}
+
+.market-pane {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.market-pane:not(.is-active) {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.market-pane.is-active {
+  position: relative;
+  z-index: 1;
+}
+
+.market-pane-controls {
+  display: flex;
+  justify-content: flex-end;
+  margin: 2px 0 12px;
 }
 
 .tag-list {
@@ -144,4 +272,378 @@ body,
 
 .curve-chart-note {
   margin: 0 0 8px;
+}
+
+/* 龙虎榜下钻：点选席位后高亮该行，联动上方金额量级信息条 */
+.seat-row-selected > td.ant-table-cell {
+  background: #e6f4ff !important;
+}
+
+.seat-row-selected:hover > td.ant-table-cell {
+  background: #d9ebff !important;
+}
+
+/* 个股龙虎榜历史：日期行 Tab，可横向滚动，默认选中最近一次上榜 */
+.lhb-date-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  white-space: nowrap;
+}
+
+.lhb-date-tabs .ant-btn {
+  flex: 0 0 auto;
+}
+
+.lhb-date-tabs .ant-typography {
+  flex: 0 0 auto;
+  margin-left: 4px;
+}
+
+/* 社区帖子：全文 + 图片缩略图；作者名与正文不再按表格列截断 */
+.social-post-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.social-post {
+  padding: 12px 0;
+  border-bottom: 1px solid #f0f0f0;
+}
+
+.social-post:first-child {
+  padding-top: 0;
+}
+
+.social-post:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.social-post-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.social-post-stats {
+  margin-left: auto;
+}
+
+.social-post-title {
+  margin-top: 6px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.social-post-stocks {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 13px;
+}
+
+.social-post-body {
+  margin: 6px 0 8px !important;
+  color: #2c3444;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.social-post-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+
+.social-post-comments {
+  margin-top: 6px;
+  padding: 8px 12px;
+  background: #fafafa;
+  border-radius: 8px;
+}
+
+.social-post-comment + .social-post-comment {
+  margin-top: 8px;
+}
+
+/* K 线专注模式：铺满视口，只保留图表与研究工具栏（训练页与个股详情共用） */
+.page-stack.training-focus,
+.page-stack.stock-focus {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 12px 16px 14px;
+  overflow: hidden;
+  background: #f5f6fa;
+}
+
+.focus-only {
+  display: none;
+}
+
+.training-focus .focus-only,
+.stock-focus .focus-only {
+  display: flex;
+}
+
+.training-focus .hide-in-focus,
+.stock-focus .hide-in-focus {
+  display: none;
+}
+
+.training-focus .training-focus-bar {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.training-focus .training-chart-card {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+
+.training-focus .training-chart-card > .ant-card-head {
+  min-height: 44px;
+  padding: 0 16px;
+}
+
+.training-focus .training-chart-card > .ant-card-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 10px 16px 8px;
+}
+
+.training-focus .training-account-card {
+  flex: 0 0 auto;
+  margin: 0;
+  border-radius: 10px;
+}
+
+.training-focus .training-account-card .ant-card-head {
+  display: none;
+}
+
+.training-focus .training-account-card .ant-card-body {
+  padding: 10px 16px;
+}
+
+.training-focus .training-account-card .account-stats,
+.training-focus .training-account-card .account-hint {
+  display: none;
+}
+
+.training-focus .focus-account-strip {
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+/* 个股专注模式：行情图表卡片吃满剩余高度，卡片内部滚动 */
+.stock-focus .stock-focus-bar {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.stock-focus .stock-chart-card {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+
+.stock-focus .stock-chart-card > .ant-card-head {
+  min-height: 44px;
+  padding: 0 16px;
+}
+
+.stock-focus .stock-chart-card > .ant-card-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 12px 16px 8px;
+}
+
+/* 平板 / 手机自适应 */
+@media (max-width: 991px) {
+  .app-sider {
+    z-index: 12;
+    overflow: visible;
+  }
+
+  .app-sider .ant-layout-sider-children {
+    overflow: auto;
+  }
+
+  .app-sider .ant-layout-sider-zero-width-trigger {
+    top: 112px;
+    z-index: 11;
+  }
+
+  .app-sider.ant-layout-sider-collapsed .brand {
+    justify-content: center;
+    padding: 18px 8px 14px;
+  }
+
+  .app-sider.ant-layout-sider-collapsed .brand > div:last-child {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .app-header {
+    gap: 8px;
+    padding: 0 12px;
+  }
+
+  .app-header .ant-breadcrumb {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .app-header .ant-breadcrumb li {
+    white-space: nowrap;
+  }
+
+  .app-header .ant-breadcrumb li:not(:last-child) {
+    display: none;
+  }
+
+  .app-header .ant-breadcrumb li:last-child .ant-typography {
+    font-size: 16px !important;
+  }
+
+  .app-header > .ant-space {
+    flex: 0 0 auto;
+  }
+
+  .app-content {
+    padding: 14px 12px 32px;
+  }
+
+  .app-tabbar {
+    padding: 4px 8px 0;
+  }
+
+  .app-tab-label {
+    max-width: 96px;
+  }
+
+  .training-chart-card > .ant-card-head {
+    padding: 0 12px;
+  }
+
+  .training-chart-card > .ant-card-head .ant-card-head-wrapper {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 4px;
+  }
+
+  .training-chart-card > .ant-card-head .ant-card-head-title {
+    flex: 1 1 100%;
+    padding: 10px 0 4px;
+  }
+
+  .training-chart-card > .ant-card-head .ant-card-extra {
+    width: 100%;
+    margin-left: 0;
+    padding-bottom: 8px;
+    overflow-x: auto;
+  }
+
+  .training-chart-card > .ant-card-head .ant-card-extra .ant-space {
+    flex-wrap: nowrap;
+  }
+
+  .training-chart-card > .ant-card-head .ant-card-extra .ant-checkbox-group {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .training-chart-card > .ant-card-body {
+    padding: 10px 12px;
+  }
+
+  .training-account-card > .ant-card-body {
+    padding: 12px;
+  }
+
+  .training-focus {
+    gap: 6px;
+    padding: 8px 8px 10px;
+  }
+
+  .training-focus .training-focus-bar {
+    gap: 8px;
+  }
+
+  .training-focus .training-focus-bar .ant-space {
+    row-gap: 6px;
+  }
+
+  .training-focus .training-chart-card > .ant-card-head {
+    padding: 0 8px;
+  }
+
+  .training-focus .training-chart-card > .ant-card-head .ant-card-head-title {
+    display: none;
+  }
+
+  .training-focus .training-chart-card > .ant-card-body {
+    padding: 6px 8px 4px;
+  }
+
+  .training-focus .training-account-card > .ant-card-body {
+    padding: 8px 10px;
+  }
+
+  .training-focus .focus-account-strip {
+    margin-bottom: 6px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 575px) {
+  .app-header .ant-badge-status-text {
+    display: none;
+  }
+
+  .user-menu-name,
+  .user-menu-role {
+    display: none;
+  }
+
+  .user-menu-button {
+    padding-inline: 8px;
+  }
+
+  .app-header .ant-breadcrumb li:last-child .ant-typography {
+    font-size: 15px !important;
+  }
 }

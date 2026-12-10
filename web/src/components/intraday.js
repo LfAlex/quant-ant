@@ -2,6 +2,8 @@ const UP = "#d9363e";
 const DOWN = "#159a75";
 
 const MIN_PRICE_DEVIATION = 0.01;
+// 在最大偏差外再留 15% 余量：一字涨停/跌停时价格线不会压在坐标轴边缘。
+const DEVIATION_PADDING = 1.15;
 
 function isFiniteNumber(value) {
   return value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
@@ -11,7 +13,7 @@ function formatNumber(value, digits = 2) {
   return isFiniteNumber(value) ? Number(value).toFixed(digits) : "-";
 }
 
-export function buildIntradayOption(points, previousClose) {
+export function buildIntradayOption(points, previousClose, cost = null) {
   let cumulativeVolume = 0;
   let cumulativeAmount = 0;
   const times = points.map((item) => item.time);
@@ -22,12 +24,14 @@ export function buildIntradayOption(points, previousClose) {
   });
   const previous = Number(previousClose);
   const hasPreviousClose = isFiniteNumber(previousClose) && previous > 0;
+  const costValue = Number(cost);
+  const hasCost = isFiniteNumber(cost) && costValue > 0;
+  const valuesForDeviation = [...points.map((item) => item.close), ...average].filter(isFiniteNumber);
+  if (hasCost) valuesForDeviation.push(costValue);
   const maximumDeviation = hasPreviousClose
-    ? Math.max(0, ...[...points.map((item) => item.close), ...average]
-      .filter(isFiniteNumber)
-      .map((value) => Math.abs(Number(value) / previous - 1)))
+    ? Math.max(0, ...valuesForDeviation.map((value) => Math.abs(Number(value) / previous - 1)))
     : 0;
-  const deviation = Math.max(maximumDeviation, MIN_PRICE_DEVIATION);
+  const deviation = Math.max(maximumDeviation * DEVIATION_PADDING, MIN_PRICE_DEVIATION);
   const tooltipFormatter = (params) => {
     const items = Array.isArray(params) ? params : [params];
     const index = items[0]?.dataIndex;
@@ -45,6 +49,23 @@ export function buildIntradayOption(points, previousClose) {
       `成交额：${formatNumber(point.amount)}`,
     ].join("<br/>");
   };
+
+  const markLineData = [];
+  if (hasPreviousClose) {
+    markLineData.push({
+      yAxis: previous,
+      // 轴上的 0.00% 标签就在线上，标签挪到线右上方避免两段文字叠在一起。
+      label: { formatter: "昨收 / 0%", position: "insideEndTop" },
+      lineStyle: { color: "#8c8c8c", type: "dashed" },
+    });
+  }
+  if (hasCost) {
+    markLineData.push({
+      yAxis: costValue,
+      label: { formatter: `持仓成本 ${costValue.toFixed(2)}` },
+      lineStyle: { color: "#a16207", type: "dashed" },
+    });
+  }
 
   return {
     animation: false,
@@ -68,6 +89,7 @@ export function buildIntradayOption(points, previousClose) {
         position: "left",
         min: hasPreviousClose ? previous * (1 - deviation) : undefined,
         max: hasPreviousClose ? previous * (1 + deviation) : undefined,
+        axisLabel: { formatter: (value) => Number(value).toFixed(2) },
         splitLine: { lineStyle: { color: "#eef1f6" } },
       },
       {
@@ -78,7 +100,7 @@ export function buildIntradayOption(points, previousClose) {
         show: hasPreviousClose,
         min: hasPreviousClose ? -deviation * 100 : undefined,
         max: hasPreviousClose ? deviation * 100 : undefined,
-        axisLabel: { formatter: (value) => `${value}%` },
+        axisLabel: { formatter: (value) => `${Number(value).toFixed(2)}%` },
         splitLine: { show: false },
       },
       { gridIndex: 1, type: "value", scale: true, name: "成交量(股)" },
@@ -92,13 +114,11 @@ export function buildIntradayOption(points, previousClose) {
         data: points.map((item) => item.close),
         showSymbol: false,
         lineStyle: { color: "#1677ff", width: 1.5 },
-        markLine: hasPreviousClose
+        markLine: markLineData.length
           ? {
               silent: true,
               symbol: "none",
-              label: { formatter: "昨收 / 0%" },
-              lineStyle: { color: "#8c8c8c", type: "dashed" },
-              data: [{ yAxis: previous }],
+              data: markLineData,
             }
           : undefined,
       },

@@ -178,11 +178,13 @@ def test_sequoia_factory_configs_validate_and_keep_original_filters(
     config = get_factory_config(name)
     assert config.factor_names == [ranking]
     assert config.filters.factor_min == {event: 1.0}
-    assert config.filters.st is True
+    assert config.filters.st is False
     assert config.filters.limit is True
     assert config.filters.suspend is False
-    assert config.selection.top_n == 500
-    assert config.selection.max_weight == 1.0
+    assert config.filters.mktcap == (30.0, 3000.0)
+    assert config.selection.top_n == 30
+    assert config.selection.max_weight == 0.10
+    assert config.selection.turnover_cap == 0.5
 
 
 @pytest.mark.parametrize(
@@ -206,6 +208,24 @@ def test_sequoia_event_configs_reject_non_event_symbols(
 
     assert result.eligible == ["A", "C"]
     assert result.excluded["B"] == f"factor:{event}"
+
+
+def test_sequoia_filters_out_suspended_symbols() -> None:
+    day = date(2025, 1, 2)
+    symbols = ["A", "B", "C"]
+    meta = strategy_meta(day, symbols)
+    meta.loc[(pd.Timestamp(day), "B"), "tradestatus"] = 0
+    panel = pd.DataFrame([[1.0, 1.0, 1.0]], index=[day], columns=symbols)
+    strategy = ConfigurableStrategy(
+        get_factory_config("Sequoia-MaVolume"),
+        factor_panels={"sequoia_ma_volume": panel},
+        meta=meta,
+    )
+
+    result = strategy.filter_universe(day)
+
+    assert "B" not in result.eligible
+    assert result.excluded["B"] == "suspend"
 
 
 def test_sequoia_turtle_ranks_events_by_descending_circulating_market_cap() -> None:

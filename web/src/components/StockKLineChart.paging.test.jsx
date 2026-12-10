@@ -98,6 +98,30 @@ describe("向左翻页加载更早的 K 线", () => {
   });
 });
 
+describe("持仓成本线", () => {
+  it("把持仓成本透传给图表并开启成本段", () => {
+    render(
+      <StockKLineChart
+        symbol="000001.SH"
+        period="day"
+        adjust="qfq"
+        realtime={false}
+        positionCost={12.34}
+        showTradeCost
+      />,
+    );
+    expect(captured.props.positionCost).toBe(12.34);
+    expect(captured.props.showCostSegments).toBe(true);
+  });
+
+  it("空仓时不传持仓成本", () => {
+    render(
+      <StockKLineChart symbol="000001.SH" period="day" adjust="qfq" realtime={false} />,
+    );
+    expect(captured.props.positionCost).toBeNull();
+  });
+});
+
 describe("shiftDate", () => {
   it("跨月跨年都正确回退一天", () => {
     expect(shiftDate("2024-11-06", -1)).toBe("2024-11-05");

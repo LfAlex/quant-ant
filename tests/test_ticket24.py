@@ -106,6 +106,14 @@ class ScriptedBackend:
         self._enter("hit_tracking")
         return {"n_rows": 4}
 
+    def paper_portfolio(self, ctx):
+        self._enter("paper_portfolio")
+        return {"portfolios": 1, "nav_days": 90, "failed": 0}
+
+    def strategy_health(self, ctx):
+        self._enter("strategy_health")
+        return {"evaluated": 1, "ok": 1, "watch": 0, "alert": 0}
+
     def decision(self, ctx):
         self._enter("decision")
         return {"cards": 1, "changed": True}
@@ -118,6 +126,10 @@ class ScriptedBackend:
         self._enter("delivery")
         self._write("snapshot.json")
         return {"snapshot": str(self.out / "snapshot.json")}
+
+    def alert_rules(self, ctx):
+        self._enter("alert_rules")
+        return {"evaluated": 3, "emitted": 0, "skipped": 3}
 
     def _write(self, name: str) -> None:
         self.out.mkdir(parents=True, exist_ok=True)

@@ -10,9 +10,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,8 @@ from psycopg.connection import Connection
 from quant.core.jsonutil import jsonable
 from quant.data.etf_share import CORE_ETFS, load_etf_shares
 from quant.data.fund_flow import load_fund_flow
+from quant.data.lhb_scope import reason_scope
+from quant.data.seat_labels import seat_tag
 
 STAGE_LABELS = ("冰点", "修复", "发酵", "高潮", "退潮")
 SEAT_INSTITUTION = "机构"
@@ -261,97 +264,181 @@ def _theme_groups(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"name": name, "count": len(group), "symbols": group} for name, group in ordered]
 
 
+# 上榜原因中的「连续三个交易日…累计」「严重异常期间…累计」披露的是
+# 区间合计金额（可能跨多个交易日），不能与当日分时 / 当日成交额直接对应。
+# 口径判定统一在 quant.data.lhb_scope.reason_scope（与入库 reason_scope 同源）。
+
+
+def _scope_of_reasons(reasons: Any) -> str:
+    """聚合一条席位/个股涉及的多种上榜原因：单日 / 多日累计 / 混合。"""
+    scopes = {reason_scope(item) for item in reasons if item}
+    if not scopes or scopes == {"单日"}:
+        return "单日"
+    if scopes == {"多日累计"}:
+        return "多日累计"
+    return "混合"
+
+
+def _pick_primary_board(boards: list[dict[str, Any]]) -> dict[str, Any]:
+    """同一股票多张榜时选代表榜：优先单日榜，其次净额绝对值最大的榜。"""
+    return max(
+        boards,
+        key=lambda board: (board["reason_scope"] == "单日", abs(board["net_amount"])),
+    )
+
+
 def top_traders_review(
     conn: Connection, trade_date: date, *, top: int | None = None
 ) -> dict[str, Any]:
-    """龙虎榜复盘：席位榜、机构/北向/游资分类、个股净买榜。"""
+    """龙虎榜复盘：席位榜、机构/北向/游资分类、个股净买榜。
+
+    同一股票同日可能命中多张榜（如日换手 + 连续三日累计），金额互不相同。
+    个股榜 / 席位榜 / 分类统计按「代表榜」口径：优先单日榜，其次多日累计里
+    净额绝对值最大的一张，避免同一股票多张榜重复累加；``rows`` 仍返回全部
+    榜的席位流水，供个股下钻按上榜原因切换。
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT symbol, reason, seat_name, buy_amount, sell_amount, net_amount
             FROM top_traders WHERE trade_date = %s
-            ORDER BY (seat_name = '') ASC, abs(net_amount) DESC NULLS LAST
             """,
             (trade_date,),
         )
-        rows = cur.fetchall()
-        symbols_in_rows = sorted({row[0] for row in rows})
+        all_rows = cur.fetchall()
+        symbols_in_rows = sorted({row[0] for row in all_rows})
         cur.execute("SELECT symbol, name FROM stock WHERE symbol = ANY(%s)", (symbols_in_rows,))
         names = {row[0]: row[1] for row in cur.fetchall()}
 
+    boards: dict[tuple[str, str], dict[str, Any]] = {}
+    summary_rows: dict[tuple[str, str], tuple[Any, Any, Any]] = {}
+    seat_rows: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+    for symbol, reason, seat_name, buy, sell, net in all_rows:
+        reason_text = str(reason or "")
+        key = (symbol, reason_text)
+        boards.setdefault(
+            key,
+            {
+                "symbol": symbol,
+                "reason": reason_text,
+                "reason_scope": reason_scope(reason_text),
+                "buy_amount": 0.0,
+                "sell_amount": 0.0,
+                "net_amount": 0.0,
+            },
+        )
+        if seat_name is None or str(seat_name).strip() == "":
+            summary_rows[key] = (buy, sell, net)
+            continue
+        seat_rows[key].append((symbol, reason_text, str(seat_name), buy, sell, net))
+
+    for key, board in boards.items():
+        if key in summary_rows:
+            buy, sell, net = summary_rows[key]
+            board["buy_amount"] = _float(buy) or 0.0
+            board["sell_amount"] = _float(sell) or 0.0
+            board["net_amount"] = _float(net) or 0.0
+        else:
+            rows = seat_rows.get(key, [])
+            board["buy_amount"] = sum(_float(row[3]) or 0.0 for row in rows)
+            board["sell_amount"] = sum(_float(row[4]) or 0.0 for row in rows)
+            board["net_amount"] = sum(_float(row[5]) or 0.0 for row in rows)
+
+    boards_by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for (symbol, _reason), board in boards.items():
+        boards_by_symbol[symbol].append(board)
+    primary = {symbol: _pick_primary_board(items) for symbol, items in boards_by_symbol.items()}
+
     seats: dict[str, dict[str, Any]] = {}
-    symbols: dict[str, dict[str, Any]] = {}
     categories: dict[str, dict[str, Any]] = {
         label: {"label": label, "rows": 0, "buy": 0.0, "sell": 0.0, "net": 0.0}
         for label in (SEAT_INSTITUTION, SEAT_NORTHBOUND, SEAT_HOT_MONEY)
     }
     raw: list[dict[str, Any]] = []
-    for symbol, reason, seat_name, buy, sell, net in rows:
-        seat_name = str(seat_name or "-")
-        category = _seat_category(seat_name)
-        buy_f, sell_f, net_f = _float(buy) or 0.0, _float(sell) or 0.0, _float(net) or 0.0
-        raw.append(
-            {
-                "symbol": symbol,
-                "name": names.get(symbol, ""),
-                "reason": reason,
-                "seat_name": seat_name,
-                "category": category,
-                "buy_amount": buy_f,
-                "sell_amount": sell_f,
-                "net_amount": net_f,
-            }
-        )
-        seat = seats.setdefault(
-            seat_name,
-            {
-                "seat_name": seat_name,
-                "category": category,
-                "buy_amount": 0.0,
-                "sell_amount": 0.0,
-                "net_amount": 0.0,
-                "stock_details": {},
-            },
-        )
-        seat["buy_amount"] += buy_f
-        seat["sell_amount"] += sell_f
-        seat["net_amount"] += net_f
-        detail = seat["stock_details"].setdefault(
-            symbol,
-            {
-                "symbol": symbol,
-                "name": names.get(symbol, ""),
-                "buy_amount": 0.0,
-                "sell_amount": 0.0,
-                "net_amount": 0.0,
-            },
-        )
-        detail["buy_amount"] += buy_f
-        detail["sell_amount"] += sell_f
-        detail["net_amount"] += net_f
+    primary_rows = 0
+    for symbol, items in boards_by_symbol.items():
+        chosen = primary[symbol]
+        for board in items:
+            for _symbol, reason, seat_name, buy, sell, net in seat_rows.get(
+                (symbol, board["reason"]), []
+            ):
+                buy_f, sell_f, net_f = (
+                    _float(buy) or 0.0,
+                    _float(sell) or 0.0,
+                    _float(net) or 0.0,
+                )
+                category = _seat_category(seat_name)
+                tag, tag_type = seat_tag(seat_name)
+                raw.append(
+                    {
+                        "symbol": symbol,
+                        "name": names.get(symbol, ""),
+                        "reason": reason,
+                        "reason_scope": board["reason_scope"],
+                        "seat_name": seat_name,
+                        "category": category,
+                        "seat_tag": tag,
+                        "seat_tag_type": tag_type,
+                        "buy_amount": buy_f,
+                        "sell_amount": sell_f,
+                        "net_amount": net_f,
+                    }
+                )
+                if board["reason"] != chosen["reason"]:
+                    continue
+                primary_rows += 1
+                seat = seats.setdefault(
+                    seat_name,
+                    {
+                        "seat_name": seat_name,
+                        "category": category,
+                        "seat_tag": tag,
+                        "seat_tag_type": tag_type,
+                        "buy_amount": 0.0,
+                        "sell_amount": 0.0,
+                        "net_amount": 0.0,
+                        "_reasons": set(),
+                        "stock_details": {},
+                    },
+                )
+                seat["buy_amount"] += buy_f
+                seat["sell_amount"] += sell_f
+                seat["net_amount"] += net_f
+                if reason:
+                    seat["_reasons"].add(reason)
+                detail = seat["stock_details"].setdefault(
+                    symbol,
+                    {
+                        "symbol": symbol,
+                        "name": names.get(symbol, ""),
+                        "buy_amount": 0.0,
+                        "sell_amount": 0.0,
+                        "net_amount": 0.0,
+                    },
+                )
+                detail["buy_amount"] += buy_f
+                detail["sell_amount"] += sell_f
+                detail["net_amount"] += net_f
 
-        stock = symbols.setdefault(
-            symbol,
-            {
-                "symbol": symbol,
-                "name": names.get(symbol, ""),
-                "buy_amount": 0.0,
-                "sell_amount": 0.0,
-                "net_amount": 0.0,
-                "reasons": [],
-            },
-        )
-        stock["buy_amount"] += buy_f
-        stock["sell_amount"] += sell_f
-        stock["net_amount"] += net_f
-        if reason and reason not in stock["reasons"]:
-            stock["reasons"].append(reason)
+                bucket = categories[category]
+                bucket["rows"] += 1
+                bucket["buy"] += buy_f
+                bucket["sell"] += sell_f
+                bucket["net"] += net_f
 
-        bucket = categories[category]
-        bucket["rows"] += 1
-        bucket["buy"] += buy_f
-        bucket["sell"] += sell_f
-        bucket["net"] += net_f
+    symbols: dict[str, dict[str, Any]] = {}
+    for symbol, board in primary.items():
+        symbols[symbol] = {
+            "symbol": symbol,
+            "name": names.get(symbol, ""),
+            "buy_amount": board["buy_amount"],
+            "sell_amount": board["sell_amount"],
+            "net_amount": board["net_amount"],
+            "reason": board["reason"],
+            "reasons": [item["reason"] for item in boards_by_symbol[symbol]],
+            "reason_scope": board["reason_scope"],
+            "board_count": len(boards_by_symbol[symbol]),
+        }
 
     seat_ranking = []
     for seat in seats.values():
@@ -360,22 +447,25 @@ def top_traders_review(
             key=lambda item: item["net_amount"],
             reverse=True,
         )
+        reasons = seat.pop("_reasons")
         seat_ranking.append(
             {
                 **seat,
                 "symbols": len(details),
+                "reason_scope": _scope_of_reasons(reasons),
                 "bought_stocks": [item for item in details if item["buy_amount"] > 0],
                 "sold_stocks": [item for item in details if item["sell_amount"] > 0],
             }
         )
     seat_ranking.sort(key=lambda item: item["net_amount"], reverse=True)
-    symbol_ranking = sorted(symbols.values(), key=lambda item: item["net_amount"], reverse=True)
+    symbol_ranking = list(symbols.values())
+    symbol_ranking.sort(key=lambda item: item["net_amount"], reverse=True)
     if top is not None:
         seat_ranking = seat_ranking[:top]
         symbol_ranking = symbol_ranking[:top]
 
     summary = {
-        "rows": len(rows),
+        "rows": primary_rows,
         "seats": len(seats),
         "symbols": len(symbols),
         "institution_net": _round(categories[SEAT_INSTITUTION]["net"]),
@@ -385,12 +475,133 @@ def top_traders_review(
     return jsonable(
         {
             "trade_date": trade_date.isoformat(),
-            "empty": not rows,
+            "empty": not all_rows,
             "summary": summary,
             "seats": seat_ranking,
             "symbols": symbol_ranking,
             "categories": list(categories.values()),
             "rows": raw,
+        }
+    )
+
+
+def stock_lhb_history(conn: Connection, symbol: str, *, limit: int = 20) -> dict[str, Any]:
+    """单只个股的龙虎榜历史上榜记录（最近 limit 个交易日，日期倒序）。
+
+    同一交易日可能命中多张榜，``items`` 每个日期一条：金额字段取代表榜
+    （优先单日榜，其次净额绝对值最大的榜），``boards`` 列出当日全部榜的
+    汇总与席位流水，供前端按上榜原因切换。行字段与口径与
+    ``top_traders_review`` 一致。
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT trade_date FROM top_traders
+            WHERE symbol = %s ORDER BY trade_date DESC LIMIT %s
+            """,
+            (symbol, limit),
+        )
+        days = [row[0] for row in cur.fetchall()]
+        cur.execute("SELECT name FROM stock WHERE symbol = %s", (symbol,))
+        name_row = cur.fetchone()
+        name = str(name_row[0]) if name_row and name_row[0] else ""
+        if not days:
+            return jsonable(
+                {"symbol": symbol, "name": name, "empty": True, "dates": [], "items": []}
+            )
+        cur.execute(
+            """
+            SELECT trade_date, reason, seat_name, buy_amount, sell_amount, net_amount
+            FROM top_traders
+            WHERE symbol = %s AND trade_date = ANY(%s)
+            ORDER BY trade_date DESC, abs(net_amount) DESC NULLS LAST
+            """,
+            (symbol, days),
+        )
+        all_rows = cur.fetchall()
+
+    boards: dict[tuple[date, str], dict[str, Any]] = {}
+    summary_totals: dict[tuple[date, str], tuple[Any, Any, Any]] = {}
+    for trade_date, reason, seat_name, buy, sell, net in all_rows:
+        reason_text = str(reason or "")
+        key = (trade_date, reason_text)
+        boards.setdefault(
+            key,
+            {
+                "reason": reason_text,
+                "reason_scope": reason_scope(reason_text),
+                "buy_amount": 0.0,
+                "sell_amount": 0.0,
+                "net_amount": 0.0,
+                "rows": [],
+            },
+        )
+        if seat_name is None or str(seat_name).strip() == "":
+            summary_totals[key] = (buy, sell, net)
+            continue
+        seat_text = str(seat_name)
+        tag, tag_type = seat_tag(seat_text)
+        buy_f, sell_f, net_f = _float(buy) or 0.0, _float(sell) or 0.0, _float(net) or 0.0
+        board = boards[key]
+        board["buy_amount"] += buy_f
+        board["sell_amount"] += sell_f
+        board["net_amount"] += net_f
+        board["rows"].append(
+            {
+                "symbol": symbol,
+                "name": name,
+                "reason": reason_text,
+                "reason_scope": board["reason_scope"],
+                "seat_name": seat_text,
+                "category": _seat_category(seat_text),
+                "seat_tag": tag,
+                "seat_tag_type": tag_type,
+                "buy_amount": buy_f,
+                "sell_amount": sell_f,
+                "net_amount": net_f,
+            }
+        )
+
+    for key, (buy, sell, net) in summary_totals.items():
+        board = boards.get(key)
+        if board is None:
+            continue
+        board["buy_amount"] = _float(buy) or 0.0
+        board["sell_amount"] = _float(sell) or 0.0
+        board["net_amount"] = _float(net) or 0.0
+
+    items = []
+    for day in days:
+        day_boards = [
+            dict(board, trade_date=day.isoformat())
+            for (board_day, _reason), board in boards.items()
+            if board_day == day
+        ]
+        if not day_boards:
+            continue
+        day_boards.sort(
+            key=lambda board: (
+                board["reason_scope"] == "单日",
+                abs(board["net_amount"]),
+            ),
+            reverse=True,
+        )
+        chosen = day_boards[0]
+        items.append(
+            {
+                **chosen,
+                "reasons": [board["reason"] for board in day_boards],
+                "board_count": len(day_boards),
+                "boards": day_boards,
+            }
+        )
+    return jsonable(
+        {
+            "symbol": symbol,
+            "name": name,
+            "empty": not items,
+            "dates": [item["trade_date"] for item in items],
+            "items": items,
         }
     )
 
@@ -403,23 +614,78 @@ def _seat_category(seat_name: str) -> str:
     return SEAT_HOT_MONEY
 
 
+# 复盘数据是「按交易日静态」的：收盘后当日结果不再变化，补跑历史也只会成批写入。
+# 因此历史交易日给足缓存时长，当日给短 TTL 兜底；数据入库时由
+# quant.api.review_cache.invalidate_review_cache() 主动清空，避免跨进程补数后读到旧值。
 _FRAME_CACHE: dict[tuple[str, date, date], tuple[float, pd.DataFrame]] = {}
-_FRAME_TTL = 300.0
+_FRAME_LOCK = threading.Lock()
+_FRAME_TTL_STATIC = 3600.0
+_FRAME_TTL_TODAY = 60.0
+_FRAME_MAX_ENTRIES = 24
+# 宽窗口一次覆盖约 20 个交易日，让涨停/爆量/情绪/市场分析共用同一次 Parquet 扫描。
+_REVIEW_WINDOW_DAYS = 45
+
+
+def _frame_ttl(end: date) -> float:
+    return _FRAME_TTL_TODAY if end >= date.today() else _FRAME_TTL_STATIC
+
+
+def _slice_frame(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    if frame.empty:
+        return frame.copy()
+    dates = pd.to_datetime(frame["date"]).dt.date
+    return frame[(dates >= start) & (dates <= end)].copy()
 
 
 def load_recent_daily(data_dir: Path | str, start: date, end: date) -> pd.DataFrame:
     """读取本地日线（不复权原始列），限定日期区间。
 
-    日线按日更新，5 分钟内复用扫描结果，避免复盘页多次全量读盘。
+    命中规则：同 key 直接复用；否则若已有更宽的缓存窗口完整覆盖 [start, end]，
+    返回其切片。锁内回源可避免复盘页 4 个并发请求同时全量扫盘（惊群）。
     """
-    root = Path(data_dir)
-    key = (str(root.resolve()), start, end)
-    cached = _FRAME_CACHE.get(key)
-    if cached is not None and time.monotonic() - cached[0] < _FRAME_TTL:
-        return cached[1].copy()
-    frame = _scan_daily(root, start, end)
-    _FRAME_CACHE[key] = (time.monotonic(), frame)
-    return frame.copy()
+    root = Path(data_dir).resolve()
+    root_key = str(root)
+    key = (root_key, start, end)
+    now = time.monotonic()
+    with _FRAME_LOCK:
+        cached = _FRAME_CACHE.get(key)
+        if cached is not None and now - cached[0] < _frame_ttl(end):
+            return cached[1].copy()
+        for (cached_root, cached_start, cached_end), (stamp, frame) in _FRAME_CACHE.items():
+            if (
+                cached_root == root_key
+                and cached_start <= start
+                and end <= cached_end
+                and now - stamp < _frame_ttl(cached_end)
+            ):
+                return _slice_frame(frame, start, end)
+        frame = _scan_daily(root, start, end)
+        _FRAME_CACHE[key] = (time.monotonic(), frame)
+        if len(_FRAME_CACHE) > _FRAME_MAX_ENTRIES:
+            for stale_key in sorted(_FRAME_CACHE, key=lambda item: _FRAME_CACHE[item][0])[
+                : len(_FRAME_CACHE) - _FRAME_MAX_ENTRIES
+            ]:
+                _FRAME_CACHE.pop(stale_key, None)
+        return frame.copy()
+
+
+def review_frame(data_dir: Path | str, trade_date: date) -> pd.DataFrame:
+    """复盘页共用宽窗口截面：所有模板使用同一个缓存 key，全市场只读一次盘。"""
+    start = trade_date - timedelta(days=_REVIEW_WINDOW_DAYS)
+    return load_recent_daily(data_dir, start, trade_date)
+
+
+def _review_window_frame(data_dir: Path | str, start: date, trade_date: date) -> pd.DataFrame:
+    """从共用宽窗口截面切出调用方真正需要的 [start, trade_date]。"""
+    return _slice_frame(review_frame(data_dir, trade_date), start, trade_date)
+
+
+def invalidate_frame_cache() -> int:
+    """主动清空日线截面缓存（复盘数据补采后调用），返回清理条数。"""
+    with _FRAME_LOCK:
+        count = len(_FRAME_CACHE)
+        _FRAME_CACHE.clear()
+        return count
 
 
 def _scan_daily(root: Path, start: date, end: date) -> pd.DataFrame:
@@ -451,13 +717,15 @@ def volume_review(
     *,
     top: int = 30,
     ratio_threshold: float = 2.0,
+    min_turnover_rate: float = 0.02,
+    min_history_days: int = 3,
 ) -> dict[str, Any]:
     """爆量复盘：量比×涨幅、换手异常。"""
     days = trading_days(conn, trade_date, 6)
     if not days or days[-1] != trade_date:
         days = [*days, trade_date]
     start = days[0]
-    frame = load_recent_daily(data_dir, start, trade_date)
+    frame = _review_window_frame(data_dir, start, trade_date)
     if frame.empty:
         return jsonable(
             {
@@ -477,31 +745,78 @@ def volume_review(
     vol_mean = history.groupby("symbol")["volume"].mean()
     amount_mean = history.groupby("symbol")["amount"].mean()
     turnover_mean = history.groupby("symbol")["turnover_rate"].mean()
+    turnover_days = history.groupby("symbol")["turnover_rate"].count()
 
     latest = latest.set_index("symbol")
     latest["vol_ratio_5"] = latest["volume"] / vol_mean.reindex(latest.index)
     latest["amount_ratio_5"] = latest["amount"] / amount_mean.reindex(latest.index)
     latest["turnover_ratio_5"] = latest["turnover_rate"] / turnover_mean.reindex(latest.index)
-    latest["score"] = latest["vol_ratio_5"] * latest["pct_change"]
+    latest["turnover_valid_days"] = turnover_days.reindex(latest.index).fillna(0)
+    pct = pd.to_numeric(latest["pct_change"], errors="coerce")
+    latest["score"] = (latest["vol_ratio_5"] * pct).where(pct.notna())
 
     valid = latest[np.isfinite(latest["vol_ratio_5"])].copy()
+    # 入榜名单仍按各自规则的主指标取前 N，只在名单内按「入榜规则优先级」重排展示，
+    # 不改变哪些股票入榜。优先级从高到低：核心门槛达标 → 价格方向配合 → 主指标强度。
     burst = (
-        valid.sort_values("score", ascending=False)
+        valid[valid["score"].notna()]
+        .sort_values("score", ascending=False)
         .head(top)
         .reset_index()
         .rename(columns={"index": "symbol"})
     )
+    # 换手榜要求绝对换手率不过低，且近 5 日有足够有效样本，避免停牌/空数据放大倍数虚高
+    turnover_valid = valid[
+        np.isfinite(valid["turnover_ratio_5"])
+        & (valid["turnover_rate"] >= min_turnover_rate)
+        & (valid["turnover_valid_days"] >= min_history_days)
+    ]
     turnover = (
-        valid[np.isfinite(valid["turnover_ratio_5"])]
-        .sort_values("turnover_ratio_5", ascending=False)
+        turnover_valid.sort_values("turnover_ratio_5", ascending=False)
         .head(top)
         .reset_index()
         .rename(columns={"index": "symbol"})
     )
 
-    def _rows(table: pd.DataFrame) -> list[dict[str, Any]]:
+    # 爆量榜优先级：量比达标(≥阈值)且放量上涨 > 量比达标 > 温和放量(量比未达标) > 其他
+    burst["_pct"] = pd.to_numeric(burst["pct_change"], errors="coerce")
+    burst_vol_ok = burst["vol_ratio_5"] >= ratio_threshold
+    burst_up = burst["_pct"] > 0
+    burst["priority"] = np.select(
+        [burst_vol_ok & burst_up, burst_vol_ok, burst_up],
+        [0, 1, 2],
+        default=3,
+    )
+    burst = burst.sort_values(
+        ["priority", "score", "vol_ratio_5", "amount"],
+        ascending=[True, False, False, False],
+        kind="mergesort",
+    ).reset_index(drop=True)
+
+    # 换手异常榜优先级：换手比达标(≥阈值)且上涨 > 换手比达标 > 换手偏高(未达放大倍数)
+    turnover["_pct"] = pd.to_numeric(turnover["pct_change"], errors="coerce")
+    turnover_ratio_ok = turnover["turnover_ratio_5"] >= ratio_threshold
+    turnover_up = turnover["_pct"] > 0
+    turnover["priority"] = np.select(
+        [turnover_ratio_ok & turnover_up, turnover_ratio_ok],
+        [0, 1],
+        default=2,
+    )
+    turnover = turnover.sort_values(
+        ["priority", "turnover_ratio_5", "turnover_rate", "amount"],
+        ascending=[True, False, False, False],
+        kind="mergesort",
+    ).reset_index(drop=True)
+
+    BURST_LABELS = {0: "量价齐升", 1: "放量异动", 2: "温和放量", 3: "观察"}
+    TURNOVER_LABELS = {0: "换手放大·上涨", 1: "换手放大·异动", 2: "换手偏高"}
+
+    def _rows(table: pd.DataFrame, labels: dict[int, str]) -> list[dict[str, Any]]:
         return [
             {
+                "rank": position,
+                "priority": int(row["priority"]),
+                "priority_label": labels.get(int(row["priority"]), "观察"),
                 "symbol": row["symbol"],
                 "pct_change": _round(row.get("pct_change")),
                 "vol_ratio_5": _round(row.get("vol_ratio_5"), 3),
@@ -511,7 +826,7 @@ def volume_review(
                 "amount": _float(row.get("amount")),
                 "score": _round(row.get("score"), 3),
             }
-            for _, row in table.iterrows()
+            for position, (_, row) in enumerate(table.iterrows(), start=1)
         ]
 
     above = int((valid["vol_ratio_5"] >= ratio_threshold).sum())
@@ -519,6 +834,8 @@ def volume_review(
         "symbols": int(len(valid)),
         "above_threshold": above,
         "ratio_threshold": ratio_threshold,
+        "min_turnover_rate": min_turnover_rate,
+        "min_history_days": min_history_days,
     }
     stats = {
         "avg_vol_ratio": _round(valid["vol_ratio_5"].mean(), 3) if len(valid) else None,
@@ -532,9 +849,89 @@ def volume_review(
             "trade_date": trade_date.isoformat(),
             "empty": valid.empty,
             "summary": summary,
-            "burst": _rows(burst),
-            "turnover": _rows(turnover),
+            "burst": _rows(burst, BURST_LABELS),
+            "turnover": _rows(turnover, TURNOVER_LABELS),
             "stats": stats,
+        }
+    )
+
+
+MARKET_VOLUME_GROUPS = ("沪深京", "沪深", "上证", "北证", "创业板", "科创板")
+
+
+def market_volume(
+    conn: Connection,
+    data_dir: Path | str,
+    start: date,
+    end: date,
+) -> dict[str, Any]:
+    """按板块聚合每日成交额（亿元），供市场量能页绘制趋势柱状图。
+
+    口径：沪深京=全市场；沪深=SH+SZ；上证=SH（含科创板）；北证=BJ；
+    创业板=SZ 创业板；科创板=SH 科创板。各组之间有包含关系，不做互斥拆分。
+    """
+    empty_series = {key: [] for key in MARKET_VOLUME_GROUPS}
+    with conn.cursor() as cur:
+        cur.execute("SELECT symbol, exchange, board FROM stock")
+        sectors = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+    frame = load_recent_daily(data_dir, start, end)
+    if frame.empty:
+        return jsonable(
+            {
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "dates": [],
+                "series": empty_series,
+                "unit": "亿元",
+            }
+        )
+
+    frame = frame.copy()
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.date
+    frame["amount"] = pd.to_numeric(frame["amount"], errors="coerce").fillna(0.0)
+    frame = frame.dropna(subset=["date"])
+
+    pieces: list[pd.DataFrame] = []
+    for symbol, part in frame.groupby("symbol"):
+        if symbol not in sectors:
+            continue
+        exchange, board = sectors[symbol]
+        groups = ["沪深京"]
+        if exchange in ("SH", "SZ"):
+            groups.append("沪深")
+        if exchange == "SH":
+            groups.append("上证")
+        if exchange == "BJ":
+            groups.append("北证")
+        if board == "创业板":
+            groups.append("创业板")
+        if board == "科创板":
+            groups.append("科创板")
+        daily = part.groupby("date")["amount"].sum() / 1e8
+        pieces.append(pd.DataFrame({group: daily for group in groups}))
+
+    if not pieces:
+        return jsonable(
+            {
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "dates": [],
+                "series": empty_series,
+                "unit": "亿元",
+            }
+        )
+    totals = pd.concat(pieces).groupby(level=0).sum().fillna(0).round(2).sort_index()
+    dates = [day.isoformat() for day in totals.index]
+    series = {
+        group: [float(value) for value in totals[group].tolist()] for group in MARKET_VOLUME_GROUPS
+    }
+    return jsonable(
+        {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "dates": dates,
+            "series": series,
+            "unit": "亿元",
         }
     )
 
@@ -561,7 +958,7 @@ def sentiment_review(
     today = counts.get(trade_date, {"limit_up": 0, "limit_break": 0, "max_boards": 0})
 
     if frame is None:
-        frame = load_recent_daily(data_dir, trade_date, trade_date)
+        frame = _review_window_frame(data_dir, trade_date, trade_date)
     breadth = _breadth_from_frame(frame)
     margin = _margin_snapshot(conn, trade_date)
 
@@ -693,7 +1090,7 @@ def _margin_snapshot(conn: Connection, trade_date: date) -> dict[str, Any]:
 
 def market_overview(conn: Connection, trade_date: date, data_dir: Path | str) -> dict[str, Any]:
     """市场分析聚合：指数、行业热力、涨跌家数、涨停统计。"""
-    frame = load_recent_daily(data_dir, trade_date, trade_date)
+    frame = _review_window_frame(data_dir, trade_date, trade_date)
     breadth = _breadth_from_frame(frame)
     days = trading_days(conn, trade_date, 20)
     counts = _pool_counts(conn, days)

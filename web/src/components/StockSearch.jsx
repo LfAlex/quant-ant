@@ -8,6 +8,7 @@ export default function StockSearch({
   addLabel = "加自选",
   placeholder = "搜索代码 / 中文名 / 别名",
   width = 360,
+  clearOnSelect = false,
 }) {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState([]);
@@ -87,6 +88,10 @@ export default function StockSearch({
       onSelect={(symbol) => {
         const hit = hits.find((item) => item.symbol === symbol);
         if (hit) {
+          if (clearOnSelect) {
+            setQuery("");
+            setHits([]);
+          }
           onSelect?.(hit);
         }
       }}

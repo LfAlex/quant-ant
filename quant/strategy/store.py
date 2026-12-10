@@ -16,6 +16,9 @@ from quant.strategy.feasibility import FeasibilityGate, require_feasible
 
 VALID_STATUSES = ("draft", "active", "retired")
 
+# 读取时表示「不按归属过滤」（超管、系统任务、脚本）；普通用户传自己的 user_id。
+ANY_OWNER: Any = object()
+
 
 @dataclass
 class StoredStrategy:
@@ -27,6 +30,17 @@ class StoredStrategy:
     config: StrategyConfig
     lineage: dict[str, Any]
     status: str
+    owner_id: int | None = None
+    created_at: datetime | None = None
+
+
+def _owner_condition(owner: Any, *, conjunction: str = "WHERE") -> tuple[str, tuple[Any, ...]]:
+    if owner is ANY_OWNER:
+        return "", ()
+    return (
+        f" {conjunction} owner_id IS NOT DISTINCT FROM %s",
+        (owner,),
+    )
 
 
 def save_strategy_config(
@@ -38,6 +52,7 @@ def save_strategy_config(
     seed: int = 42,
     status: str = "active",
     extra_lineage: Mapping[str, Any] | None = None,
+    owner_id: int | None = None,
 ) -> SavedStrategy:
     """保存配置；同配置幂等返回，变更则版本自增。
 
@@ -65,8 +80,9 @@ def save_strategy_config(
     with conn.cursor() as cur:
         cur.execute(
             "SELECT strategy_id, version, config FROM strategy_config "
-            "WHERE name = %s ORDER BY version DESC LIMIT 1",
-            (config.name,),
+            "WHERE name = %s AND owner_id IS NOT DISTINCT FROM %s "
+            "ORDER BY version DESC LIMIT 1",
+            (config.name, owner_id),
         )
         row = cur.fetchone()
 
@@ -88,10 +104,19 @@ def save_strategy_config(
         else:
             version = 1
 
+        # 同名只能有一个 active：先退休旧版本再插入，避免唯一部分索引冲突，
+        # 也避免「新版本已生效、旧版本还 active」导致下游各取不同版本。
+        if status == "active":
+            cur.execute(
+                "UPDATE strategy_config SET status = 'retired' "
+                "WHERE name = %s AND status = 'active' AND owner_id IS NOT DISTINCT FROM %s",
+                (config.name, owner_id),
+            )
+
         cur.execute(
             """
-            INSERT INTO strategy_config (name, version, config, lineage, status)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO strategy_config (name, version, config, lineage, status, owner_id)
+            VALUES (%s, %s, %s, %s, %s, %s)
             RETURNING strategy_id
             """,
             (
@@ -100,6 +125,7 @@ def save_strategy_config(
                 json.dumps(config_dict, ensure_ascii=False),
                 lineage_json,
                 status,
+                owner_id,
             ),
         )
         inserted = cur.fetchone()
@@ -118,7 +144,7 @@ def get_strategy(conn: Connection, strategy_id: int) -> StoredStrategy | None:
     """按 id 读取策略（含配置与血缘）。"""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT strategy_id, name, version, config, lineage, status "
+            "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
             "FROM strategy_config WHERE strategy_id = %s",
             (strategy_id,),
         )
@@ -130,40 +156,51 @@ def get_strategy_by_name(
     conn: Connection,
     name: str,
     version: int | None = None,
+    *,
+    owner: Any = ANY_OWNER,
 ) -> StoredStrategy | None:
-    """按名称读取策略；version=None 取最新版本。"""
+    """按名称读取策略；version=None 取最新版本；owner 缺省不按归属过滤。"""
+    owner_sql, owner_params = _owner_condition(owner, conjunction="AND")
     with conn.cursor() as cur:
         if version is None:
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status "
-                "FROM strategy_config WHERE name = %s ORDER BY version DESC LIMIT 1",
-                (name,),
+                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
+                f"FROM strategy_config WHERE name = %s{owner_sql} ORDER BY version DESC LIMIT 1",
+                (name, *owner_params),
             )
         else:
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status "
-                "FROM strategy_config WHERE name = %s AND version = %s",
-                (name, version),
+                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
+                f"FROM strategy_config WHERE name = %s AND version = %s{owner_sql}",
+                (name, version, *owner_params),
             )
         row = cur.fetchone()
     return _row_to_stored(row) if row else None
 
 
-def list_strategies(conn: Connection, status: str | None = None) -> list[StoredStrategy]:
-    """列出策略（同名多版本按版本倒序）。"""
+def list_strategies(
+    conn: Connection,
+    status: str | None = None,
+    *,
+    owner: Any = ANY_OWNER,
+) -> list[StoredStrategy]:
+    """列出策略（同名多版本按版本倒序）；owner 缺省不按归属过滤。"""
     if status is not None:
         _check_status(status)
+    owner_sql, owner_params = _owner_condition(owner)
     with conn.cursor() as cur:
         if status is None:
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status "
-                "FROM strategy_config ORDER BY name, version DESC"
+                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
+                f"FROM strategy_config{owner_sql} ORDER BY name, version DESC",
+                owner_params,
             )
         else:
+            extra_sql, extra_params = _owner_condition(owner, conjunction="AND")
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status "
-                "FROM strategy_config WHERE status = %s ORDER BY name, version DESC",
-                (status,),
+                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
+                f"FROM strategy_config WHERE status = %s{extra_sql} ORDER BY name, version DESC",
+                (status, *extra_params),
             )
         rows = cur.fetchall()
     return [_row_to_stored(row) for row in rows]
@@ -183,7 +220,7 @@ def clone_strategy(
 
     data = source.config.to_dict()
     data["name"] = new_name
-    clone = StrategyConfig.from_dict(data)
+    clone = StrategyConfig.from_dict(data, known_factors=_config_factor_names(data))
     return save_strategy_config(
         conn,
         clone,
@@ -192,6 +229,7 @@ def clone_strategy(
         seed=int(source.lineage.get("seed", 42)),
         status=status,
         extra_lineage={"cloned_from": strategy_id},
+        owner_id=source.owner_id,
     )
 
 
@@ -219,6 +257,15 @@ def set_strategy_status(
             action=f"激活 {stored.name}#{strategy_id} v{stored.version}",
         )
     with conn.cursor() as cur:
+        if status == "active":
+            cur.execute(
+                "UPDATE strategy_config SET status = 'retired' "
+                "WHERE status = 'active' AND strategy_id <> %s "
+                "AND name = (SELECT name FROM strategy_config WHERE strategy_id = %s) "
+                "AND owner_id IS NOT DISTINCT FROM "
+                "(SELECT owner_id FROM strategy_config WHERE strategy_id = %s)",
+                (strategy_id, strategy_id, strategy_id),
+            )
         cur.execute(
             "UPDATE strategy_config SET status = %s WHERE strategy_id = %s",
             (status, strategy_id),
@@ -387,14 +434,27 @@ def get_signal_hits(
 
 
 def _row_to_stored(row: Sequence[Any]) -> StoredStrategy:
+    data = _as_json(row[3])
     return StoredStrategy(
         strategy_id=row[0],
         name=row[1],
         version=row[2],
-        config=StrategyConfig.from_dict(_as_json(row[3])),
+        # 库里的行在保存时已校验过；读取时按自身引用的因子名放行，
+        # 否则因子退役/人工因子会让历史策略无法加载。
+        config=StrategyConfig.from_dict(data, known_factors=_config_factor_names(data)),
         lineage=_as_json(row[4]),
         status=row[5],
+        owner_id=row[6] if len(row) > 6 else None,
+        created_at=row[7] if len(row) > 7 else None,
     )
+
+
+def _config_factor_names(data: Mapping[str, Any]) -> set[str]:
+    filters = data.get("filters") or {}
+    names = {str(item.get("name")) for item in data.get("factors") or [] if item.get("name")}
+    names |= set(filters.get("factor_min") or {})
+    names |= set(filters.get("factor_max") or {})
+    return names
 
 
 def _as_json(value: Any) -> Any:

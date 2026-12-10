@@ -15,6 +15,7 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.data.ingestion.base import RateLimiter, call_with_backoff
+from quant.data.lhb_scope import reason_scope
 
 LHB_START = date(2015, 1, 1)
 
@@ -47,10 +48,13 @@ def _safe_str(val) -> str | None:
 
 
 def _symbol_of(code: str) -> str | None:
+    """裸代码 → 统一 symbol。仅沪深 A 股与北交所；可转债(11/12)、B 股(20)不入库。"""
     if code.startswith(("60", "68")):
         return f"{code}.SH"
     if code.startswith(("00", "30")):
         return f"{code}.SZ"
+    if code.startswith(("43", "83", "87", "92")):
+        return f"{code}.BJ"
     return None
 
 
@@ -106,20 +110,19 @@ def fetch_top_traders(
         return []
 
     records: list[TopTraderRecord] = []
+    fetched_seats: set[str] = set()
     for _, row in df.iterrows():
         summary = _summary_record(row, trade_date)
         if summary is None:
             continue
-        if not with_seats:
-            records.append(summary)
+        # 同一股票同日可能命中多张榜（日换手 / 连续三日累计等），汇总行按
+        # 上榜原因各存一条；席位明细接口一次返回该日全部榜，逐股只抓一次。
+        records.append(summary)
+        if not with_seats or summary.symbol in fetched_seats:
             continue
-
-        code = summary.symbol.split(".")[0]
-        seats = _fetch_seats(code, trade_date, summary.reason, limiter)
-        if seats:
-            records.extend(seats)
-        else:
-            records.append(summary)
+        fetched_seats.add(summary.symbol)
+        seats = fetch_seat_records(summary.symbol, trade_date, limiter=limiter)
+        records.extend(seats.records)
 
     return records
 
@@ -163,15 +166,37 @@ def fetch_top_traders_range(
     return records
 
 
-def _fetch_seats(
-    code: str,
+@dataclass
+class SeatFetchResult:
+    """席位抓取结果：records 为空且 errors 为空才是「该股当日确无席位」。"""
+
+    records: list[TopTraderRecord]
+    errors: list[str]
+
+
+def fetch_seat_records(
+    symbol: str,
     trade_date: date,
-    reason: str | None,
-    limiter: RateLimiter,
-) -> list[TopTraderRecord]:
-    """抓取个股买入/卖出前五营业部，按席位合并。"""
-    merged: dict[str, TopTraderRecord] = {}
+    reason: str | None = None,
+    limiter: RateLimiter | None = None,
+) -> SeatFetchResult:
+    """抓取个股买入/卖出前五营业部，按「上榜原因 + 席位」合并。
+
+    东财同日可能有多个上榜原因（如日换手、连续三日累计），每个原因各有一组
+    买入/卖出前五，金额互不相同；因此 reason 取行内「类型」，不能统一用汇总
+    行的某一个原因。同一原因内，同一席位会在买卖两榜重复出现且金额相同，
+    按成交额保留最大的一行；不同原因的同名席位必须分别保留。
+
+    与 :func:`fetch_top_traders` 不同，这里把「抓取失败」显式带出：补采任务
+    必须能区分「接口失败」与「历史确无席位」，否则失败会被永久标记为无数据。
+    """
+    if limiter is None:
+        limiter = RateLimiter(0.5)
+    code = symbol.split(".")[0]
     day = trade_date.strftime("%Y%m%d")
+    merged: dict[tuple[str, str], TopTraderRecord] = {}
+    turnover: dict[tuple[str, str], float] = {}
+    errors: list[str] = []
     for flag in ("买入", "卖出"):
 
         def _query(flag: str = flag) -> pd.DataFrame | None:
@@ -184,7 +209,8 @@ def _fetch_seats(
 
         try:
             frame = call_with_backoff(_query)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 单方向失败由调用方决定重试
+            errors.append(f"{flag}: {type(exc).__name__}: {exc}")
             continue
         if frame is None or frame.empty:
             continue
@@ -192,44 +218,42 @@ def _fetch_seats(
             seat = _safe_str(row.get("交易营业部名称"))
             if not seat:
                 continue
-            record = merged.setdefault(
-                seat,
-                TopTraderRecord(
-                    trade_date=trade_date,
-                    symbol="",
-                    reason=reason,
-                    seat_name=seat,
-                    buy_amount=0.0,
-                    sell_amount=0.0,
-                    net_amount=0.0,
-                ),
+            row_reason = _safe_str(row.get("类型")) or reason or ""
+            buy = _safe_float(row.get("买入金额")) or 0.0
+            sell = _safe_float(row.get("卖出金额")) or 0.0
+            key = (row_reason, seat)
+            turnover_key = buy + sell
+            if key in merged and turnover_key <= turnover[key]:
+                continue
+            net = _safe_float(row.get("净额"))
+            merged[key] = TopTraderRecord(
+                trade_date=trade_date,
+                symbol=symbol,
+                reason=row_reason or None,
+                seat_name=seat,
+                buy_amount=buy,
+                sell_amount=sell,
+                net_amount=net if net is not None else buy - sell,
             )
-            record.buy_amount += _safe_float(row.get("买入金额")) or 0.0
-            record.sell_amount += _safe_float(row.get("卖出金额")) or 0.0
-            record.net_amount += _safe_float(row.get("净额")) or 0.0
-            if reason is None:
-                record.reason = _safe_str(row.get("类型"))
+            turnover[key] = turnover_key
 
-    exchange = "SH" if code.startswith(("60", "68")) else "SZ"
-    rows = list(merged.values())
-    for record in rows:
-        record.symbol = f"{code}.{exchange}"
-    return rows
+    return SeatFetchResult(list(merged.values()), errors)
 
 
 def store_top_traders(conn: Connection, records: list[TopTraderRecord]) -> int:
-    """龙虎榜入库（upsert）。"""
+    """龙虎榜入库（upsert，按 日期 + 个股 + 上榜原因 + 席位 幂等）。"""
     if not records:
         return 0
     rows = [
         (
             r.trade_date,
             r.symbol,
-            r.reason,
+            r.reason or "",
             r.seat_name,
             r.buy_amount,
             r.sell_amount,
             r.net_amount,
+            reason_scope(r.reason),
             r.source,
         )
         for r in records
@@ -239,13 +263,13 @@ def store_top_traders(conn: Connection, records: list[TopTraderRecord]) -> int:
             """
             INSERT INTO top_traders
               (trade_date, symbol, reason, seat_name,
-               buy_amount, sell_amount, net_amount, source)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (trade_date, symbol, seat_name) DO UPDATE SET
-              reason = EXCLUDED.reason,
+               buy_amount, sell_amount, net_amount, reason_scope, source)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (trade_date, symbol, reason, seat_name) DO UPDATE SET
               buy_amount = EXCLUDED.buy_amount,
               sell_amount = EXCLUDED.sell_amount,
               net_amount = EXCLUDED.net_amount,
+              reason_scope = EXCLUDED.reason_scope,
               source = EXCLUDED.source
             """,
             rows,

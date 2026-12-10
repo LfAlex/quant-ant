@@ -35,7 +35,12 @@ from quant.data.minutes import (
     infer_minute_period,
 )
 from quant.data.store import read_daily
-from quant.factor.indicators import ALGORITHM_VERSION, add_technical_indicators
+from quant.factor.indicators import (
+    ALGORITHM_VERSION,
+    MA_WINDOWS,
+    add_technical_indicators,
+    normalize_ma_windows,
+)
 
 Period = Literal["day", "week", "month", "year"]
 MinutePeriod = Literal["1", "5", "10", "15", "30", "60"]
@@ -57,6 +62,14 @@ INDICATOR_COLUMNS = (
     "boll_lower",
 )
 _MARKET_INDEX_SYMBOLS = frozenset(MARKET_INDEX_CODES)
+_MARKET_INDEX_NAMES = {
+    "000001.SH": "上证指数",
+    "399001.SZ": "深证成指",
+    "000688.SH": "科创50",
+    "399006.SZ": "创业板指",
+    "899050.BJ": "北证50",
+    "000300.SH": "沪深300",
+}
 
 
 def indicator_source_hash(raw: pd.DataFrame, events: list[CorporateEvent]) -> str:
@@ -138,8 +151,8 @@ def _resample_daily(frame: pd.DataFrame, period: Period) -> pd.DataFrame:
     return result.dropna(subset=["close"]).reset_index(drop=True)
 
 
-def _add_indicators(frame: pd.DataFrame) -> pd.DataFrame:
-    return add_technical_indicators(frame)
+def _add_indicators(frame: pd.DataFrame, ma_windows: object = None) -> pd.DataFrame:
+    return add_technical_indicators(frame, ma_windows=ma_windows)
 
 
 def build_kline_frame(
@@ -150,6 +163,7 @@ def build_kline_frame(
     period: Period = "day",
     adjust: Adjust = "qfq",
     indicators: bool = True,
+    ma_windows: object = None,
 ) -> pd.DataFrame:
     """生成未截窗的复权行情，可单独注入已缓存的指标列。"""
     if period not in ("day", "week", "month", "year"):
@@ -172,7 +186,7 @@ def build_kline_frame(
     close = frame["close"].astype(float)
     frame["change"] = close.diff()
     frame["pct_change"] = close.pct_change(fill_method=None) * 100
-    return _add_indicators(frame) if indicators else frame
+    return _add_indicators(frame, ma_windows) if indicators else frame
 
 
 def _slice_kline(
@@ -194,7 +208,19 @@ def _slice_kline(
     return result.tail(limit).reset_index(drop=True)
 
 
-def _kline_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
+def _drop_empty_sessions(frame: pd.DataFrame) -> pd.DataFrame:
+    """停牌日 volume=0 的 bar 不展示，复牌日直接接上一交易日。
+
+    指标已在完整历史上算好，这里只过滤展示行，不改变指标结果。
+    """
+    if frame.empty or "volume" not in frame.columns:
+        return frame
+    volume = pd.to_numeric(frame["volume"], errors="coerce").fillna(0)
+    return frame.loc[volume > 0]
+
+
+def _kline_rows(frame: pd.DataFrame, ma_windows: object = None) -> list[dict[str, Any]]:
+    windows = normalize_ma_windows(ma_windows)
     rows: list[dict[str, Any]] = []
     for item in frame.to_dict(orient="records"):
         time_key = "datetime" if "datetime" in item else "date"
@@ -225,7 +251,7 @@ def _kline_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
                         "boll_lower",
                     )
                 },
-                "ma": {str(window): _number(item.get(f"ma{window}")) for window in (5, 10, 20, 60)},
+                "ma": {str(window): _number(item.get(f"ma{window}")) for window in windows},
             }
         )
     return rows
@@ -241,10 +267,16 @@ def build_kline(
     limit: int = 250,
     start: date | str | None = None,
     end: date | str | None = None,
+    ma_windows: object = None,
 ) -> list[dict[str, Any]]:
     """计算完整历史指标后，再按日期和数量截取展示区间。"""
-    frame = build_kline_frame(raw, symbol, events=events, period=period, adjust=adjust)
-    return _kline_rows(_slice_kline(frame, limit=limit, start=start, end=end))
+    frame = build_kline_frame(
+        raw, symbol, events=events, period=period, adjust=adjust, ma_windows=ma_windows
+    )
+    return _kline_rows(
+        _slice_kline(_drop_empty_sessions(frame), limit=limit, start=start, end=end),
+        ma_windows,
+    )
 
 
 def build_minute_kline_frame(
@@ -252,6 +284,7 @@ def build_minute_kline_frame(
     *,
     period: MinutePeriod = "1",
     indicators: bool = True,
+    ma_windows: object = None,
 ) -> pd.DataFrame:
     """由原始分钟线生成指定周期的未截窗行情与指标。"""
     if period not in AGGREGATE_PERIODS:
@@ -262,7 +295,7 @@ def build_minute_kline_frame(
     close = frame["close"].astype(float)
     frame["change"] = close.diff()
     frame["pct_change"] = close.pct_change(fill_method=None) * 100
-    return _add_indicators(frame) if indicators else frame
+    return _add_indicators(frame, ma_windows) if indicators else frame
 
 
 def _slice_minute_kline(
@@ -288,14 +321,16 @@ def build_minute_kline(
     limit: int = 250,
     start: date | datetime | str | None = None,
     end: date | datetime | str | None = None,
+    ma_windows: object = None,
 ) -> list[dict[str, Any]]:
     """计算完整分钟历史指标后，再按时间和数量截取展示区间。"""
-    frame = build_minute_kline_frame(raw, period=period)
-    return _kline_rows(_slice_minute_kline(frame, limit=limit, start=start, end=end))
+    frame = build_minute_kline_frame(raw, period=period, ma_windows=ma_windows)
+    return _kline_rows(_slice_minute_kline(frame, limit=limit, start=start, end=end), ma_windows)
 
 
-def aligned_kline_view(bars: list[dict[str, Any]]) -> dict[str, Any]:
+def aligned_kline_view(bars: list[dict[str, Any]], ma_windows: object = None) -> dict[str, Any]:
     """提供按索引对齐的前端视图，同时保留旧 bars 字段。"""
+    windows = normalize_ma_windows(ma_windows)
     return {
         "kline": [
             {
@@ -309,7 +344,8 @@ def aligned_kline_view(bars: list[dict[str, Any]]) -> dict[str, Any]:
         ],
         "indicators": {
             "ma": {
-                str(window): [bar["ma"][str(window)] for bar in bars] for window in (5, 10, 20, 60)
+                str(window): [bar.get("ma", {}).get(str(window)) for bar in bars]
+                for window in windows
             },
             "macd": {
                 key: [bar.get(source) for bar in bars]
@@ -405,18 +441,24 @@ class StockDetailService:
     def _profile(self, symbol: str) -> dict[str, Any]:
         with self.conn.cursor() as cur:
             cur.execute(
-                "SELECT symbol, name, exchange, board, list_date FROM stock WHERE symbol = %s",
+                "SELECT symbol, name, exchange, board, list_date, list_lunar, bazi "
+                "FROM stock WHERE symbol = %s",
                 (symbol,),
             )
             row = cur.fetchone()
         if row is None:
             raise StockNotFoundError(f"股票 {symbol} 不存在")
+        bazi = row[6]
+        if isinstance(bazi, str):
+            bazi = json.loads(bazi) if bazi else None
         return {
             "symbol": row[0],
             "name": row[1],
             "exchange": row[2],
             "board": row[3],
             "list_date": row[4].isoformat() if row[4] else None,
+            "list_lunar": row[5],
+            "bazi": bazi,
         }
 
     def _raw_daily(self, symbol: str) -> pd.DataFrame:
@@ -483,7 +525,16 @@ class StockDetailService:
 
     def overview(self, symbol: str) -> dict[str, Any]:
         symbol = symbol.upper()
-        profile = self._profile(symbol)
+        if symbol in _MARKET_INDEX_SYMBOLS:
+            profile = {
+                "symbol": symbol,
+                "name": _MARKET_INDEX_NAMES.get(symbol, symbol),
+                "exchange": symbol.split(".")[-1],
+                "board": "指数",
+                "list_date": None,
+            }
+        else:
+            profile = self._profile(symbol)
         daily = self._raw_daily(symbol)
         quote = None
         previous_close = None
@@ -524,6 +575,7 @@ class StockDetailService:
         *,
         start: date | None = None,
         end: date | None = None,
+        ma_windows: object = None,
     ) -> dict[str, Any]:
         symbol = symbol.upper()
         if symbol not in _MARKET_INDEX_SYMBOLS:
@@ -534,16 +586,25 @@ class StockDetailService:
             if symbol not in _MARKET_INDEX_SYMBOLS and adjust != "raw" and not raw.empty
             else []
         )
-        store = self.indicator_store if period == "day" else None
+        windows = normalize_ma_windows(ma_windows)
+        # 指标缓存只存默认均线列，自定义周期直接走 Python 计算。
+        cacheable = period == "day" and windows == MA_WINDOWS
+        store = self.indicator_store if cacheable else None
         owns_store = False
-        if period == "day" and store is None and not raw.empty:
+        if cacheable and store is None and not raw.empty:
             store = create_indicator_store(get_settings())
             owns_store = store is not None
-        cache_status = "disabled" if period != "day" else "not_configured"
+        cache_status = "disabled" if not cacheable else "not_configured"
         source = "python"
         try:
             frame = build_kline_frame(
-                raw, symbol, events=events, period=period, adjust=adjust, indicators=store is None
+                raw,
+                symbol,
+                events=events,
+                period=period,
+                adjust=adjust,
+                indicators=store is None,
+                ma_windows=windows,
             )
             if store is not None and not frame.empty:
                 source_hash = indicator_source_hash(raw, events)
@@ -565,14 +626,15 @@ class StockDetailService:
                     cache_status = "hit"
                     source = "clickhouse"
                 else:
-                    frame = _add_indicators(frame)
+                    frame = _add_indicators(frame, windows)
                     try:
                         written = store.write(frame, symbol, adjust, ALGORITHM_VERSION, source_hash)
                     except Exception:  # noqa: BLE001 - 写缓存失败不影响行情响应
                         written = 0
                     if cache_status != "python_fallback":
                         cache_status = "written" if written == len(frame) else "python_fallback"
-            bars = _kline_rows(_slice_kline(frame, limit=limit, start=start, end=end))
+            visible = _drop_empty_sessions(frame)
+            bars = _kline_rows(_slice_kline(visible, limit=limit, start=start, end=end), windows)
         finally:
             if owns_store and store is not None:
                 store.close()
@@ -581,7 +643,7 @@ class StockDetailService:
             "period": period,
             "adjust": adjust,
             "bars": bars,
-            **aligned_kline_view(bars),
+            **aligned_kline_view(bars, windows),
             "indicator_meta": {
                 "algorithm_version": ALGORITHM_VERSION,
                 "source": source,
@@ -599,6 +661,7 @@ class StockDetailService:
         *,
         start: date | datetime | str | None = None,
         end: date | datetime | str | None = None,
+        ma_windows: object = None,
     ) -> dict[str, Any]:
         """分钟原始价 K 线；指标在完整历史上计算，缓存仅用于分钟原始数据。"""
         if period not in AGGREGATE_PERIODS:
@@ -606,14 +669,17 @@ class StockDetailService:
         symbol = symbol.upper()
         if symbol not in _MARKET_INDEX_SYMBOLS:
             self._profile(symbol)
+        windows = normalize_ma_windows(ma_windows)
         raw, _ = self._read_minutes(symbol)
-        bars = build_minute_kline(raw, period=period, limit=limit, start=start, end=end)
+        bars = build_minute_kline(
+            raw, period=period, limit=limit, start=start, end=end, ma_windows=windows
+        )
         return {
             "symbol": symbol,
             "period": period,
             "adjust": "raw",
             "bars": bars,
-            **aligned_kline_view(bars),
+            **aligned_kline_view(bars, windows),
             "indicator_meta": {
                 "algorithm_version": ALGORITHM_VERSION,
                 "source": "python",
@@ -629,6 +695,7 @@ class StockDetailService:
         snapshots: list[dict[str, Any]],
         period: Period,
         adjust: Adjust,
+        ma_windows: object = None,
     ) -> dict[str, Any]:
         """把连接内已收到的分钟快照合并历史日线，重算最新指标。"""
         symbol = symbol.upper()
@@ -663,8 +730,9 @@ class StockDetailService:
             period=period,
             adjust=adjust,
             limit=1,
+            ma_windows=ma_windows,
         )
-        return {"bar": bars[-1], **aligned_kline_view(bars)}
+        return {"bar": bars[-1], **aligned_kline_view(bars, ma_windows)}
 
     def intraday(self, symbol: str) -> dict[str, Any]:
         symbol = symbol.upper()
@@ -732,13 +800,16 @@ class StockDetailService:
 
     def chips(self, symbol: str, window: int = 120, end: date | None = None) -> dict[str, Any]:
         symbol = symbol.upper()
-        self._profile(symbol)
+        # 指数不在 stock 表、也没有公司行为；日线来自指数快照，筹码同样可按量价估算。
+        is_index = symbol in _MARKET_INDEX_SYMBOLS
+        if not is_index:
+            self._profile(symbol)
         raw = self._raw_daily(symbol)
         if end is not None:
             # 十字光标回看时只使用当日及此前行情，避免筹码估算包含未来数据。
             raw = raw[raw["date"] <= end]
         payload = estimate_chip_distribution(
-            raw, symbol, events=self._events(symbol), window=window
+            raw, symbol, events=[] if is_index else self._events(symbol), window=window
         )
         return {
             "symbol": symbol,

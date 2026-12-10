@@ -1,7 +1,10 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Tag, Typography } from "antd";
 import KLineChartView from "./KLineChartView.jsx";
+import MaSettingsButton from "./MaSettingsButton.jsx";
 import useStockKline, { isMinutePeriod } from "./useStockKline.js";
+import useMaWindows from "../hooks/useMaWindows.js";
+import { maWindowsParam } from "../maWindows.js";
 import { api } from "../api.js";
 
 export {
@@ -25,11 +28,11 @@ export function shiftDate(isoDate, days) {
 }
 
 export function toChartData(bar) {
-  return {
-    ...bar,
-    timestamp: barTimestamp(bar),
-    ma5: bar.ma?.["5"], ma10: bar.ma?.["10"], ma20: bar.ma?.["20"], ma60: bar.ma?.["60"],
-  };
+  const result = { ...bar, timestamp: barTimestamp(bar) };
+  Object.entries(bar.ma || {}).forEach(([window, value]) => {
+    if (Number.isInteger(Number(window))) result[`ma${window}`] = value;
+  });
+  return result;
 }
 
 const STATUS = {
@@ -39,17 +42,92 @@ const STATUS = {
   disabled: ["实时已关闭", "default"],
 };
 
+/** 把回测成交流水映射成 KLineChartView 买卖点：按交易日对齐 K 线下标。 */
+export function backtestTradeMarkers(trades = [], bars = []) {
+  const indexByDate = new Map();
+  bars.forEach((bar, index) => {
+    const day = bar.date || (bar.datetime ? String(bar.datetime).slice(0, 10) : null);
+    if (day) indexByDate.set(day, index);
+  });
+  return trades.flatMap((trade) => {
+    const index = indexByDate.get(trade.trade_date);
+    if (!Number.isInteger(index)) return [];
+    const isBuy = trade.side === "buy";
+    const exitReason = trade.exit_reason || (isBuy ? undefined : trade.reason);
+    const entryReason = trade.entry_reason || (isBuy ? trade.reason : undefined);
+    const entryDetail = trade.signal_reason || trade.entry_detail;
+    return [{
+      action: isBuy ? "buy" : "sell",
+      revealed_index: index,
+      price: trade.price,
+      quantity: trade.quantity,
+      fees: { total: trade.fee },
+      ...(exitReason ? { exitReason } : {}),
+      ...(entryReason ? { entryReason } : {}),
+      ...(isBuy && entryDetail ? { entryDetail } : {}),
+    }];
+  });
+}
+
 export default function StockKLineChart({
   symbol, period = "day", indicators, adjust = "qfq", start, end, realtime = true,
   onCrosshairChange, chipDistribution = null, chipLoading = false,
+  tradeMarkers = [], showTradeCost = false, positionCost = null,
+  enableDrawing = false, drawingScope = null, baseHeight, fillHeight = false,
 }) {
   const [collapsed, setCollapsed] = useState({});
+  const [maWindows, setMaWindows] = useMaWindows();
   const minute = isMinutePeriod(period);
+  const rawAdjust = minute ? "raw" : adjust;
+  const stockDrawingScope = drawingScope ?? `stock|${symbol}|${period}|${rawAdjust}`;
+  const [savedDrawings, setSavedDrawings] = useState({ scope: null, items: null });
   const { payload, loading, error, realtimeStatus, loadVersion, increment } = useStockKline({
-    symbol, period, adjust: minute ? "raw" : adjust, start, end, realtime: realtime && !minute,
+    symbol,
+    period,
+    adjust: minute ? "raw" : adjust,
+    start,
+    end,
+    realtime: realtime && !minute,
+    maWindows,
   });
   const bars = useMemo(() => payload?.bars || [], [payload]);
+
+  // 个股画线按 标的|周期|复权 持久化；与训练 session 的 scope 完全隔离。
+  useEffect(() => {
+    if (!enableDrawing) return undefined;
+    let cancelled = false;
+    setSavedDrawings({ scope: null, items: null });
+    api.get(`/api/stocks/${encodeURIComponent(symbol)}/drawings`, {
+      period, adjust: rawAdjust,
+    })
+      .then((result) => {
+        if (!cancelled) {
+          setSavedDrawings({ scope: stockDrawingScope, items: result?.drawings || [] });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSavedDrawings({ scope: stockDrawingScope, items: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [enableDrawing, symbol, period, rawAdjust, stockDrawingScope]);
+
+  const saveStockDrawings = useCallback(
+    (items) => {
+      api.put(
+        `/api/stocks/${encodeURIComponent(symbol)}/drawings`,
+        { drawings: items },
+        { period, adjust: rawAdjust },
+      ).catch(() => {});
+    },
+    [symbol, period, rawAdjust],
+  );
   const chartBars = useMemo(() => bars.map(toChartData), [bars]);
+  const markers = useMemo(
+    () => (tradeMarkers.length ? backtestTradeMarkers(tradeMarkers, bars) : []),
+    [tradeMarkers, bars],
+  );
   const chartIncrement = useMemo(
     () => (increment?.bar ? toChartData(increment.bar) : null), [increment],
   );
@@ -71,6 +149,7 @@ export default function StockKLineChart({
           adjust: minute ? "raw" : adjust,
           end: shiftDate(boundaryDate, -1),
           limit: PAGE_SIZE,
+          ma: maWindowsParam(maWindows),
         });
         const older = (page?.bars || [])
           .map(toChartData)
@@ -80,7 +159,7 @@ export default function StockKLineChart({
         return { bars: [], has_more_before: false };
       }
     },
-    [symbol, period, adjust, minute],
+    [symbol, period, adjust, minute, maWindows],
   );
 
   const toolbar = [
@@ -100,6 +179,7 @@ export default function StockKLineChart({
         · 获利 {Number(chipDistribution.profit_ratio_pct).toFixed(2)}%{chipLoading ? " · 计算中" : ""}
       </Typography.Text>
     ) : chipLoading ? <Tag key="chip-loading">筹码计算中</Tag> : null,
+    <MaSettingsButton key="ma-settings" value={maWindows} onChange={setMaWindows} />,
   ];
 
   return (
@@ -121,6 +201,17 @@ export default function StockKLineChart({
         latestClose={bars.length ? bars[bars.length - 1].close : null}
         onCrosshairChange={onCrosshairChange}
         chipDistribution={chipDistribution}
+        maWindows={maWindows}
+        markers={markers}
+        showCostSegments={showTradeCost}
+        positionCost={positionCost}
+        enableDrawing={enableDrawing}
+        drawingScope={stockDrawingScope}
+        savedDrawings={enableDrawing ? savedDrawings.items : null}
+        savedDrawingsScope={enableDrawing ? savedDrawings.scope : null}
+        onDrawingsChange={enableDrawing ? saveStockDrawings : null}
+        fillHeight={fillHeight}
+        baseHeight={baseHeight}
       />
     </>
   );

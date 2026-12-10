@@ -64,7 +64,7 @@ class FakeTrainingRepository:
     def health(self) -> dict[str, str]:
         return {"status": "ok", "database": "ok"}
 
-    def get_kline_training_career(self) -> dict:
+    def get_kline_training_career(self, owner_key: str = "local") -> dict:
         return {
             "balance": float(self.balance),
             "cycle_no": self.cycle_no,
@@ -106,15 +106,24 @@ class FakeTrainingRepository:
             "settled_at": self.career_updated_at,
         }
 
-    def create_kline_training(self, period: str = "day", total_bars: int = 150) -> dict:
+    def create_kline_training(
+        self,
+        period: str = "day",
+        total_bars: int = 150,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str = "local",
+    ) -> dict:
         if any(item.status == "active" for item in self.sessions.values()):
             raise Conflict("存在未完成训练，请先继续并结算，再开始新训练")
         session = _session(period, total_bars)
         self.sessions[session.session_id] = session
-        return session.to_response(period=period)  # type: ignore[arg-type]
+        return session.to_response(period=period, ma_windows=ma_windows)  # type: ignore[arg-type]
 
     def list_kline_training(
-        self, status: Literal["active", "finished"] | None = None, limit: int = 50
+        self,
+        status: Literal["active", "finished"] | None = None,
+        limit: int = 50,
+        owner_key: str = "local",
     ) -> list[dict]:
         return [
             self._with_settlement(session.summary())
@@ -128,20 +137,40 @@ class FakeTrainingRepository:
         except KeyError as exc:
             raise NotFound("训练会话不存在") from exc
 
-    def get_kline_training(self, session_id: str, period: str | None = None) -> dict:
+    def get_kline_training(
+        self,
+        session_id: str,
+        period: str | None = None,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str = "local",
+    ) -> dict:
         return self._with_settlement(
-            self._get(session_id).to_response(period=period)  # type: ignore[arg-type]
+            self._get(session_id).to_response(  # type: ignore[arg-type]
+                period=period, ma_windows=ma_windows
+            )
         )
 
     def get_kline_training_bars(
-        self, session_id: str, cursor: int, direction: str, limit: int, period: str | None = None
+        self,
+        session_id: str,
+        cursor: int,
+        direction: str,
+        limit: int,
+        period: str | None = None,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str = "local",
     ) -> dict:
         return self._get(session_id).bar_page(  # type: ignore[arg-type]
-            cursor, direction, limit, period=period
+            cursor, direction, limit, period=period, ma_windows=ma_windows
         )
 
     def get_kline_training_chips(
-        self, session_id: str, period: str, cursor: int, window: int = 120
+        self,
+        session_id: str,
+        period: str,
+        cursor: int,
+        window: int = 120,
+        owner_key: str = "local",
     ) -> dict:
         try:
             return self._get(session_id).chip_distribution(  # type: ignore[arg-type]
@@ -157,6 +186,8 @@ class FakeTrainingRepository:
         expected_revision: int,
         period: str | None = None,
         position: str = "full",
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str = "local",
     ) -> dict:
         session = self._get(session_id)
         try:
@@ -167,16 +198,25 @@ class FakeTrainingRepository:
             raise Conflict(str(exc)) from exc
         if session.status == "finished":
             self._settle(session)
-        return self._with_settlement(session.to_response(period=period))  # type: ignore[arg-type]
+        return self._with_settlement(
+            session.to_response(period=period, ma_windows=ma_windows)  # type: ignore[arg-type]
+        )
 
-    def finish_kline_training(self, session_id: str, expected_revision: int) -> dict:
+    def finish_kline_training(
+        self,
+        session_id: str,
+        expected_revision: int,
+        period=None,
+        ma_windows: tuple[int, ...] | None = None,
+        owner_key: str = "local",
+    ) -> dict:
         session = self._get(session_id)
         try:
             session.finish(expected_revision)
         except TrainingConflict as exc:
             raise Conflict(str(exc)) from exc
         self._settle(session)
-        return self._with_settlement(session.to_response())
+        return self._with_settlement(session.to_response(ma_windows=ma_windows))
 
 
 @pytest.fixture()
@@ -522,3 +562,22 @@ def test_bar_pagination_is_blind_until_finish(client: TestClient) -> None:
     assert revealed.status_code == 200
     assert revealed.json()["bars"][0]["training_index"] == 1
     assert "date" in revealed.json()["bars"][0]
+
+
+def test_ma_query_param_controls_visible_ma_windows(client: TestClient) -> None:
+    created = client.post("/api/kline-training/sessions", params={"ma": "3,7"})
+    assert created.status_code == 201
+    payload = created.json()
+    assert set(payload["bars"][-1]["ma"]) == {"3", "7"}
+
+    session_id = payload["session_id"]
+    fetched = client.get(f"/api/kline-training/sessions/{session_id}", params={"ma": "3,7"})
+    assert fetched.status_code == 200
+    assert set(fetched.json()["bars"][-1]["ma"]) == {"3", "7"}
+
+    default = client.get(f"/api/kline-training/sessions/{session_id}")
+    assert set(default.json()["bars"][-1]["ma"]) == {"5", "10", "20", "60"}
+
+    for invalid in ("0", "1,2,3,4,5,6,7", "abc"):
+        response = client.get(f"/api/kline-training/sessions/{session_id}", params={"ma": invalid})
+        assert response.status_code == 422

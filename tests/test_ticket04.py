@@ -614,7 +614,7 @@ def test_sync_symbols_parallel_exact_mode_requests_only_missing_days(tmp_path):
     )
 
     assert summary.ok == 1
-    assert orch.calls == [(symbol, date(2026, 10, 3), date(2026, 10, 3), {date(2026, 10, 3)})]
+    assert orch.calls == [(symbol, date(2026, 10, 2), date(2026, 10, 3), {date(2026, 10, 3)})]
 
 
 def test_pipeline_ingest_uses_parallel_sync(tmp_path):

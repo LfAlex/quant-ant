@@ -24,7 +24,7 @@ from quant.data.social.store import (
 
 FIXTURES = Path(__file__).parent / "social" / "fixtures"
 SCHEMA = "ticket68_test"
-TABLES = ("social_author", "social_author_stat", "social_fetch_attempt")
+TABLES = ("social_author", "social_author_stat", "social_fetch_attempt", "social_post")
 STAT_DATE = date(2026, 11, 22)
 
 
@@ -101,17 +101,19 @@ def test_rank_authors_parses_real_fans_and_posts() -> None:
     assert all(a.fans and a.fans > 0 for a in authors)
 
 
-def test_author_meta_reads_inline_fans_when_present() -> None:
-    transport = FixtureTransport({"blog/": _fx("taoguba_blog_with_fans.html")})
+def test_author_meta_reads_mobile_user_card() -> None:
+    body = b'{"status":true,"dto":{"totalFansNum":123,"totalFollowNum":1,"allNum":0}}'
+    transport = FixtureTransport({"blogUseMsg": body})
     provider = TaogubaProvider(transport=transport)
-    meta = provider.author_meta("5894557")
+    meta = provider.author_meta("14555170")
     assert meta is not None
-    assert meta.fans == 130247
-    assert meta.name == "延边刺客"
+    assert meta.fans == 123
+    assert "blogUseMsg" in transport.urls[0]
+    assert "userID=14555170" in transport.urls[0]
 
 
 def test_author_meta_returns_none_when_fans_unavailable() -> None:
-    transport = FixtureTransport({"blog/": _fx("taoguba_blog_no_fans.html")})
+    transport = FixtureTransport({"blogUseMsg": b'{"status":false}'})
     provider = TaogubaProvider(transport=transport)
     assert provider.author_meta("7006389") is None
 
@@ -144,27 +146,56 @@ def test_unknown_fans_never_overwrites_known_value(pg: psycopg.Connection) -> No
     assert rows[0]["fans_source"] == "rank"
 
 
+def test_real_profile_url_wins_and_is_not_downgraded(pg: psycopg.Connection) -> None:
+    real = "https://www.tgb.cn/blog/a1-real"
+    upsert_author_meta(pg, [_meta("a1", "甲", profile_url=real)])
+    assert load_authors(pg)[0]["profile_url"] == real
+
+    upsert_author_meta(pg, [_meta("a1", "甲")])
+    assert load_authors(pg)[0]["profile_url"] == real
+
+
 def test_null_fans_sorts_last(pg: psycopg.Connection) -> None:
     upsert_author_meta(pg, [_meta("a1", "甲", fans=900), _meta("a2", "乙", fans=None)])
     rows = load_authors(pg)
     assert [r["author_id"] for r in rows] == ["a1", "a2"]
 
 
+def test_ths_creator_url_is_replaced_by_community_home(pg: psycopg.Connection) -> None:
+    upsert_author_meta(
+        pg,
+        [
+            _meta(
+                "123456789",
+                "甲",
+                platform="ths",
+                profile_url="https://t.10jqka.com.cn/123456789/",
+            )
+        ],
+    )
+    assert load_authors(pg, platform="ths")[0]["profile_url"] == (
+        "https://t.10jqka.com.cn/lgt/community/personal-homepage.html?userid=123456789"
+    )
+
+
 def _meta(
     author_id: str,
     name: str,
     *,
+    platform: str = "taoguba",
     fans: int | None = None,
     posts: int | None = None,
     source: str = "rank",
+    profile_url: str | None = None,
 ) -> AuthorMeta:
     return AuthorMeta(
-        platform="taoguba",
+        platform=platform,
         author_id=author_id,
         name=name,
         fans=fans,
         posts=posts,
         source=source,
+        profile_url=profile_url,
     )
 
 
@@ -175,7 +206,7 @@ def test_snapshot_writes_rank_and_profile_attempts(pg: psycopg.Connection) -> No
     transport = FixtureTransport(
         {
             "dianzan": _fx("taoguba_rank.html"),
-            "blog/": _fx("taoguba_blog_no_fans.html"),
+            "blogUseMsg": b'{"status":false}',
         }
     )
     provider = TaogubaProvider(transport=transport)
@@ -189,9 +220,26 @@ def test_snapshot_writes_rank_and_profile_attempts(pg: psycopg.Connection) -> No
     assert all(r["status"] in {"ok", "empty"} for r in rows)
 
 
+def test_snapshot_writes_fans_from_mobile_card(pg: psycopg.Connection) -> None:
+    transport = FixtureTransport(
+        {
+            "dianzan": _fx("taoguba_rank.html"),
+            "blogUseMsg": b'{"status":true,"dto":{"totalFansNum":4321}}',
+        }
+    )
+    report = run_social_snapshot(
+        pg, TaogubaProvider(transport=transport), stat_date=STAT_DATE, author_ids=["7006389"]
+    )
+    assert report.known == 1
+    profile = [r for r in load_author_stats(pg, STAT_DATE) if r["author_id"] == "7006389"]
+    assert profile[0]["fans"] == 4321
+    authors = {r["author_id"]: r for r in load_authors(pg, platform="taoguba")}
+    assert authors["7006389"]["latest_fans"] == 4321
+
+
 def test_snapshot_unknown_fans_stays_null(pg: psycopg.Connection) -> None:
     transport = FixtureTransport(
-        {"dianzan": _fx("taoguba_rank.html"), "blog/": _fx("taoguba_blog_no_fans.html")}
+        {"dianzan": _fx("taoguba_rank.html"), "blogUseMsg": b'{"status":false}'}
     )
     run_social_snapshot(
         pg, TaogubaProvider(transport=transport), stat_date=STAT_DATE, author_ids=["7006389"]

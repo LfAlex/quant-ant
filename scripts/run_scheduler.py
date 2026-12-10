@@ -92,6 +92,7 @@ def main() -> int:
         alert_webhook_url=webhook,
         strategy_webhooks=settings.strategy_webhooks,
         notify_on_success=args.notify,
+        refresh_stock_list=True,
     )
     notifier = DingTalkNotifier()
     runner = _build_runner(

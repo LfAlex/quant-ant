@@ -20,6 +20,7 @@ from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.core.version import code_version
 from quant.data.events import EventConflict, classify_coverage, list_conflicts
+from quant.data.lhb_scope import reason_scope
 from quant.data.news.store import day_window, load_news_by_symbols
 from quant.factor.storage import load_factor_values
 from quant.market_review import limit_up_review, market_overview, top_traders_review
@@ -158,6 +159,22 @@ def save_decision(conn: Connection, payload: dict[str, Any]) -> bool:
         row = cur.fetchone()
         if row is not None and str(row[0]) == content_hash:
             return False
+        # 内容变化时先留快照：同一天重算得到不同结论也保留旧版本，便于回溯。
+        cur.execute(
+            """
+            INSERT INTO decision_report_history
+              (trade_date, payload, content_hash, code_version, generated_at)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (trade_date, content_hash) DO NOTHING
+            """,
+            (
+                trade_date,
+                json.dumps(payload, ensure_ascii=False),
+                content_hash,
+                version,
+                generated_at,
+            ),
+        )
         cur.execute(
             """
             INSERT INTO decision_report
@@ -177,6 +194,10 @@ def save_decision(conn: Connection, payload: dict[str, Any]) -> bool:
                 generated_at,
             ),
         )
+    # 决策报告自动进研究档案：内容哈希去重，同日重算保留旧档案。
+    from quant.research.store import archive_decision
+
+    archive_decision(conn, payload)
     return True
 
 
@@ -618,17 +639,11 @@ def _load_signal_rows(conn: Connection, trade_date: date) -> list[dict[str, Any]
     with conn.cursor() as cur:
         cur.execute(
             """
-            WITH latest AS (
-              SELECT DISTINCT ON (name) strategy_id, name, version
-              FROM strategy_config
-              WHERE status = 'active'
-              ORDER BY name, version DESC
-            )
-            SELECT ss.strategy_id, l.name, l.version, ss.symbol, ss.score, ss.weight,
+            SELECT ss.strategy_id, sc.name, sc.version, ss.symbol, ss.score, ss.weight,
                    ss.reason_codes, ss.factor_contributions, ss.confirm_rules,
                    ss.entry_date, ss.entry_price, ss.entry_deferred_days, ss.hit_summary
             FROM strategy_signal ss
-            JOIN latest l ON l.strategy_id = ss.strategy_id
+            JOIN strategy_config sc ON sc.strategy_id = ss.strategy_id
             WHERE ss.trade_date = %s
             ORDER BY ss.strategy_id, ss.score DESC NULLS LAST, ss.symbol
             """,
@@ -767,24 +782,58 @@ def _top_traders(
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT symbol,
-                   sum(net_amount),
-                   coalesce(sum(net_amount) FILTER (WHERE seat_name LIKE '%%机构专用%%'), 0),
-                   count(*)
+            SELECT symbol, reason, seat_name, net_amount
             FROM top_traders
             WHERE trade_date = %s AND symbol = ANY(%s)
-            GROUP BY symbol
             """,
             (trade_date, symbols),
         )
         rows = cur.fetchall()
+
+    # 同一股票同日可能命中多张榜；选代表榜（优先单日，其次净额绝对值最大），
+    # 只用该榜的汇总净额与席位，避免多张榜重复累加。
+    boards: dict[tuple[str, str], dict[str, Any]] = {}
+    for symbol, reason, seat_name, net in rows:
+        reason_text = str(reason or "")
+        board = boards.setdefault(
+            (symbol, reason_text),
+            {
+                "symbol": symbol,
+                "scope": reason_scope(reason_text),
+                "summary_net": None,
+                "seat_net": 0.0,
+                "institution_net": 0.0,
+                "seats": 0,
+            },
+        )
+        net_f = _num(net) or 0.0
+        if seat_name is None or str(seat_name).strip() == "":
+            board["summary_net"] = net_f
+            continue
+        board["seat_net"] += net_f
+        board["seats"] += 1
+        if "机构专用" in str(seat_name):
+            board["institution_net"] += net_f
+
+    primary: dict[str, dict[str, Any]] = {}
+    for (symbol, _reason), board in boards.items():
+        net_amount = board["summary_net"] if board["summary_net"] is not None else board["seat_net"]
+        board["net_amount"] = net_amount
+        current = primary.get(symbol)
+        if (
+            current is None
+            or (board["scope"] == "单日" and current["scope"] != "单日")
+            or (board["scope"] == current["scope"] and abs(net_amount) > abs(current["net_amount"]))
+        ):
+            primary[symbol] = board
+
     return {
-        str(row[0]): {
-            "net_amount": _num(row[1]),
-            "institution_net": _num(row[2]),
-            "seats": int(row[3]),
+        symbol: {
+            "net_amount": board["net_amount"],
+            "institution_net": board["institution_net"],
+            "seats": board["seats"],
         }
-        for row in rows
+        for symbol, board in primary.items()
     }
 
 

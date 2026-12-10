@@ -58,7 +58,9 @@ describe("StockKLineChart 数据适配", () => {
     expect(mocks.hookArgs).toEqual({
       symbol: "600000.SH", period: "week", adjust: "hfq",
       start: "2026-01-01", end: "2026-11-14", realtime: false,
+      maWindows: [5, 10, 20, 60],
     });
+    expect(mocks.viewProps.maWindows).toEqual([5, 10, 20, 60]);
     expect(mocks.viewProps.indicators).toBe(indicators);
     expect(mocks.viewProps.dataVersion).toBe(3);
     expect(mocks.viewProps.bars).toHaveLength(1);

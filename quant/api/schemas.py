@@ -74,11 +74,69 @@ class StrategySummary(BaseModel):
     version: int
     status: str
     config_hash: str | None = None
+    created_at: datetime | None = None
 
 
 class StrategyDetail(StrategySummary):
     config: dict[str, Any] = Field(default_factory=dict)
     lineage: dict[str, Any] = Field(default_factory=dict)
+
+
+class LibrarySavedStrategy(BaseModel):
+    strategy_id: int
+    name: str
+    version: int
+    status: str
+    config_hash: str | None = None
+
+
+class LibraryBacktestSummary(BaseModel):
+    run_id: int | None = None
+    status: str | None = None
+    created_at: str | None = None
+    total_return: float | None = None
+    max_drawdown: float | None = None
+    sharpe_ratio: float | None = None
+    n_trades: int | None = None
+    error: str | None = None
+
+
+class StrategyLibraryEntry(BaseModel):
+    strategy_id: str
+    name: str
+    grade: Literal["A", "B", "C"]
+    status: Literal["supported", "degraded", "not_supported"]
+    factor_names: list[str] = Field(default_factory=list)
+    config_names: list[str] = Field(default_factory=list)
+    params: list[str] = Field(default_factory=list)
+    data_deps: list[str] = Field(default_factory=list)
+    required_fields: list[str] = Field(default_factory=list)
+    entry_timing: str = "close_next_open"
+    degraded_reason: str | None = None
+    note: str | None = None
+    saved: LibrarySavedStrategy | None = None
+    last_backtest: LibraryBacktestSummary | None = None
+
+
+class StrategyLibrarySummary(BaseModel):
+    total: int
+    supported: int
+    degraded: int
+    not_supported: int
+    by_grade: dict[str, int] = Field(default_factory=dict)
+
+
+class StrategyLibraryResponse(BaseModel):
+    summary: StrategyLibrarySummary
+    entries: list[StrategyLibraryEntry] = Field(default_factory=list)
+
+
+class StrategyParamSpec(BaseModel):
+    key: str
+    value: float | int
+    unit: str
+    description: str
+    source: str
 
 
 class SavedStrategyResponse(BaseModel):
@@ -149,6 +207,9 @@ class FactorSummary(BaseModel):
     source_type: Literal["manual", "system"] = "system"
     params: dict[str, Any] = Field(default_factory=dict)
     preprocess: list[Any] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    rule_version: str | None = None
+    data_missing_flags: list[str] = Field(default_factory=list)
 
 
 def _required_display_text(value: str) -> str:
@@ -230,8 +291,10 @@ class FactorRegistryResponse(BaseModel):
 
 class FactorICResponse(BaseModel):
     factor: FactorSummary
+    available: bool = False
     ic_stats: list[dict[str, Any]] = Field(default_factory=list)
     decile_returns: list[dict[str, Any]] = Field(default_factory=list)
+    decile_returns_by_period: list[dict[str, Any]] = Field(default_factory=list)
     decay_curve: list[dict[str, Any]] = Field(default_factory=list)
     rolling_ic: list[dict[str, Any]] = Field(default_factory=list)
     rolling_ir: list[dict[str, Any]] = Field(default_factory=list)
@@ -266,6 +329,9 @@ class BacktestReportResponse(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     nav: list[dict[str, Any]] = Field(default_factory=list)
     trades: list[dict[str, Any]] = Field(default_factory=list)
+    exit_rules: dict[str, Any] | None = None
+    exit_reasons: dict[str, int] = Field(default_factory=dict)
+    symbol_stats: list[dict[str, Any]] = Field(default_factory=list)
     validation: dict[str, Any] | None = None
 
 
@@ -328,6 +394,14 @@ class MarketOverviewResponse(BaseModel):
     national_team_proxy: dict[str, Any] = Field(default_factory=dict)
     limit_stats: dict[str, Any] = Field(default_factory=dict)
     sentiment: dict[str, Any] = Field(default_factory=dict)
+
+
+class MarketVolumeResponse(BaseModel):
+    start: str
+    end: str
+    dates: list[str] = Field(default_factory=list)
+    series: dict[str, list[float]] = Field(default_factory=dict)
+    unit: str = "亿元"
 
 
 class LineageResponse(BaseModel):
@@ -486,7 +560,15 @@ class TaskCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     template: Literal[
-        "daily_ingest", "daily_pipeline", "strategy_backtest", "replay_ingest", "board_refresh"
+        "daily_ingest",
+        "daily_pipeline",
+        "strategy_backtest",
+        "replay_ingest",
+        "board_refresh",
+        "index_refresh",
+        "social_ingest",
+        "social_watch",
+        "walk_forward",
     ]
     params: dict[str, Any] = Field(default_factory=dict)
     run_at: datetime | None = None
@@ -514,7 +596,16 @@ class TaskDefinitionCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(max_length=160)
-    template: Literal["daily_ingest", "daily_pipeline", "replay_ingest", "board_refresh"]
+    template: Literal[
+        "daily_ingest",
+        "daily_pipeline",
+        "replay_ingest",
+        "board_refresh",
+        "index_refresh",
+        "social_ingest",
+        "social_watch",
+        "walk_forward",
+    ]
     params: dict[str, Any] = Field(default_factory=dict)
     schedule_type: Literal["now", "once", "daily", "weekly", "monthly"] = "now"
     run_at: datetime | None = None
@@ -839,6 +930,32 @@ class KlineTrainingFinishRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision: int = Field(ge=0)
+    # 结算时回传当前视图周期，避免前端被重置回初始日线
+    period: TrainingPeriod | None = None
+
+
+class KlineDrawingPoint(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    timestamp: int
+    value: float
+
+
+class KlineDrawing(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field(min_length=1, max_length=64)
+    points: list[KlineDrawingPoint] = Field(min_length=1, max_length=20)
+
+
+class KlineDrawingsResponse(BaseModel):
+    drawings: list[KlineDrawing] = Field(default_factory=list)
+
+
+class KlineDrawingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    drawings: list[KlineDrawing] = Field(default_factory=list, max_length=300)
 
 
 class KlineTrainingBar(BaseModel):
@@ -907,6 +1024,7 @@ class KlineTrainingAccount(BaseModel):
     market_value: float
     floating_pnl: float
     total_equity: float
+    avg_cost: float = 0.0
     training_return_pct: float
     position_pct: float
 
@@ -1005,3 +1123,312 @@ class KlineTrainingSessionSummary(BaseModel):
     created_at: str
     updated_at: str
     finished_at: str | None = None
+
+
+class PaperPortfolioSummary(BaseModel):
+    """模拟组合列表项（P0）。"""
+
+    portfolio_id: int
+    strategy_id: int
+    name: str
+    status: str
+    initial_cash: float
+    window_days: int
+    start_date: date | None = None
+    end_date: date | None = None
+    nav_updated_at: datetime | None = None
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    latest_nav: float | None = None
+    latest_drawdown: float | None = None
+    position_count: int = 0
+
+
+class PaperNavPoint(BaseModel):
+    trade_date: date
+    nav: float
+    benchmark_nav: float | None = None
+    drawdown: float
+
+
+class PaperPositionItem(BaseModel):
+    symbol: str
+    name: str | None = None
+    industry: str | None = None
+    quantity: int
+    avg_cost: float | None = None
+    last_price: float | None = None
+    market_value: float | None = None
+    weight: float | None = None
+
+
+class PaperTradeItem(BaseModel):
+    signal_date: date
+    trade_date: date
+    symbol: str
+    side: Literal["buy", "sell"]
+    quantity: int
+    price: float
+    fee: float
+    amount: float
+    reason: str | None = None
+    signal_reason: str | None = None
+    cost: float | None = None
+    pnl: float | None = None
+    holding_days: int | None = None
+
+
+class PaperSymbolItem(BaseModel):
+    """组合内参与过的个股汇总（持仓中 / 已清仓）。"""
+
+    symbol: str
+    name: str | None = None
+    status: Literal["holding", "closed"]
+    first_trade_date: date
+    last_trade_date: date
+    trades: int
+    buys: int
+    sells: int
+    realized_pnl: float
+    open_pnl: float | None = None
+    total_pnl: float
+    return_pct: float | None = None
+    fee_total: float = 0.0
+    avg_holding_days: float | None = None
+    quantity: int = 0
+    avg_cost: float | None = None
+    last_price: float | None = None
+    market_value: float | None = None
+    weight: float | None = None
+
+
+class PaperPortfolioDetail(PaperPortfolioSummary):
+    nav: list[PaperNavPoint] = Field(default_factory=list)
+    positions: list[PaperPositionItem] = Field(default_factory=list)
+    trades: list[PaperTradeItem] = Field(default_factory=list)
+    latest_trade_date: date | None = None
+    symbols: list[PaperSymbolItem] = Field(default_factory=list)
+
+
+class PaperRebuildResponse(BaseModel):
+    trade_date: date | None = None
+    portfolios: int
+    nav_days: int
+    failures: list[dict[str, Any]] = Field(default_factory=list)
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class StrategyHealthItem(BaseModel):
+    """策略体检结果（P0-2）。"""
+
+    strategy_id: int
+    strategy_name: str
+    portfolio_id: int | None = None
+    status: Literal["ok", "watch", "alert"]
+    score: float | None = None
+    as_of: date
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    reasons: list[str] = Field(default_factory=list)
+    updated_at: datetime
+
+
+class StrategyHealthEvaluateResponse(BaseModel):
+    evaluated: int
+    ok: int
+    watch: int
+    alert: int
+    alerts_emitted: int
+
+
+class WalkForwardRun(BaseModel):
+    """策略 walk-forward 复验记录（P2-9）。"""
+
+    wf_id: int
+    strategy_id: int
+    strategy_name: str
+    status: Literal["running", "done", "failed", "cancelled"]
+    params: dict[str, Any] = Field(default_factory=dict)
+    summary: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+    task_id: int | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    folds: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AlertItem(BaseModel):
+    """站内提醒事件（P0-2；P1-4 提醒中心复用）。"""
+
+    alert_id: int
+    created_at: datetime
+    kind: str
+    severity: Literal["info", "warning", "critical"]
+    source: str
+    source_ref: str | None = None
+    trade_date: date | None = None
+    title: str
+    body: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+    read_at: datetime | None = None
+    delivered: dict[str, Any] = Field(default_factory=dict)
+
+
+class AlertListResponse(BaseModel):
+    items: list[AlertItem] = Field(default_factory=list)
+    unread: int = 0
+
+
+class AlertReadResponse(BaseModel):
+    updated: int
+
+
+class BriefMarket(BaseModel):
+    empty: bool = False
+    headline: str = ""
+    indexes: list[dict[str, Any]] = Field(default_factory=list)
+    breadth: dict[str, Any] = Field(default_factory=dict)
+    limit_stats: dict[str, Any] = Field(default_factory=dict)
+    stage: str | None = None
+    trend: str | None = None
+    thermometer: float | None = None
+
+
+class BriefPortfolioItem(BaseModel):
+    portfolio_id: int
+    strategy_id: int
+    name: str
+    as_of: date | None = None
+    nav: float | None = None
+    day_return: float | None = None
+    drawdown: float | None = None
+
+
+class BriefPortfolios(BaseModel):
+    count: int = 0
+    avg_day_return: float | None = None
+    worst_drawdown: float | None = None
+    items: list[BriefPortfolioItem] = Field(default_factory=list)
+
+
+class BriefHealthItem(BaseModel):
+    strategy_id: int
+    strategy_name: str = ""
+    portfolio_id: int | None = None
+    status: Literal["ok", "watch", "alert"]
+    score: float | None = None
+    as_of: date | None = None
+    reasons: list[str] = Field(default_factory=list)
+
+
+class BriefHealth(BaseModel):
+    counts: dict[str, int] = Field(default_factory=dict)
+    items: list[BriefHealthItem] = Field(default_factory=list)
+
+
+class BriefPipelineLatest(BaseModel):
+    run_id: int
+    trade_date: date
+    status: str
+    error: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class BriefPipeline(BaseModel):
+    latest: BriefPipelineLatest | None = None
+    warn_steps: list[str] = Field(default_factory=list)
+    failed_steps: list[str] = Field(default_factory=list)
+    lag_days: int = 0
+    failed_tasks_24h: int = 0
+
+
+class BriefAlertItem(BaseModel):
+    alert_id: int
+    kind: str
+    severity: Literal["info", "warning", "critical"]
+    title: str
+    created_at: datetime
+
+
+class BriefAlerts(BaseModel):
+    unread: int = 0
+    unread_other: int = 0
+    items: list[BriefAlertItem] = Field(default_factory=list)
+
+
+class BriefTodo(BaseModel):
+    todo_id: str
+    severity: Literal["info", "warning", "critical"]
+    text: str
+    link: str | None = None
+
+
+class DailyBriefResponse(BaseModel):
+    trade_date: date
+    generated_at: datetime
+    market: BriefMarket
+    portfolios: BriefPortfolios
+    health: BriefHealth
+    pipeline: BriefPipeline
+    alerts: BriefAlerts
+    todos: list[BriefTodo] = Field(default_factory=list)
+
+
+class DataQualityCheckItem(BaseModel):
+    key: str
+    name: str
+    category: str
+    status: Literal["ok", "warn", "fail", "skip"]
+    detail: str
+    latest: str | None = None
+    expected: str | None = None
+    metric: float | None = None
+
+
+class DataQualitySummary(BaseModel):
+    status: Literal["ok", "warn", "fail"]
+    ok: int = 0
+    warn: int = 0
+    fail: int = 0
+    skip: int = 0
+
+
+class DataQualityResponse(BaseModel):
+    trade_date: date
+    generated_at: datetime
+    summary: DataQualitySummary
+    categories: dict[str, str] = Field(default_factory=dict)
+    checks: list[DataQualityCheckItem] = Field(default_factory=list)
+
+
+class AlertRuleItem(BaseModel):
+    rule_key: str
+    name: str
+    kind: str
+    severity: Literal["info", "warning", "critical"]
+    enabled: bool
+    params: dict[str, Any] = Field(default_factory=dict)
+    updated_at: datetime | None = None
+
+
+class AlertRuleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class AlertRulesRunResponse(BaseModel):
+    evaluated: int = 0
+    emitted: int = 0
+    skipped: int = 0
+
+
+class AlertSubscriptionsResponse(BaseModel):
+    available_channels: list[str] = Field(default_factory=list)
+    kinds: list[str] = Field(default_factory=list)
+    subscriptions: dict[str, list[str]] = Field(default_factory=dict)
+
+
+class AlertSubscriptionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    channels: list[str] = Field(default_factory=list)

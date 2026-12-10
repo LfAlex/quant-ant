@@ -144,6 +144,36 @@ class HttpTransport:
             raise TransportError(f"HTTP {status}", kind=kind, status=status)
         return bytes(response.content)
 
+    def post_json(
+        self,
+        url: str,
+        payload: Mapping[str, object],
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> bytes:
+        """同花顺主页接口要求 POST JSON；与 GET 共用同一限速与 cookie 会话。"""
+        from curl_cffi import requests as curl_requests
+
+        self.limiter.wait()
+        merged = {"Content-Type": "application/json", **self.headers, **dict(headers or {})}
+        try:
+            response = curl_requests.post(
+                url,
+                json=dict(payload),
+                headers=merged,
+                cookies=dict(self.cookies) or None,
+                timeout=timeout or self.timeout,
+                impersonate="chrome",
+            )
+        except Exception as exc:  # noqa: BLE001 - 底层异常统一成 TransportError
+            raise TransportError(f"{type(exc).__name__}: {exc}", kind="network") from exc
+        status = int(response.status_code)
+        if status != 200:
+            kind = classify_http_status(status)
+            raise TransportError(f"HTTP {status}", kind=kind, status=status)
+        return bytes(response.content)
+
 
 class BrowserTransport:
     """Playwright 浏览器后端（票 70）：本地有头可调试、服务器无头可跑。

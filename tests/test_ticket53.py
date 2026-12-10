@@ -328,7 +328,7 @@ def test_set_strategy_status_without_gate_is_unchanged() -> None:
 
 def test_api_returns_400_with_reports_when_infeasible() -> None:
     class GatedRepo:
-        def create_strategy(self, data, status="draft"):
+        def create_strategy(self, data, status="draft", owner_id=None):
             raise ThresholdInfeasible("阈值组合在全市场无交集", [report_of(VERDICT_INFEASIBLE)])
 
     client = TestClient(create_app(GatedRepo()))  # type: ignore[arg-type]

@@ -164,6 +164,11 @@ def execute_replay_ingest(
                 )
                 message = f"{unit_key}：失败（{error}）"
             task_service.progress(task_id, index, total=len(units), message=message)
+        if executed:
+            # 复盘数据补采后主动失效缓存，避免历史补跑后页面仍读到旧结果。
+            from quant.api.review_cache import invalidate_review_cache
+
+            invalidate_review_cache()
         result = _result(refreshed, failures, skipped, executed)
         task_service.log(
             task_id, "info", f"本次跳过 {skipped} 个已覆盖单元，实际执行 {executed} 个单元"

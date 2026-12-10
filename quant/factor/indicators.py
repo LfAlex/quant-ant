@@ -8,6 +8,50 @@ import numpy as np
 import pandas as pd
 
 ALGORITHM_VERSION = "ma-macd-kdj-rsi-boll-v1"
+MA_WINDOWS = (5, 10, 20, 60)
+MAX_MA_WINDOWS = 6
+MAX_MA_WINDOW_DAYS = 250
+
+
+def normalize_ma_windows(windows: object) -> tuple[int, ...]:
+    """校验均线周期：1~250 天、去重升序、最多 6 条。"""
+    if not windows:
+        return MA_WINDOWS
+    try:
+        parsed = sorted({int(window) for window in windows})  # type: ignore[union-attr]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("均线周期必须是整数天") from exc
+    if not parsed:
+        raise ValueError("均线周期不能为空")
+    if len(parsed) > MAX_MA_WINDOWS:
+        raise ValueError(f"均线最多 {MAX_MA_WINDOWS} 条")
+    if parsed[0] < 1 or parsed[-1] > MAX_MA_WINDOW_DAYS:
+        raise ValueError(f"均线周期需在 1~{MAX_MA_WINDOW_DAYS} 天之间")
+    return tuple(parsed)
+
+
+def parse_ma_windows(value: str | None) -> tuple[int, ...] | None:
+    """解析逗号分隔的均线周期；空串表示沿用默认 5/10/20/60。"""
+    if value is None or not value.strip():
+        return None
+    tokens = [token.strip() for token in value.split(",") if token.strip()]
+    return normalize_ma_windows(tokens)
+
+
+def format_ma_windows(windows: object) -> str:
+    return ",".join(str(window) for window in normalize_ma_windows(windows))
+
+
+def seeded_ema(series: pd.Series, span: int) -> pd.Series:
+    """EMA 初值取前 span 个有效观测的简单均值，避免前几十根与软件不一致。"""
+    valid = series.dropna()
+    if len(valid) < span:
+        return pd.Series(np.nan, index=series.index)
+    seed_index = valid.index[span - 1]
+    seeded = series.astype(float).copy()
+    seeded.loc[:seed_index] = np.nan
+    seeded.loc[seed_index] = valid.iloc[:span].mean()
+    return seeded.ewm(span=span, adjust=False, ignore_na=True).mean()
 
 
 def wilder_rsi(close: pd.Series, window: int = 14) -> pd.Series:
@@ -23,14 +67,14 @@ def wilder_rsi(close: pd.Series, window: int = 14) -> pd.Series:
     return rsi.mask((avg_loss == 0) & (avg_gain > 0), 100.0)
 
 
-def add_technical_indicators(frame: pd.DataFrame) -> pd.DataFrame:
+def add_technical_indicators(frame: pd.DataFrame, *, ma_windows: object = None) -> pd.DataFrame:
     """在原行情列上追加 MA/MACD/KDJ/RSI/BOLL，不修改输入。"""
     result = frame.copy()
     close = cast(pd.Series, result["close"]).astype(float)
     high = result["high"].astype(float)
     low = result["low"].astype(float)
 
-    for window in (5, 10, 20, 60):
+    for window in normalize_ma_windows(ma_windows):
         result[f"ma{window}"] = close.rolling(window, min_periods=window).mean()
 
     ema12 = close.ewm(span=12, adjust=False).mean()
@@ -74,4 +118,13 @@ def add_technical_indicators(frame: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
-__all__ = ["ALGORITHM_VERSION", "add_technical_indicators", "wilder_rsi"]
+__all__ = [
+    "ALGORITHM_VERSION",
+    "MA_WINDOWS",
+    "add_technical_indicators",
+    "format_ma_windows",
+    "normalize_ma_windows",
+    "parse_ma_windows",
+    "seeded_ema",
+    "wilder_rsi",
+]

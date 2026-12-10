@@ -32,8 +32,12 @@ describe("buildIntradayOption", () => {
   it("keeps the previous close zero mark line and price/average/volume series", () => {
     const option = buildIntradayOption(points, 9.9);
     expect(option.series.map((series) => series.name)).toEqual(["价格", "均价", "成交量"]);
-    expect(option.series[0].markLine.data).toEqual([{ yAxis: 9.9 }]);
-    expect(option.series[0].markLine.label.formatter).toBe("昨收 / 0%");
+    expect(option.series[0].markLine.data).toEqual([{
+      yAxis: 9.9,
+      label: { formatter: "昨收 / 0%", position: "insideEndTop" },
+      lineStyle: { color: "#8c8c8c", type: "dashed" },
+    }]);
+    expect(option.series[0].markLine.label).toBeUndefined();
     expect(option.series[1].data[0]).toBe(10);
     expect(option.series[1].data[1]).toBeCloseTo(3040 / 300, 10);
   });
@@ -46,11 +50,32 @@ describe("buildIntradayOption", () => {
     ], 10);
 
     expect(option.series[1].data).toEqual([null, 11, 10]);
-    expect(option.yAxis[0].min).toBeCloseTo(9, 10);
-    expect(option.yAxis[0].max).toBeCloseTo(11, 10);
-    expect(option.yAxis[1].min).toBeCloseTo(-10, 10);
-    expect(option.yAxis[1].max).toBeCloseTo(10, 10);
-    expect(option.yAxis[1].axisLabel.formatter(0)).toBe("0%");
+    expect(option.yAxis[0].min).toBeCloseTo(8.85, 10);
+    expect(option.yAxis[0].max).toBeCloseTo(11.15, 10);
+    expect(option.yAxis[1].min).toBeCloseTo(-11.5, 10);
+    expect(option.yAxis[1].max).toBeCloseTo(11.5, 10);
+    expect(option.yAxis[1].axisLabel.formatter(0)).toBe("0.00%");
+  });
+
+  it.each([
+    ["一字涨停", 11],
+    ["一字跌停", 9],
+  ])("%s 时价格线不贴住坐标轴边缘", (_label, limitPrice) => {
+    const option = buildIntradayOption([
+      { time: "09:30", close: limitPrice, volume: 100, amount: limitPrice * 100 },
+      { time: "15:00", close: limitPrice, volume: 100, amount: limitPrice * 100 },
+    ], 10);
+
+    const { min, max } = option.yAxis[0];
+    expect(limitPrice - min).toBeGreaterThan(0);
+    expect(max - limitPrice).toBeGreaterThan(0);
+    expect(max - min).toBeCloseTo(2.3, 10);
+  });
+
+  it("formats axis tick labels to two decimals", () => {
+    const option = buildIntradayOption(points, 9.9);
+    expect(option.yAxis[0].axisLabel.formatter(9.899999999999999)).toBe("9.90");
+    expect(option.yAxis[1].axisLabel.formatter(1.388888888888884)).toBe("1.39%");
   });
 
   it("keeps a non-zero symmetric margin when all values equal the previous close", () => {

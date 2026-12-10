@@ -109,8 +109,13 @@ class _SlippageMatcher(Matcher):
             return self._rules["SH_GROWTH" if suffix == "SH" else "SZ_GROWTH"]
         return self._rules.get(suffix, self._rules["SH"])
 
-    def calculate_fill_price(self, order: Order, bar: BarData) -> Decimal:
-        base = super().calculate_fill_price(order, bar)
+    def calculate_fill_price(
+        self,
+        order: Order,
+        bar: BarData,
+        fill_base: Decimal | None = None,
+    ) -> Decimal:
+        base = super().calculate_fill_price(order, bar, fill_base)
         multiplier = (
             Decimal("1") + self.slippage
             if order.side == OrderSide.BUY

@@ -111,6 +111,31 @@ class ConfigurableStrategy:
         """注入个股日收益（回测由行情推导），供均值方差/风险平价使用。"""
         self._return_panel = _normalize_panel(returns) if returns is not None else None
 
+    def missing_factor_flags(self, start: date, end: date) -> list[str]:
+        """区间内整段无值的因子：报告留痕，不参与信号。"""
+        flags: list[str] = []
+        begin, finish = start, end
+        for name, panel in self._panels.items():
+            days = pd.Index(pd.to_datetime(panel.index)).date
+            mask = (days >= begin) & (days <= finish)
+            window = panel.loc[mask]
+            if window.empty or not bool(window.notna().to_numpy().any()):
+                flags.append(name)
+        return sorted(flags)
+
+    def degraded_factor_flags(self) -> dict[str, str]:
+        """配置引用的因子中带 degraded 标记的：{因子名: 降级原因}。"""
+        from quant.factor.bootstrap import discover_factor_specs
+
+        specs = {spec.name: spec for spec in discover_factor_specs()}
+        flags: dict[str, str] = {}
+        for name in self.config.factor_names:
+            spec = specs.get(name)
+            if spec is None or not spec.metadata.get("degraded"):
+                continue
+            flags[name] = str(spec.metadata.get("degraded_reason") or "degraded")
+        return flags
+
     def resolve_factor_weights(self, trade_date: date | pd.Timestamp | str) -> dict[str, float]:
         """解析当日生效的因子权重。
 

@@ -73,6 +73,9 @@ class Settings(BaseSettings):
     social_ths_headless: bool = True
     social_ths_wait_selector: str | None = None
     social_ths_browser_channel: str | None = "chrome"
+    # 热榜每轮为前 N 帖拉评论（0 关闭）；评论数上限走接口 limit。
+    social_ths_comment_posts: int = 3
+    social_ths_comment_limit: int = 10
     social_crawl_window: str = "08:00-23:30"
     social_symbols_limit: int = 60
     social_pages: int = 3

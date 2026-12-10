@@ -135,6 +135,14 @@ class FakeBackend:
         self._enter("hit_tracking")
         return {"n_rows": 8, "updated_signals": 2}
 
+    def paper_portfolio(self, ctx: PipelineContext) -> dict:
+        self._enter("paper_portfolio")
+        return {"portfolios": 2, "nav_days": 180, "failed": 0}
+
+    def strategy_health(self, ctx: PipelineContext) -> dict:
+        self._enter("strategy_health")
+        return {"evaluated": 2, "ok": 2, "watch": 0, "alert": 0}
+
     def decision(self, ctx: PipelineContext) -> dict:
         self._enter("decision")
         return {"cards": 2, "conclusions": {"关注": 1, "观望": 1}, "degraded": 0, "changed": True}
@@ -153,6 +161,10 @@ class FakeBackend:
             },
         )
         return {"snapshot": str(path)}
+
+    def alert_rules(self, ctx: PipelineContext) -> dict:
+        self._enter("alert_rules")
+        return {"evaluated": 3, "emitted": 0, "skipped": 3}
 
     def _write(self, name: str, payload: object) -> Path:
         self.data_dir.mkdir(parents=True, exist_ok=True)

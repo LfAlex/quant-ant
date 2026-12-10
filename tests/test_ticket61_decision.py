@@ -61,6 +61,7 @@ TABLES = (
     "strategy_signal",
     "pipeline_run",
     "decision_report",
+    "decision_report_history",
     "news_item",
 )
 T = date(2026, 11, 11)
@@ -432,6 +433,12 @@ class _SoftFailBackend:
     def hit_tracking(self, ctx: PipelineContext) -> dict:
         return {}
 
+    def paper_portfolio(self, ctx: PipelineContext) -> dict:
+        return {"portfolios": 1, "nav_days": 90, "failed": 0}
+
+    def strategy_health(self, ctx: PipelineContext) -> dict:
+        return {"evaluated": 1, "ok": 1, "watch": 0, "alert": 0}
+
     def decision(self, ctx: PipelineContext) -> dict:
         raise RuntimeError("decision boom")
 
@@ -440,6 +447,9 @@ class _SoftFailBackend:
 
     def delivery(self, ctx: PipelineContext) -> dict:
         return {"report_sent": False}
+
+    def alert_rules(self, ctx: PipelineContext) -> dict:
+        return {"evaluated": 3, "emitted": 0, "skipped": 3}
 
 
 def test_decision_failure_degrades_without_blocking_delivery() -> None:

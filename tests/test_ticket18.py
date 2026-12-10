@@ -570,6 +570,53 @@ def test_save_same_config_is_idempotent_and_bumps_version_on_change():
     assert saved2.version == 3
 
 
+def test_save_active_version_retires_previous_active_same_name():
+    conn, cursor = mock_conn()
+    config = get_factory_config("多因子综合v1")
+    changed_data = config.to_dict()
+    changed_data["selection"]["top_n"] = 25
+    changed = StrategyConfig.from_dict(changed_data)
+    cursor.fetchone.side_effect = [(7, 2, config.to_dict()), (8,)]
+
+    saved = save_strategy_config(conn, changed, status="active")
+
+    assert saved.created is True
+    statements = [call.args[0] for call in cursor.execute.call_args_list]
+    retire = [
+        sql for sql in statements if "SET status = 'retired'" in sql and "status = 'active'" in sql
+    ]
+    assert len(retire) == 1
+
+
+def test_activating_one_version_retires_other_active_versions():
+    conn, cursor = mock_conn()
+    config = get_factory_config("价值低估值v1")
+    row = (3, config.name, 1, config.to_dict(), {"config_hash": config.config_hash}, "draft")
+    cursor.fetchone.return_value = row
+    cursor.rowcount = 1
+
+    assert set_strategy_status(conn, 3, "active") is True
+
+    statements = [call.args[0] for call in cursor.execute.call_args_list]
+    assert any("status = 'retired'" in sql for sql in statements)
+
+
+def test_stored_config_allows_manual_factor_names():
+    """库里已有的人工因子不应在读取时被代码包扫描判成未知因子。"""
+    conn, cursor = mock_conn()
+    config = get_factory_config("动量反转v1")
+    data = config.to_dict()
+    data["factors"] = [{"name": "manual_alpha_1", "weight": 1.0, "pre": []}]
+    data["filters"]["factor_min"] = {}
+    row = (3, data["name"], 1, data, {}, "active")
+    cursor.fetchone.return_value = row
+
+    stored = get_strategy(conn, 3)
+
+    assert stored is not None
+    assert stored.config.factor_names == ["manual_alpha_1"]
+
+
 def test_clone_strategy_creates_new_name_with_lineage():
     conn, cursor = mock_conn()
     config = get_factory_config("动量反转v1")

@@ -20,7 +20,13 @@ from quant.data.social.store import day_window, load_attempts, load_posts
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCHEMA = "ticket67_runner_test"
-TABLES = ("social_post", "social_author", "social_fetch_attempt")
+TABLES = (
+    "social_post",
+    "social_author",
+    "social_fetch_attempt",
+    "social_post_comment",
+    "social_stock_topic",
+)
 BIZ_DATE = date(2026, 11, 27)
 SYMBOLS = ("000001.SZ", "600519.SH", "300750.SZ", "000002.SZ", "601318.SH", "002594.SZ")
 
@@ -172,6 +178,26 @@ def test_dry_run_does_not_write(pg: psycopg.Connection) -> None:
     assert report.fetched == 1
     assert load_posts(pg) == []
     assert load_attempts(pg, biz_date=BIZ_DATE) == []
+
+
+def test_progress_reports_completed_symbols(pg: psycopg.Connection) -> None:
+    """长批次要能实时上报进度：done 单调递增，最后一只必报。"""
+    seen: list[tuple[int, int]] = []
+    provider = ScriptedProvider([FetchOutcome(status="empty")] * len(SYMBOLS))
+
+    run_social_discover(
+        pg,
+        [provider],
+        biz_date=BIZ_DATE,
+        symbols=list(SYMBOLS),
+        pages=1,
+        progress=lambda done, total: seen.append((done, total)),
+    )
+
+    assert seen[-1] == (len(SYMBOLS), len(SYMBOLS))
+    done_values = [done for done, _ in seen]
+    assert done_values == sorted(set(done_values))
+    assert all(0 < done <= total for done, total in seen)
 
 
 def test_day_window_right_bound_is_exclusive_until(pg: psycopg.Connection) -> None:

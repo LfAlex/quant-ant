@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import multiprocessing as mp
 import os
 import time
+import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -186,6 +188,123 @@ def _read_covered_days(
     return set(pd.to_datetime(existing["date"], errors="coerce").dt.date)
 
 
+_QUOTE_URL = "https://qt.gtimg.cn/q="
+_QUOTE_TIMEOUT_SECONDS = 6.0
+# 停复牌公告按自然日缓存：同一批同步里多只股票共用同一份公告表。
+_suspend_feed_cache: dict[date, list[tuple[str, date, date | None]]] = {}
+
+
+def _tencent_quote_code(symbol: str) -> str | None:
+    code, _, market = symbol.partition(".")
+    if not code or market not in {"SH", "SZ", "BJ"}:
+        return None
+    return f"{market.lower()}{code}"
+
+
+def _quote_suspended(symbol: str) -> bool:
+    """腾讯快照行情状态位为 S（停牌）时返回 True。
+
+    仅用于本地日线没有 tradestatus 的标的（如北交所只有新浪单源）。
+    任何异常都按“未知”返回 False，保持原有失败归类，不吞掉真实缺口。
+    """
+    quote_code = _tencent_quote_code(symbol)
+    if quote_code is None:
+        return False
+    request = urllib.request.Request(
+        f"{_QUOTE_URL}{quote_code}", headers={"User-Agent": "Mozilla/5.0"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_QUOTE_TIMEOUT_SECONDS) as response:
+            text = response.read().decode("gbk", errors="replace")
+    except Exception:  # noqa: BLE001 - 探测失败不改变原有失败判定
+        return False
+    if '="' not in text:
+        return False
+    fields = text.split('="', 1)[1].rsplit('"', 1)[0].split("~")
+    return len(fields) > 40 and fields[40].strip().upper() == "S"
+
+
+def _suspend_records(day: date) -> list[tuple[str, date, date | None]]:
+    """百度股市通停复牌公告（按公告日期取当日全市场）。失败不缓存，按未知处理。"""
+    if day in _suspend_feed_cache:
+        return _suspend_feed_cache[day]
+    import akshare as ak
+
+    try:
+        frame = ak.news_trade_notify_suspend_baidu(date=day.strftime("%Y%m%d"))
+    except Exception:  # noqa: BLE001 - 公告源不可用时不改变失败判定
+        return []
+    records: list[tuple[str, date, date | None]] = []
+    if frame is not None and not frame.empty:
+        for _, row in frame.iterrows():
+            code = str(row.get("股票代码", "")).split(".")[0].strip()
+            if not code or code.lower() == "nan":
+                continue
+            start = pd.to_datetime(row.get("停牌时间"), errors="coerce")
+            if pd.isna(start):
+                continue
+            end = pd.to_datetime(row.get("复牌时间"), errors="coerce")
+            records.append((code.zfill(6), start.date(), None if pd.isna(end) else end.date()))
+    _suspend_feed_cache[day] = records
+    return records
+
+
+def _suspended_by_announcement(symbol: str, missing: set[date]) -> bool:
+    """缺失日是否全部落在停复牌公告的停牌区间内。
+
+    公告按公告日抓取后合并匹配，覆盖内部缺口（复牌后补不回停牌日）
+    以及跨多个交易日的停牌；任一日无法确认即返回 False。
+    """
+    if not missing:
+        return False
+    code = symbol.partition(".")[0].zfill(6)
+    records = [record for day in missing for record in _suspend_records(day)]
+    matched = {
+        day
+        for day in missing
+        if any(
+            record_code == code and start <= day and (end is None or day < end)
+            for record_code, start, end in records
+        )
+    }
+    return matched == missing
+
+
+def _halted_without_bar(data_dir: Path, symbol: str, missing: set[date]) -> bool:
+    """缺失日是否属于停牌无成交的交易日。
+
+    停牌股在停牌期间没有成交，双源都取不到当日 K 线属于正常现象，
+    应归类为空数据而不是同步失败。判定优先级：
+    1. 本地日线 tradestatus=0 且缺失日全部在其之后（baostock 会写停牌行）；
+    2. 缺失日全部命中停复牌公告（覆盖内部缺口，如复牌后永远补不回的停牌日）；
+    3. 无 tradestatus 时，尾部缺口且快照行情停牌。
+    """
+    try:
+        existing = read_daily(data_dir, symbol)
+    except Exception:  # noqa: BLE001 - 状态探测失败不能额外吞掉原失败
+        return False
+    if existing is None or existing.empty:
+        return False
+    latest = existing.sort_values("date").iloc[-1]
+    last_day = pd.to_datetime(latest["date"], errors="coerce")
+    if pd.isna(last_day):
+        return False
+    tail_only = all(day > last_day.date() for day in missing)
+    status: float | None = None
+    if "tradestatus" in existing.columns:
+        parsed = pd.to_numeric(
+            pd.Series([latest["tradestatus"]], dtype=object), errors="coerce"
+        ).iloc[0]
+        status = None if pd.isna(parsed) else int(parsed)
+    if tail_only and status == 0:
+        return True
+    if _suspended_by_announcement(symbol, missing):
+        return True
+    if tail_only and status is None:
+        return _quote_suspended(symbol)
+    return False
+
+
 def _exact_details(
     start: date,
     end: date,
@@ -235,8 +354,12 @@ def _sync_missing_days(
     sources: set[str] = set()
     for segment in _missing_day_segments(expected_days, missing):
         segment_start, segment_end = min(segment), max(segment)
+        # 多取一个前置交易日，让适配器的 close.shift(1) 能算出首日涨幅/振幅；
+        # 前置日不在 segment 内，后续 selected 会过滤掉，不会写库。
+        prior_days = [day for day in expected_days if day < segment_start]
+        fetch_start = max(prior_days) if prior_days else segment_start
         frame, source = orchestrator.fetch_daily(
-            symbol, segment_start, segment_end, expected_days=segment
+            symbol, fetch_start, segment_end, expected_days=segment
         )
         if frame.empty:
             continue
@@ -296,9 +419,14 @@ def sync_symbol_exact(
             details.update(_exact_details(start, end, expected_days, missing, written, remaining))
         if remaining:
             days = ", ".join(day.isoformat() for day in sorted(remaining))
+            if _halted_without_bar(data_dir, symbol, remaining):
+                logger.info("{} 停牌无成交，缺失交易日按空数据跳过：{}", symbol, days)
+                return symbol, written, "empty"
             return symbol, written, f"error: 回补后仍缺失 {len(remaining)} 个交易日：{days}"
         return symbol, written, "ok" if missing else "up-to-date"
     except Exception as exc:  # noqa: BLE001 - 单票失败不能阻断其它工作单元
+        with contextlib.suppress(Exception):  # 读不到本地数据时沿用异常前口径
+            remaining = expected_days - _read_covered_days(data_dir, symbol, start, end)
         if details is not None:
             details.update(_exact_details(start, end, expected_days, missing, written, remaining))
         logger.error(
@@ -313,6 +441,9 @@ def sync_symbol_exact(
             type(exc).__name__,
             exc,
         )
+        if remaining and _halted_without_bar(data_dir, symbol, remaining):
+            logger.info("{} 停牌无成交，缺口回补失败按空数据跳过", symbol)
+            return symbol, written, "empty"
         return symbol, 0, f"error: {type(exc).__name__}: {exc}"
 
 
@@ -461,6 +592,10 @@ def _finish_exact_job(
         outcome, written = "error", 0
         error = f"{type(exc).__name__}: {exc}"
     details = _exact_details(job.start, job.end, job.expected_days, job.missing, written, remaining)
+    if remaining and _halted_without_bar(data_dir, job.symbol, remaining):
+        days = ", ".join(day.isoformat() for day in sorted(remaining))
+        logger.info("{} 停牌无成交，缺失交易日按空数据跳过：{}", job.symbol, days)
+        return (job.symbol, written, "empty"), details
     if outcome == "error":
         return (job.symbol, written, f"error: {error}"), details
     if remaining:

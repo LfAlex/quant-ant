@@ -6,7 +6,7 @@ import random
 import uuid
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -15,7 +15,7 @@ import pandas as pd
 from quant.data.adjust import CorporateEvent
 from quant.data.minute_store import normalize_minute_frame
 from quant.data.minutes import aggregate_minute_bars
-from quant.factor.indicators import add_technical_indicators
+from quant.factor.indicators import MA_WINDOWS, add_technical_indicators, normalize_ma_windows
 from quant.fees import FeeBreakdown, create_default_fee_calculator
 from quant.matcher import MarketRule, OrderSide
 from quant.stock_detail import build_kline, estimate_chip_distribution
@@ -183,8 +183,15 @@ def create_snapshot(
     total_bars: int = TOTAL_BARS,
     events: list[CorporateEvent] | None = None,
     rng: random.Random | None = None,
+    minute_coverage: tuple[date, date] | None = None,
+    affordable_cash: Decimal | float | str | None = None,
 ) -> dict[str, Any]:
-    """冻结日线历史和完整训练窗口；period 仅决定初始视图。"""
+    """冻结日线历史和完整训练窗口；period 仅决定初始视图。
+
+    ``minute_coverage`` 限定训练窗口（含 60 日暖机）必须落在已缓存分钟区间内，
+    命中缓存时无需再下载；``affordable_cash`` 过滤首日买不起 1 手的窗口，
+    保证开局就能交易，而不是先给一局再提示资金不足。
+    """
     initial_period = _validate_period(period)
     if initial_period not in BASE_PERIODS:
         raise TrainingError("新训练初始视图仅支持日、周或月线")
@@ -211,6 +218,7 @@ def create_snapshot(
     minimum_start = max(INDICATOR_WARMUP_BARS, month_groups[59][0])
     starts = list(range(minimum_start, len(all_bars) - total_bars + 1))
     (rng or random).shuffle(starts)
+    cash = _decimal(affordable_cash) if affordable_cash is not None else None
     event_dates = [event.ex_date for event in events or [] if event.symbol == symbol]
     all_dates = [datetime.fromisoformat(item["date"]).date() for item in all_bars]
     for start in starts:
@@ -221,6 +229,15 @@ def create_snapshot(
         )
         sample_end = all_dates[end]
         if any(warmup_start <= day <= sample_end for day in event_dates):
+            continue
+        if minute_coverage is not None:
+            coverage_start, coverage_end = minute_coverage
+            first_minute_date = all_dates[max(0, warmup_index)]
+            if first_minute_date < coverage_start or sample_end > coverage_end:
+                continue
+        if cash is not None and (
+            max_affordable_quantity(symbol, cash, _decimal(all_bars[start]["close"])) < LOT_SIZE
+        ):
             continue
         return {
             "version": 4,
@@ -235,7 +252,8 @@ def create_snapshot(
     raise TrainingError(f"{symbol} 没有满足双盲训练要求的历史窗口")
 
 
-def _minute_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
+def _minute_rows(frame: pd.DataFrame, ma_windows: object = None) -> list[dict[str, Any]]:
+    windows = normalize_ma_windows(ma_windows)
     rows: list[dict[str, Any]] = []
     for item in frame.to_dict(orient="records"):
         stamp = pd.Timestamp(item["datetime"])
@@ -267,10 +285,23 @@ def _minute_rows(frame: pd.DataFrame) -> list[dict[str, Any]]:
                         "boll_lower",
                     )
                 },
-                "ma": {str(window): _number(item.get(f"ma{window}")) for window in (5, 10, 20, 60)},
+                "ma": {str(window): _number(item.get(f"ma{window}")) for window in windows},
             }
         )
     return rows
+
+
+def _with_ma(bars: list[dict[str, Any]], ma_windows: tuple[int, ...]) -> list[dict[str, Any]]:
+    """按请求周期重算日线均线；快照只预存默认 5/10/20/60。"""
+    close = pd.Series([bar["close"] for bar in bars], dtype=float)
+    series = {window: close.rolling(window, min_periods=window).mean() for window in ma_windows}
+    return [
+        {
+            **bar,
+            "ma": {str(window): _number(series[window].iloc[index]) for window in ma_windows},
+        }
+        for index, bar in enumerate(bars)
+    ]
 
 
 def create_minute_snapshot(snapshot: dict[str, Any], raw_minutes: pd.DataFrame) -> dict[str, Any]:
@@ -497,7 +528,12 @@ class TrainingSession:
         )
 
     def _build_minute_entries(
-        self, period: str, bars: list[dict[str, Any]], *, indicators: bool = True
+        self,
+        period: str,
+        bars: list[dict[str, Any]],
+        *,
+        indicators: bool = True,
+        ma_windows: object = None,
     ) -> list[dict[str, Any]]:
         if not bars:
             return []
@@ -512,7 +548,12 @@ class TrainingSession:
                 position += 1
             end_cursors.append(position)
         aggregated["datetime"] = [pd.Timestamp(bars[cursor]["datetime"]) for cursor in end_cursors]
-        rows = _minute_rows(add_technical_indicators(aggregated) if indicators else aggregated)
+        rows = _minute_rows(
+            add_technical_indicators(aggregated, ma_windows=ma_windows)
+            if indicators
+            else aggregated,
+            ma_windows,
+        )
         start_cursor = 0
         entries: list[dict[str, Any]] = []
         for cursor, (end_cursor, source) in enumerate(zip(end_cursors, rows, strict=True)):
@@ -528,13 +569,21 @@ class TrainingSession:
             start_cursor = end_cursor + 1
         return entries
 
-    def _minute_period_entries(self, period: str, *, revealed_only: bool) -> list[dict[str, Any]]:
+    def _minute_period_entries(
+        self, period: str, *, revealed_only: bool, ma_windows: object = None
+    ) -> list[dict[str, Any]]:
         all_bars = self.minute_bars
         if not revealed_only:
-            return self._build_minute_entries(period, all_bars)
-        full_entries = self._build_minute_entries(period, all_bars, indicators=False)
+            return self._build_minute_entries(period, all_bars, ma_windows=ma_windows)
+        full_entries = self._build_minute_entries(
+            period, all_bars, indicators=False, ma_windows=ma_windows
+        )
         assert self.minute_cursor is not None
-        entries = self._build_minute_entries(period, all_bars[: self.minute_cursor + 1])
+        entries = self._build_minute_entries(
+            period,
+            all_bars[: self.minute_cursor + 1],
+            ma_windows=ma_windows,
+        )
         for index, entry in enumerate(entries):
             entry["is_partial"] = entry["cursor"] < full_entries[index]["cursor"]
         return entries
@@ -565,9 +614,11 @@ class TrainingSession:
             bar["datetime"] = source["datetime"]
         return bar
 
-    def _visible_minute_bars(self, period: str) -> list[dict[str, Any]]:
+    def _visible_minute_bars(self, period: str, ma_windows: object = None) -> list[dict[str, Any]]:
         source_period = "5" if period == "intraday" else period
-        entries = self._minute_period_entries(source_period, revealed_only=True)
+        entries = self._minute_period_entries(
+            source_period, revealed_only=True, ma_windows=ma_windows
+        )
         if period == "intraday":
             current_date = self.bars[self.current_index]["date"]
             selected = [entry for entry in entries if entry["source"]["date"] == current_date]
@@ -613,8 +664,13 @@ class TrainingSession:
         return daily
 
     def _period_entries(
-        self, period: TrainingPeriod, *, revealed_only: bool
+        self,
+        period: TrainingPeriod,
+        *,
+        revealed_only: bool,
+        ma_windows: object = None,
     ) -> list[dict[str, Any]]:
+        windows = normalize_ma_windows(ma_windows)
         daily = self.all_bars
         if revealed_only:
             daily = (
@@ -622,18 +678,18 @@ class TrainingSession:
                 if self.is_v5
                 else daily[: self.training_start + self.current_index + 1]
             )
-        sources = (
-            daily
-            if period == "day" and not self.is_v5
-            else build_kline(
+        if period == "day" and not self.is_v5:
+            sources = daily if windows == MA_WINDOWS else _with_ma(daily, windows)
+        else:
+            sources = build_kline(
                 _daily_frame(daily),
                 self.symbol,
                 events=[],
                 period=period,  # type: ignore[arg-type]
                 adjust="raw",
                 limit=len(daily),
+                ma_windows=windows,
             )
-        )
         groups = _period_groups(daily, period)
         full_groups = _period_groups(self.all_bars, period)
         current_global = self.training_start + self.current_index
@@ -677,10 +733,12 @@ class TrainingSession:
             is_partial=entry["is_partial"],
         )
 
-    def _visible_period_bars(self, period: TrainingPeriod) -> list[dict[str, Any]]:
+    def _visible_period_bars(
+        self, period: TrainingPeriod, ma_windows: object = None
+    ) -> list[dict[str, Any]]:
         if self.is_v5 and period not in BASE_PERIODS:
-            return self._visible_minute_bars(period)
-        entries = self._period_entries(period, revealed_only=True)
+            return self._visible_minute_bars(period, ma_windows=ma_windows)
+        entries = self._period_entries(period, revealed_only=True, ma_windows=ma_windows)
         training_entries = [
             entry for entry in entries if entry["global_end"] >= self.training_start
         ]
@@ -699,10 +757,13 @@ class TrainingSession:
         cursor: int,
         direction: Literal["before", "after"],
         limit: int,
+        ma_windows: object = None,
     ) -> dict[str, Any]:
         empty = {"bars": [], "has_more_before": False, "has_more_after": False}
         source_period = "5" if period == "intraday" else period
-        entries = self._minute_period_entries(source_period, revealed_only=self.status == "active")
+        entries = self._minute_period_entries(
+            source_period, revealed_only=self.status == "active", ma_windows=ma_windows
+        )
         if not entries:
             return empty
         if cursor < -1 or cursor > len(entries):
@@ -731,9 +792,12 @@ class TrainingSession:
         cursor: int,
         direction: Literal["before", "after"],
         limit: int,
+        ma_windows: object = None,
     ) -> dict[str, Any]:
         empty = {"bars": [], "has_more_before": False, "has_more_after": False}
-        entries = self._period_entries(period, revealed_only=self.status == "active")
+        entries = self._period_entries(
+            period, revealed_only=self.status == "active", ma_windows=ma_windows
+        )
         if not entries:
             return empty
         if cursor < -1 or cursor > len(entries):
@@ -762,17 +826,25 @@ class TrainingSession:
         direction: Literal["before", "after"],
         limit: int,
         period: TrainingPeriod | None = None,
+        ma_windows: object = None,
     ) -> dict[str, Any]:
         """各周期独立游标分页；活跃训练只开放训练起点之前的脱敏上下文。"""
         if self.switchable:
             selected_period = self._resolve_period(period)
             if self.is_v5 and selected_period not in BASE_PERIODS:
-                return self._v5_minute_bar_page(selected_period, cursor, direction, limit)
-            return self._v3_bar_page(selected_period, cursor, direction, limit)
+                return self._v5_minute_bar_page(
+                    selected_period, cursor, direction, limit, ma_windows=ma_windows
+                )
+            return self._v3_bar_page(
+                selected_period, cursor, direction, limit, ma_windows=ma_windows
+            )
         empty = {"bars": [], "has_more_before": False, "has_more_after": False}
+        windows = normalize_ma_windows(ma_windows)
         all_bars = self.all_bars
         if not all_bars:
             return empty
+        if windows != MA_WINDOWS:
+            all_bars = _with_ma(all_bars, windows)
         if cursor < -1 or cursor > len(all_bars):
             raise TrainingError("K 线游标超出范围")
         if self.status == "active":
@@ -1009,14 +1081,19 @@ class TrainingSession:
                     None,
                 )
                 if next_period is None:
-                    raise TrainingConflict("后续周期超出训练区间，请切换日线完成尾段")
-                revealed = next_period
-                next_key = _period_key(self.bars[next_period]["date"], period)
-                while (
-                    revealed + 1 < len(self.bars)
-                    and _period_key(self.bars[revealed + 1]["date"], period) == next_key
-                ):
-                    revealed += 1
+                    # 已处于训练区间最后一个周/月：没有下一个周期可揭示，
+                    # 退化为揭示到训练结束，避免尾段切到周/月后操作按钮全部不可用。
+                    if decision + 1 >= len(self.bars):
+                        raise TrainingConflict("训练已到最后一个交易日")
+                    revealed = len(self.bars) - 1
+                else:
+                    revealed = next_period
+                    next_key = _period_key(self.bars[next_period]["date"], period)
+                    while (
+                        revealed + 1 < len(self.bars)
+                        and _period_key(self.bars[revealed + 1]["date"], period) == next_key
+                    ):
+                        revealed += 1
             execution_minute = decision_minute
             revealed_minute = self._minute_day_bounds(revealed)[1]
         if revealed_minute >= len(self.minute_bars):
@@ -1046,7 +1123,10 @@ class TrainingSession:
             None,
         )
         if next_period is None:
-            raise TrainingConflict("后续周期超出训练区间，请切换日线完成尾段")
+            # 最后一个周/月：同 v5，揭示到训练结束而不是拒绝操作。
+            if decision + 1 >= len(self.bars):
+                raise TrainingConflict("训练已到最后一个交易日")
+            return decision, len(self.bars) - 1
         next_key = _period_key(self.bars[next_period]["date"], period)
         revealed = next_period
         while (
@@ -1112,7 +1192,18 @@ class TrainingSession:
             budget = self.cash * numerator / denominator
             traded_quantity = max_affordable_quantity(self.symbol, budget, price)
             if traded_quantity < LOT_SIZE:
-                raise TrainingConflict("按当前 K 线收盘价计算，所选仓位资金不足买入 100 股")
+                # 比例预算（如半仓）可能因整手下限买不到 100 股，但可用现金本身够一手
+                # （典型场景：全仓买入→半仓卖出回笼资金→再半仓买入）。此时回退用全部
+                # 可用现金保底买一手，避免误报 409 导致操作无法提交。
+                traded_quantity = max_affordable_quantity(self.symbol, self.cash, price)
+                if traded_quantity < LOT_SIZE:
+                    lot_cost = (
+                        price * LOT_SIZE + calculate_fee(self.symbol, "buy", price, LOT_SIZE).total
+                    )
+                    raise TrainingConflict(
+                        f"可用资金 {self.cash:.2f} 元，按当前 K 线收盘价 {price:.2f} 元"
+                        f"买入 100 股约需 {lot_cost:.2f} 元（含费用），资金不足"
+                    )
             fee = calculate_fee(self.symbol, action, price, traded_quantity)
             fee_dict = _fee_dict(fee)
             total_cost = price * traded_quantity + fee.total
@@ -1150,6 +1241,10 @@ class TrainingSession:
                 }
         elif action == "sell":
             traded_quantity = self.quantity * numerator // denominator // LOT_SIZE * LOT_SIZE
+            if traded_quantity < LOT_SIZE and self.quantity >= LOT_SIZE:
+                # 持仓只有 1 手时，半仓/三分之一仓按比例取整为 0；保底卖 1 手，
+                # 避免快捷键绕过前端禁用后提交失败。
+                traded_quantity = LOT_SIZE
             traded_quantity, fee = self._execute_sell(
                 price,
                 execution_index,
@@ -1305,28 +1400,34 @@ class TrainingSession:
             "market_value": float(self.market_value),
             "floating_pnl": float(self.market_value - cost) if self.quantity else 0.0,
             "total_equity": float(self.equity),
+            "avg_cost": float(cost / self.quantity) if self.quantity else 0.0,
             "training_return_pct": float((self.equity / self.initial_cash - 1) * 100),
             "position_pct": (
                 float(self.market_value / self.equity * 100) if self.equity > 0 else 0.0
             ),
         }
 
-    def to_response(self, period: TrainingPeriod | None = None) -> dict[str, Any]:
+    def to_response(
+        self, period: TrainingPeriod | None = None, ma_windows: object = None
+    ) -> dict[str, Any]:
         """唯一出口白名单：活跃会话绝不返回身份、真实日期或未来数据。"""
         finished = self.status == "finished"
         selected_period = self._resolve_period(period)
-        visible = (
-            self._visible_period_bars(selected_period)
-            if self.switchable
-            else [
+        if self.switchable:
+            visible = self._visible_period_bars(selected_period, ma_windows=ma_windows)
+        else:
+            windows = normalize_ma_windows(ma_windows)
+            sources = (
+                self.visible_bars if windows == MA_WINDOWS else _with_ma(self.visible_bars, windows)
+            )
+            visible = [
                 self._project_bar(
                     source,
                     cursor=self.training_start + index,
                     training_index=index,
                 )
-                for index, source in enumerate(self.visible_bars)
+                for index, source in enumerate(sources)
             ]
-        )
         return {
             "session_id": self.session_id,
             "status": self.status,

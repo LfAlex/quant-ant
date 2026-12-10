@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -31,6 +33,7 @@ from quant.data.ingestion.alt_refresh import (
 )
 from quant.data.ingestion.cross_validation import run_cross_validation
 from quant.data.ingestion.daily_sync import SyncSummary, sync_symbols_parallel
+from quant.data.lhb_scope import LHB_NET_AMOUNT_SQL
 from quant.data.news.gate import GATE_FAIL, news_freshness
 from quant.data.news.providers import build_providers
 from quant.data.news.runner import run_news_ingest
@@ -57,6 +60,7 @@ from quant.strategy.engine import ConfigurableStrategy, Signal
 from quant.strategy.store import StoredStrategy, list_strategies, save_signals
 
 _GROWTH_PREFIXES = ("300", "301", "688", "689")
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 _LONG_PRICE_CACHE_ATTR = "_quant_default_backend_long_price_cache"
 _SNAPSHOT_SCHEMA = pd.Index(
     [
@@ -135,6 +139,7 @@ class DefaultBackend:
         self._daily_index_cache = None
         if hasattr(ctx, _LONG_PRICE_CACHE_ATTR):
             delattr(ctx, _LONG_PRICE_CACHE_ATTR)
+        stock_list = self._refresh_stock_list()
         infos = self._trading_symbols(ctx.trade_date)
         ctx.symbols = [info.symbol for info in infos]
         if not infos:
@@ -220,11 +225,31 @@ class DefaultBackend:
             "daily_sync_reused": reused is not None,
             "daily_sync_partial_reuse": partial_reuse,
             "reused_task_id": reused["task_id"] if reused is not None else None,
+            "stock_list": stock_list,
             "alt": alt,
         }
         if alt.get("failures"):
             detail["warn"] = True
         return detail
+
+    def _refresh_stock_list(self) -> dict[str, Any]:
+        """刷新三交易所股票列表，新上市标的当天进入股票池。
+
+        失败只告警不阻断日终：列表接口异常不应让行情、因子链路一起停摆。
+        """
+        if not self.settings.refresh_stock_list:
+            return {"skipped": True}
+        try:
+            from quant.data.ingestion.akshare_adapter import AkShareAdapter
+            from quant.data.store import store_stock_list
+
+            stocks = AkShareAdapter().fetch_stock_list()
+            written = store_stock_list(self.conn, stocks)
+            logger.info("股票列表刷新：{} 只", written)
+            return {"count": written}
+        except Exception as exc:  # noqa: BLE001 - 列表刷新是旁路
+            logger.warning("股票列表刷新失败（不阻断日终）：{}", exc)
+            return {"error": f"{type(exc).__name__}: {exc}"}
 
     def _refresh_alt(
         self,
@@ -410,6 +435,20 @@ class DefaultBackend:
         return detail
 
     # ---- 回测输入（API 复用） ----
+
+    def price_bars(
+        self,
+        symbols: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        ctx: PipelineContext | None = None,
+    ) -> pd.DataFrame:
+        """复权日线（open/close 等使用 qfq 口径），供模拟组合等下游复用。"""
+        bars = to_qfq_bars(self._load_long_prices(symbols, start, end, ctx=ctx))
+        if not bars.empty and "trade_date" not in bars.columns and "date" in bars.columns:
+            bars = bars.rename(columns={"date": "trade_date"})
+        return bars
 
     def backtest_inputs(
         self,
@@ -644,6 +683,39 @@ class DefaultBackend:
             self.conn.commit()
         return result.to_dict()
 
+    # ---- 9.5 模拟组合回放 ----
+
+    def paper_portfolio(self, ctx: PipelineContext) -> dict[str, Any]:
+        from quant.portfolio.paper import rebuild_paper_portfolios
+
+        try:
+            rows = rebuild_paper_portfolios(
+                self.conn,
+                self.data_dir,
+                trade_date=ctx.trade_date,
+                bars_loader=lambda symbols, start, end: self.price_bars(
+                    symbols, start, end, ctx=ctx
+                ),
+            )
+        finally:
+            self.conn.commit()
+        failed = [row for row in rows if row.get("error")]
+        return {
+            "warn": bool(failed),
+            "portfolios": len(rows),
+            "nav_days": sum(int(row.get("nav_days") or 0) for row in rows),
+            "failed": len(failed),
+        }
+
+    def strategy_health(self, ctx: PipelineContext) -> dict[str, Any]:
+        from quant.strategy.health import evaluate_strategy_health
+
+        try:
+            summary = evaluate_strategy_health(self.conn, router=self.notify_router)
+        finally:
+            self.conn.commit()
+        return summary
+
     # ---- 10. 决策仪表盘 ----
 
     def decision(self, ctx: PipelineContext) -> dict[str, Any]:
@@ -734,6 +806,17 @@ class DefaultBackend:
         else:
             detail["snapshot_skipped"] = True
         return detail
+
+    # ---- 13. 提醒中心规则 ----
+
+    def alert_rules(self, ctx: PipelineContext) -> dict[str, Any]:
+        from quant.alerts.rules import evaluate_rules
+
+        try:
+            summary = evaluate_rules(self.conn, router=self.notify_router, today=ctx.trade_date)
+        finally:
+            self.conn.commit()
+        return summary
 
     # ---- 内部：股票池与数据组装 ----
 
@@ -893,6 +976,74 @@ class DefaultBackend:
             return pd.DataFrame()
         return cast(pd.DataFrame, pd.concat(frames, ignore_index=True))
 
+    def _social_panels(
+        self, symbols: Sequence[str], start: date, end: date
+    ) -> dict[str, pd.DataFrame]:
+        """按 09:30 可见性把社区标注落到交易日，供票 72 的两个舆情因子使用。
+
+        标题匹配（source='title'）在 SQL 层直接排除；窗口前多取 15 个自然日，
+        让 5 日滚动热度在窗口首日就有历史。
+        """
+        warmup = start - timedelta(days=15)
+        trade_dates = self._trading_dates(warmup, end)
+        if not trade_dates:
+            return {}
+        start_dt = datetime.combine(warmup, time.min, tzinfo=_SHANGHAI)
+        end_dt = datetime.combine(end, time(23, 59, 59), tzinfo=_SHANGHAI)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT s.platform, p.author_id, p.published_at, s.symbol, s.source
+                FROM social_post_symbol s
+                JOIN social_post p
+                  ON p.platform = s.platform AND p.post_id = s.post_id
+                WHERE s.source <> 'title'
+                  AND p.published_at >= %s AND p.published_at <= %s
+                """,
+                (start_dt, end_dt),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return {}
+            cur.execute(
+                """
+                SELECT DISTINCT ON (platform, author_id)
+                       platform, author_id, rank
+                FROM social_author_score
+                ORDER BY platform, author_id, score_date DESC
+                """
+            )
+            top_authors = {
+                (str(platform), str(author_id))
+                for platform, author_id, rank in cur.fetchall()
+                if rank is not None and int(rank) <= 50
+            }
+
+        index = pd.DatetimeIndex([pd.Timestamp(day) for day in trade_dates])
+        columns = [str(symbol) for symbol in symbols]
+        counts = pd.DataFrame(0.0, index=index, columns=columns)
+        mentions = pd.DataFrame(np.nan, index=index, columns=columns)
+        keys = [datetime.combine(day, time(9, 30), tzinfo=_SHANGHAI) for day in trade_dates]
+        covered = np.zeros(len(index), dtype=bool)
+        for platform, author_id, published_at, symbol, _source in rows:
+            key = str(symbol)
+            if key not in counts.columns or published_at is None:
+                continue
+            published = published_at
+            if published.tzinfo is None:
+                published = published.replace(tzinfo=_SHANGHAI)
+            pos = bisect_right(keys, published.astimezone(_SHANGHAI))
+            if pos >= len(trade_dates):
+                continue
+            counts.iat[pos, counts.columns.get_loc(key)] += 1.0
+            covered[pos] = True
+            if (str(platform), str(author_id)) in top_authors:
+                mentions.iat[pos, mentions.columns.get_loc(key)] = 1.0
+        if not covered.any():
+            return {}
+        mentions.loc[covered] = mentions.loc[covered].fillna(0.0)
+        return {"social_heat_counts": counts, "social_author_mentions": mentions}
+
     def _build_factor_data(
         self,
         symbols: Sequence[str],
@@ -919,7 +1070,7 @@ class DefaultBackend:
         is_st = pivot("isST") if "isST" in long.columns else pd.DataFrame()
         if not is_st.empty:
             is_st = is_st.fillna(0).astype(bool)
-        return FactorData(
+        data = FactorData(
             qfq_close=close,
             qfq_open=pivot("qfq_open"),
             qfq_high=pivot("qfq_high"),
@@ -944,6 +1095,8 @@ class DefaultBackend:
             main_net_flow=self._fund_flow_panel(start, end),
             concept_member=self._concept_frame(end),
         )
+        data.extra.update(self._social_panels(symbols, start, end))
+        return data
 
     def _build_meta(
         self,
@@ -1170,12 +1323,10 @@ class DefaultBackend:
     def _lhb_panel(self, start: date, end: date) -> pd.DataFrame:
         with self.conn.cursor() as cur:
             cur.execute(
-                """
-                SELECT trade_date, symbol, sum(net_amount) AS net_amount
-                FROM top_traders
-                WHERE trade_date BETWEEN %s AND %s
-                GROUP BY trade_date, symbol
-                """,
+                "SELECT trade_date, symbol, " + LHB_NET_AMOUNT_SQL + " AS net_amount "
+                "FROM top_traders "
+                "WHERE trade_date BETWEEN %s AND %s "
+                "GROUP BY trade_date, symbol",
                 (start, end),
             )
             rows = cur.fetchall()

@@ -201,12 +201,16 @@ def execute_daily_ingest(
             for item, coverage in results:
                 summary.consume(*item)
                 symbol, written, status = item
-                succeeded = status in {"ok", "up-to-date"}
+                # 停牌/退市股在预期开市日无 K 线属正常现象，记为跳过而不是失败。
+                succeeded = status in {"ok", "up-to-date", "empty"}
+                work_status = (
+                    "failed" if not succeeded else "skipped" if status == "empty" else "succeeded"
+                )
                 task_service.record_work_item(
                     task_id,
                     f"symbol:{symbol}",
                     "daily",
-                    "succeeded" if succeeded else "failed",
+                    work_status,
                     row_count=int(written),
                     result={"symbol": symbol, "status": status, **coverage},
                     error=None if succeeded else str(status),

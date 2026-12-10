@@ -58,6 +58,7 @@ TABLES = (
     "strategy_signal",
     "pipeline_run",
     "decision_report",
+    "decision_report_history",
     "news_item",
     "llm_analysis",
     "llm_claim_check",

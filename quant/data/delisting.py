@@ -15,6 +15,7 @@ akshare 现版本 payload 已不带 STATE_CODE 列，此时整表即退市名单
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date
 
@@ -23,6 +24,7 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.logger import logger
+from quant.data.bazi import compute_bazi
 from quant.data.ingestion.akshare_adapter import classify
 from quant.data.ingestion.base import RateLimiter, call_with_backoff
 
@@ -172,7 +174,7 @@ def register_delisted_stocks(
 
     返回无法建档的 symbol（缺上市日期或代码无法识别板块），调用方须显式处理。
     """
-    rows: list[tuple[str, str, str, str, date]] = []
+    rows: list[tuple[str, str, str, str, date, str, str]] = []
     unresolvable: list[str] = []
     no_list_date: list[str] = []
     no_board: list[str] = []
@@ -188,7 +190,22 @@ def register_delisted_stocks(
             no_board.append(r.symbol)
             unresolvable.append(r.symbol)
             continue
-        rows.append((r.symbol, r.name or code, exchange, board, r.list_date))
+        try:
+            bazi = compute_bazi(r.list_date)
+        except Exception as exc:  # noqa: BLE001 - 八字失败不阻断建档
+            logger.warning("退市股八字计算失败 {}（上市 {}）：{}", r.symbol, r.list_date, exc)
+            bazi = None
+        rows.append(
+            (
+                r.symbol,
+                r.name or code,
+                exchange,
+                board,
+                r.list_date,
+                bazi["lunar_date"] if bazi else None,
+                json.dumps(bazi, ensure_ascii=False) if bazi else None,
+            )
+        )
 
     if no_list_date:
         logger.warning("退市股缺上市日期，无法建档 {} 只：{}", len(no_list_date), no_list_date[:10])
@@ -203,8 +220,9 @@ def register_delisted_stocks(
         with conn.cursor() as cur:
             cur.executemany(
                 """
-                INSERT INTO stock (symbol, name, exchange, board, list_date)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO stock
+                  (symbol, name, exchange, board, list_date, list_lunar, bazi)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
                 ON CONFLICT (symbol) DO NOTHING
                 """,
                 rows,

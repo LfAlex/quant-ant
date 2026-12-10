@@ -178,20 +178,30 @@ def test_compute_decay_curve():
 
 
 def test_compute_parameter_plateau():
-    """参数高原分析。"""
+    """参数高原分析：IC 必须对真实未来收益计算，而非与自身相关。"""
 
     def dummy_factor(data, params):
         window = params.get("window", 20)
         return data * (window / 20)
 
     data = pd.DataFrame(np.random.randn(50, 10))
+    forward_returns = pd.DataFrame(np.random.randn(50, 10))
     base_params = {"window": 20}
 
-    result = compute_parameter_plateau(dummy_factor, data, base_params, "window", "ic_mean")
+    result = compute_parameter_plateau(
+        dummy_factor,
+        data,
+        base_params,
+        "window",
+        "ic_mean",
+        forward_returns=forward_returns,
+    )
     assert isinstance(result, ParameterPlateau)
     assert "80%" in result.variations
     assert "100%" in result.variations
     assert "120%" in result.variations
+    # 自相关会恒等于 1；随机数据下必须显著小于 1。
+    assert all(abs(item["ic_mean"]) < 0.99 for item in result.variations.values())
 
 
 # ---- 滚动诊断 ----

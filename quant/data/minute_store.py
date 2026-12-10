@@ -213,6 +213,29 @@ class ParquetMinuteStore:
         combined = normalize_minute_frame(pd.concat(frames, ignore_index=True))
         return _filter_frame(combined, wanted, lower, upper)
 
+    def coverage(self, symbols: Sequence[str] | str | None) -> dict[str, tuple[date, date]]:
+        """返回各标的已落盘分钟的起止日期；symbols 为 None 时扫描全部标的。"""
+        wanted = normalize_symbols(symbols)
+        if wanted == []:
+            return {}
+        wanted_set = set(wanted) if wanted is not None else None
+        result: dict[str, tuple[date, date]] = {}
+        for day, directory in self._date_dirs(None, None):
+            if wanted_set is None:
+                names = [
+                    path.stem.removeprefix("symbol=") for path in directory.glob("symbol=*.parquet")
+                ]
+            else:
+                names = [
+                    symbol
+                    for symbol in wanted_set
+                    if (directory / f"symbol={symbol}.parquet").exists()
+                ]
+            for symbol in names:
+                first, last = result.get(symbol, (day, day))
+                result[symbol] = (min(first, day), max(last, day))
+        return result
+
     def available(self) -> bool:
         return True
 
@@ -344,6 +367,36 @@ class ClickHouseMinuteStore:
             return empty_minute_frame()
         return _filter_frame(normalize_minute_frame(result), wanted, lower, upper)
 
+    def coverage(self, symbols: Sequence[str] | str | None) -> dict[str, tuple[date, date]]:
+        """按标的分组返回分钟数据起止日期；symbols 为 None 时返回全部标的。"""
+        wanted = normalize_symbols(symbols)
+        if wanted == []:
+            return {}
+        parameters: dict[str, Any] = {}
+        condition = ""
+        if wanted is not None:
+            condition = " WHERE symbol IN {symbols:Array(String)}"
+            parameters["symbols"] = wanted
+        query = (
+            "SELECT symbol, min(datetime) AS first_day, max(datetime) AS last_day "
+            f"FROM {self.qualified_table}{condition} "
+            "GROUP BY symbol"
+        )
+        try:
+            frame = self._get_client().query_df(query, parameters=parameters)
+        except Exception as exc:  # noqa: BLE001 - 覆盖查询失败退化为随机候选
+            logger.warning("分钟缓存覆盖查询失败：{}", exc)
+            return {}
+        if frame is None or frame.empty:
+            return {}
+        return {
+            str(row["symbol"]): (
+                pd.Timestamp(row["first_day"]).date(),
+                pd.Timestamp(row["last_day"]).date(),
+            )
+            for row in frame.to_dict(orient="records")
+        }
+
     def available(self) -> bool:
         try:
             self._get_client().command("SELECT 1")
@@ -457,6 +510,10 @@ class RedisMinuteCache:
             except Exception:
                 logger.warning("Redis 分钟线缓存写入失败：{}", key)
         return frame
+
+    def coverage(self, symbols: Sequence[str] | str | None) -> dict[str, tuple[date, date]]:
+        provider = getattr(self.store, "coverage", None)
+        return provider(symbols) if provider is not None else {}
 
     def write(self, frame: pd.DataFrame) -> int:
         written = self.store.write(frame)

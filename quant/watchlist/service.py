@@ -36,9 +36,10 @@ def build_watchlist(
     max_items: int = MAX_ITEMS,
     news_days: int = NEWS_WINDOW_DAYS,
     group_id: int | None = None,
+    owner_id: int | None = None,
 ) -> dict[str, Any]:
-    resolved_group = default_group_id(conn) if group_id is None else int(group_id)
-    items = list_items(conn, resolved_group)[: max(0, int(max_items))]
+    resolved_group = default_group_id(conn, owner_id) if group_id is None else int(group_id)
+    items = list_items(conn, resolved_group, owner_id)[: max(0, int(max_items))]
     as_of = trade_date if trade_date is not None else latest_open_date(conn)
     if not items:
         return {

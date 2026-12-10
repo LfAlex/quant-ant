@@ -1,15 +1,37 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  buildEquityOption, buildPositionItems, buildTrainingTooltip, careerResetText, fetchTrainingChips,
-  formatTrainingChartTime, mergeTrainingBars, shouldRefreshCareer, submitTrainingAction, toTrainingChartData,
-  trainingActionDisabled, trainingActionTime, trainingChipCacheKey, trainingChipCursor,
-  trainingDateRange, trainingReturnText, trainingShortcutAction,
+  buildEquityOption, buildPositionItems, buildTrainingTooltip, careerResetText, estimateBuyCost,
+  fetchTrainingChips, formatTrainingChartTime, insufficientFundsText, maxAffordableBuyQuantity,
+  mergeTrainingBars, shouldRefreshCareer, submitTrainingAction, toTrainingChartData,
+  shouldAppendIncrement, trainingActionDisabled, trainingActionTime, trainingChipCacheKey,
+  trainingChipCursor, trainingDataVersion, trainingDateRange, trainingReturnText,
+  trainingShortcutAction,
 } from "./KlineTrainingPage.jsx";
 
 const bar = {
   seq: 61, open: 10, high: 12, low: 9, close: 11, volume: 1000,
   ma: { 5: 10.5, 10: 10.2, 20: 10.1, 60: 9.8 },
 };
+
+describe("训练周期切换的图表数据批次", () => {
+  it("操作推进 revision 不改变 dataVersion，周期 / 加载批次变化才改变", () => {
+    const base = { session_id: "s1", period: "day", revision: 0 };
+    expect(trainingDataVersion(base, 1)).toBe(trainingDataVersion({ ...base, revision: 7 }, 1));
+    expect(trainingDataVersion({ ...base, period: "week" }, 1))
+      .not.toBe(trainingDataVersion(base, 1));
+    expect(trainingDataVersion(base, 2)).not.toBe(trainingDataVersion(base, 1));
+    expect(trainingDataVersion(null, 0)).toBe("none-none-0");
+  });
+
+  it("跨周期 / 跨会话返回不走增量，避免 markers 与 bars 坐标系错配", () => {
+    const current = { session_id: "s1", period: "day", bars: [{}, {}] };
+    const fresh = { session_id: "s1", period: "day", bars: [{}, {}, {}] };
+    expect(shouldAppendIncrement(current, fresh)).toBe(true);
+    expect(shouldAppendIncrement(current, { ...fresh, period: "week" })).toBe(false);
+    expect(shouldAppendIncrement(current, { ...fresh, session_id: "s2" })).toBe(false);
+    expect(shouldAppendIncrement(current, { ...fresh, bars: [{}] })).toBe(false);
+  });
+});
 
 describe("训练图表适配", () => {
   it("使用序号 timestamp 并展开后端 MA，不伪造真实时间", () => {
@@ -207,5 +229,24 @@ describe("模拟生涯账户", () => {
     expect(trainingDateRange("2024-01-02", "2024-07-30")).toBe("2024-01-02 至 2024-07-30");
     expect(trainingDateRange(null, null)).toBe("--");
     expect(trainingDateRange("2024-01-02", null)).toBe("--");
+  });
+});
+
+describe("买入资金预估与不足提示", () => {
+  it("按佣金与过户费口径计算一手成本与可买股数", () => {
+    expect(estimateBuyCost("600000.SH", 10, 100)).toBeCloseTo(1005.02, 2);
+    expect(estimateBuyCost("000001.SZ", 10, 100)).toBeCloseTo(1005, 2);
+    expect(maxAffordableBuyQuantity("600000.SH", 10000, 10)).toBe(900);
+    expect(maxAffordableBuyQuantity("000001.SZ", 1005, 10)).toBe(100);
+    expect(maxAffordableBuyQuantity("600000.SH", 1000, 10)).toBe(0);
+    expect(maxAffordableBuyQuantity("600000.SH", 10000, 0)).toBe(0);
+  });
+
+  it("资金不足提示带出现金、收盘价与一手成本", () => {
+    const text = insufficientFundsText({ account: { cash: 900, last_price: 10 } });
+    expect(text).toContain("资金不足");
+    expect(text).toContain("900.00");
+    expect(text).toContain("1,005.02");
+    expect(insufficientFundsText(null)).toBe("");
   });
 });

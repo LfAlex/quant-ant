@@ -68,6 +68,7 @@ def main() -> int:
             hit_tracking=not args.skip_hit_tracking,
             snapshot=not args.no_snapshot,
             daily_sync_workers=args.daily_sync_workers,
+            refresh_stock_list=True,
             alert_webhook_url=args.webhook or settings.dingtalk_webhook_url,
             strategy_webhooks=settings.strategy_webhooks,
             notify_on_success=args.notify,

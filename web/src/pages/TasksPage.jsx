@@ -49,6 +49,9 @@ const TEMPLATES = [
   { value: "strategy_backtest", label: "策略回测" },
   { value: "daily_pipeline", label: "日终主链路" },
   { value: "board_refresh", label: "板块归属刷新" },
+  { value: "index_refresh", label: "大盘指数刷新" },
+  { value: "social_ingest", label: "社区舆情采集" },
+  { value: "social_watch", label: "博主发言监听" },
 ];
 const WORK_ITEM_STATUS = {
   queued: ["default", "queued"],
@@ -453,7 +456,7 @@ export default function TasksPage() {
           dataSource={tasks}
           columns={columns}
           scroll={{ x: 1440 }}
-          pagination={{ pageSize: 20, hideOnSinglePage: true }}
+          pagination={{ defaultPageSize: 20, hideOnSinglePage: true }}
           locale={{ emptyText: <Empty description="暂无任务" /> }}
           onRow={(task) => ({ onClick: () => openTask(task), style: { cursor: "pointer" } })}
         />
@@ -563,7 +566,7 @@ export default function TasksPage() {
                 dataSource={workItems}
                 columns={workItemColumns}
                 scroll={{ x: 720 }}
-                pagination={{ pageSize: 10, hideOnSinglePage: true }}
+                pagination={{ defaultPageSize: 10, hideOnSinglePage: true }}
                 locale={{ emptyText: "暂无工作项" }}
               />
             </Card>
