@@ -189,6 +189,14 @@ npm --prefix web run dev
 
 Vite 监听 `http://127.0.0.1:5173`，将 `/api`、`/healthz` 代理到 `127.0.0.1:8000`，并代理 `/ws` WebSocket。
 
+同一 Wi-Fi 下的 iPad / 手机访问，使用局域网模式（Web 监听 `0.0.0.0`，API 仍只监听本机并由 Vite 代理）：
+
+```bash
+scripts/devctl.sh lan
+```
+
+命令会启动或复用本机 API，重启前端并打印形如 `http://192.168.x.x:5173` 的访问地址；连不上时先允许 macOS 防火墙放行 node。
+
 ### 后端托管前端
 
 ```bash
