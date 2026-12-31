@@ -324,5 +324,6 @@ npm --prefix web run build
 
 ## 领域与迁移文档
 
+- [量化选股与大模型研究闭环](doc/design/模型研究闭环与优化记录.md) · [流程图](doc/diagrams/model-research-loop.svg) · [Mermaid 源文件](doc/diagrams/model-research-loop.mmd)
 - [CONTEXT.md](CONTEXT.md)：因子、信号、PIT、复权、版本血缘、成交时点、双引擎对照和事后追踪等项目术语。
 - [README-RESTORE.md](README-RESTORE.md)：既有迁移包的恢复流程、平台锁文件选择和注意事项。该文档包含特定日期的历史快照信息，当前环境与数据规模应以实际检查为准。

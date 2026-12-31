@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     social_lookback_days: int = 3
     # AI 研究（票 111）：总开关默认关闭，关闭时 /api/lab 全部 503
     research_ai_enabled: bool = False
+    research_model_enabled: bool = False
+    research_input_cny_per_million: float = Field(default=0, ge=0, allow_inf_nan=False)
+    research_output_cny_per_million: float = Field(default=0, ge=0, allow_inf_nan=False)
     # AI 研究试验 worker（票 109）：并发 1、单任务超时 1800 秒，超时即失败不留 running
     research_trial_concurrency: int = Field(default=1, ge=1, le=4)
     research_trial_timeout_seconds: int = Field(default=1800, ge=1)

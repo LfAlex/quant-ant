@@ -48,6 +48,7 @@ class ChatResult:
     completion_tokens: int | None = None
     tool_calls: tuple[ToolCall, ...] = ()
     finish_reason: str | None = None
+    cached_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +140,11 @@ class ChatClient:
             completion_tokens=_int_or_none(usage.get("completion_tokens")),
             tool_calls=_tool_calls(message.get("tool_calls")),
             finish_reason=choice.get("finish_reason"),
+            cached_tokens=_int_or_none(
+                usage.get("prompt_cache_hit_tokens")
+                or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+            )
+            or 0,
         )
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:

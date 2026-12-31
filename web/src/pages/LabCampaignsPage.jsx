@@ -11,6 +11,8 @@ import {
   latestPublishByCampaign,
 } from "../labShared.js";
 
+import { NewResearch } from "./LabIterations.jsx";
+
 const { Text } = Typography;
 
 export function BudgetBars({ budget, usage }) {
@@ -197,9 +199,12 @@ export default function LabCampaignsPage() {
       <Card
         title="研究项目"
         extra={(
-          <Button icon={<ReloadOutlined />} onClick={load} loading={state.loading}>
-            刷新
-          </Button>
+          <Space>
+            <NewResearch />
+            <Button icon={<ReloadOutlined />} onClick={load} loading={state.loading}>
+              刷新
+            </Button>
+          </Space>
         )}
       >
         <Table

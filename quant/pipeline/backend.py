@@ -57,7 +57,7 @@ from quant.reporting.decision import build_decision, save_decision, summarize_de
 from quant.strategy.config import StrategyConfig
 from quant.strategy.confirm import process_confirm_day
 from quant.strategy.engine import ConfigurableStrategy, Signal
-from quant.strategy.store import StoredStrategy, list_strategies, save_signals
+from quant.strategy.store import StoredStrategy, effective_strategies, list_strategies, save_signals
 
 _GROWTH_PREFIXES = ("300", "301", "688", "689")
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -172,7 +172,7 @@ class DefaultBackend:
                 if partial_reuse
                 else list(ctx.symbols)
             )
-            if partial_reuse and self.on_ingest_progress is not None:
+            if partial_reuse and reused is not None and self.on_ingest_progress is not None:
                 self.on_ingest_progress(
                     f"复用前置任务 #{reused['task_id']} 的成功单元，"
                     f"仅补拉 {len(symbols_to_sync)} 只失败标的"
@@ -352,7 +352,7 @@ class DefaultBackend:
     # ---- 4. 增量因子重算 ----
 
     def factors(self, ctx: PipelineContext) -> dict[str, Any]:
-        configs = self._active_configs()
+        configs = self._configs_for_day(ctx)
         strategy_names = {name for item in configs for name in item.config.factor_names}
         specs = list_factors(self.conn)
         registered = {spec.name for spec in specs}
@@ -506,7 +506,7 @@ class DefaultBackend:
                 f"缺少基准 {config.backtest.benchmark} 日线（data/snapshots/index_daily_*.parquet）"
             )
         execution_bars = to_hfq_bars(bars)
-        if universe_source == "index":
+        if universe_source == "index" and member_snap_date is not None:
             universe_label = f"{index_code} 成分（as-of {member_snap_date.isoformat()}）"
         elif universe_source == "explicit":
             universe_label = "指定股票列表"
@@ -576,7 +576,7 @@ class DefaultBackend:
     # ---- 5. 策略打分 ----
 
     def signals(self, ctx: PipelineContext) -> dict[str, Any]:
-        configs = self._active_configs()
+        configs = self._configs_for_day(ctx)
         if not configs:
             ctx.signals = {}
             return {"strategies": 0, "signals": 0}
@@ -690,7 +690,7 @@ class DefaultBackend:
     # ---- 8. 次日确认：回填昨日 + 生成今日条件 ----
 
     def confirm(self, ctx: PipelineContext) -> dict[str, Any]:
-        configs = [item for item in self._active_configs() if item.config.confirm]
+        configs = [item for item in self._configs_for_day(ctx) if item.config.confirm]
         if not configs:
             return {"skipped": True, "reason": "无启用次日确认规则的策略"}
         max_lookback = max(
@@ -923,7 +923,12 @@ class DefaultBackend:
             )
             return [row[0] for row in cur.fetchall()]
 
-    def _active_configs(self) -> list[StoredStrategy]:
+    def _configs_for_day(self, ctx: PipelineContext) -> list[StoredStrategy]:
+        if ctx.effective_configs is None:
+            ctx.effective_configs = self._active_configs(ctx.trade_date)
+        return ctx.effective_configs
+
+    def _active_configs(self, trade_date: date) -> list[StoredStrategy]:
         stored = list_strategies(self.conn, status="active")
         latest: dict[str, StoredStrategy] = {}
         for item in stored:
@@ -935,7 +940,7 @@ class DefaultBackend:
             for name, item in sorted(latest.items())
             if not self.settings.strategies or name in self.settings.strategies
         ]
-        return chosen
+        return effective_strategies(self.conn, chosen, trade_date)
 
     def _daily_index(self) -> dict[str, list[Path]]:
         """symbol → 年分区路径，避免逐票全量 glob（全市场回测的关键性能点）。"""
@@ -1067,7 +1072,7 @@ class DefaultBackend:
             }
 
         index = pd.DatetimeIndex([pd.Timestamp(day) for day in trade_dates])
-        columns = [str(symbol) for symbol in symbols]
+        columns = pd.Index([str(symbol) for symbol in symbols])
         counts = pd.DataFrame(0.0, index=index, columns=columns)
         mentions = pd.DataFrame(np.nan, index=index, columns=columns)
         keys = [datetime.combine(day, time(9, 30), tzinfo=_SHANGHAI) for day in trade_dates]
@@ -1160,6 +1165,14 @@ class DefaultBackend:
             return pd.DataFrame()
 
         boards = {info.symbol: info.board for info in self._trading_symbols(end)}
+        # A symbol delisted during this window still needs its historical board.
+        missing_boards = sorted(set(symbols) - boards.keys())
+        if missing_boards and self.conn is not None:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "SELECT symbol, board FROM stock WHERE symbol = ANY(%s)", (missing_boards,)
+                )
+                boards.update({str(symbol): str(board or "") for symbol, board in cur.fetchall()})
         frame = cast(
             pd.DataFrame,
             long[["date", "symbol", "close", "volume", "amount", "turnover_rate"]].copy(),
@@ -1217,7 +1230,7 @@ class DefaultBackend:
 
         financial = self._financial_meta(end)
         if not financial.empty:
-            frame = frame.merge(financial, on="symbol", how="left")
+            frame = merge_financial_history(frame, financial)
         else:
             frame["roe"] = np.nan
             frame["debt_ratio"] = np.nan
@@ -1317,8 +1330,13 @@ class DefaultBackend:
                 f"""
                 SELECT DISTINCT ON (avail_date, symbol)
                        avail_date, symbol, {sql_column}
-                FROM financial_report
-                WHERE avail_date <= %s AND symbol = ANY(%s)
+                FROM (
+                    SELECT *, max(report_period) OVER (
+                        PARTITION BY symbol ORDER BY avail_date
+                    ) AS latest_period
+                    FROM financial_report WHERE avail_date <= %s AND symbol = ANY(%s)
+                ) AS history
+                WHERE report_period = latest_period
                 ORDER BY avail_date, symbol, report_period DESC
                 """,
                 (end, list(symbols)),
@@ -1327,17 +1345,23 @@ class DefaultBackend:
         panel = _pivot_rows(rows, "avail_date", "symbol", column)
         if panel.empty:
             return panel
-        return cast(pd.DataFrame, panel.reindex(index).ffill())
+        # Keep disclosures before the first session and on non-trading days.
+        return cast(pd.DataFrame, panel.reindex(panel.index.union(index)).ffill().reindex(index))
 
     def _financial_meta(self, trade_date: date) -> pd.DataFrame:
         with self.conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT DISTINCT ON (symbol)
-                       symbol, roe, total_liab, total_assets
-                FROM financial_report
-                WHERE avail_date <= %s
-                ORDER BY symbol, report_period DESC, avail_date DESC
+                SELECT DISTINCT ON (symbol, avail_date)
+                       symbol, avail_date, roe, total_liab, total_assets
+                FROM (
+                    SELECT *, max(report_period) OVER (
+                        PARTITION BY symbol ORDER BY avail_date
+                    ) AS latest_period
+                    FROM financial_report WHERE avail_date <= %s
+                ) AS history
+                WHERE report_period = latest_period
+                ORDER BY symbol, avail_date, report_period DESC
                 """,
                 (trade_date,),
             )
@@ -1345,14 +1369,14 @@ class DefaultBackend:
         if not rows:
             return pd.DataFrame()
         frame = pd.DataFrame(
-            rows, columns=pd.Index(["symbol", "roe", "total_liab", "total_assets"])
+            rows, columns=pd.Index(["symbol", "avail_date", "roe", "total_liab", "total_assets"])
         )
         assets = cast(pd.Series, pd.to_numeric(frame["total_assets"], errors="coerce"))
         liab = cast(pd.Series, pd.to_numeric(frame["total_liab"], errors="coerce"))
         frame["debt_ratio"] = (liab / assets.replace(0, np.nan)).astype(float)
         frame["roe"] = pd.to_numeric(frame["roe"], errors="coerce")
         frame["symbol"] = frame["symbol"].astype(str)
-        return cast(pd.DataFrame, frame[["symbol", "roe", "debt_ratio"]])
+        return cast(pd.DataFrame, frame[["symbol", "avail_date", "roe", "debt_ratio"]])
 
     def _margin_panel(self, start: date, end: date) -> pd.DataFrame:
         with self.conn.cursor() as cur:
@@ -1591,6 +1615,20 @@ def _factor_data_hash(data: FactorData) -> str:
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
+def merge_financial_history(frame: pd.DataFrame, financial: pd.DataFrame) -> pd.DataFrame:
+    """Match each symbol to its last visible disclosure without changing the session order."""
+    left = frame.assign(_asof=pd.to_datetime(frame["date"]), _row=np.arange(len(frame)))
+    right = financial.assign(_asof=pd.to_datetime(financial["avail_date"]))
+    joined = pd.merge_asof(
+        left.sort_values("_asof"),
+        right.drop(columns="avail_date").sort_values("_asof"),
+        by="symbol",
+        on="_asof",
+        direction="backward",
+    )
+    return joined.sort_values("_row").drop(columns=["_row", "_asof"]).reset_index(drop=True)
+
+
 def to_hfq_bars(long: pd.DataFrame) -> pd.DataFrame:
     """把长表行情转为后复权 OHLC 口径（open/close 等列使用 hfq_*）。
 
@@ -1603,6 +1641,10 @@ def to_hfq_bars(long: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"行情缺少后复权列 {sorted(missing)}")
     bars = long.copy()
+    # The daily store uses lots. Backtest order quantities and impact use shares.
+    if "volume" in bars and long.attrs.get("volume_unit") != "shares":
+        bars["volume"] = cast(pd.Series, pd.to_numeric(bars["volume"], errors="coerce")) * 100
+        bars.attrs["volume_unit"] = "shares"
     if "raw_open" not in bars.columns:
         for column in ("open", "high", "low", "close"):
             if column in bars.columns:

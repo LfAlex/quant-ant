@@ -420,7 +420,7 @@ def test_pipeline_warns_and_reports_unregistered(tmp_path: Path):
     conn = _FakeRegistryConn()
     bootstrap_factors(conn, discover_factor_specs())
     backend = DefaultBackend(conn, tmp_path)
-    backend._active_configs = lambda: [  # type: ignore[method-assign]
+    backend._active_configs = lambda trade_date: [  # type: ignore[method-assign]
         SimpleNamespace(config=SimpleNamespace(factor_names=["momentum_20", "ghost_factor"]))
     ]
     close = _price_panel()

@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
+import pandas as pd
+
 from quant.account import Account
 from quant.fees import create_default_fee_calculator
 from quant.matcher import (
@@ -142,7 +144,7 @@ def test_limit_price_rounding():
 
 def test_limit_up_buy_deferred():
     """涨停买单顺延。"""
-    matcher = Matcher()
+    matcher = Matcher(deal_timing=DealTiming.CURRENT_BAR)
     matcher.register_market_rule(_make_market_rule("SH", "0.10"))
 
     order = _make_order(side=OrderSide.BUY, quantity=1000)
@@ -156,7 +158,7 @@ def test_limit_up_buy_deferred():
 
 def test_limit_down_sell_deferred():
     """跌停卖单顺延。"""
-    matcher = Matcher()
+    matcher = Matcher(deal_timing=DealTiming.CURRENT_BAR)
     matcher.register_market_rule(_make_market_rule("SH", "0.10"))
 
     order = _make_order(side=OrderSide.SELL, quantity=1000)
@@ -437,3 +439,57 @@ def test_full_trade_flow():
 
     assert sell_result.status == OrderStatus.FILLED
     assert account.positions["600000.SH"].quantity == 0
+
+
+def test_open_limits_ignore_close_and_respect_order_price():
+    matcher = Matcher()
+    matcher.register_market_rule(_make_market_rule())
+    for side, blocked, limit in [(OrderSide.BUY, "11", "9"), (OrderSide.SELL, "9", "11")]:
+        bar = _make_bar(open="10", close=blocked)
+        assert matcher.match(_make_order(side=side), bar).status == OrderStatus.FILLED
+        deferred = matcher.match(_make_order(side=side, price=limit), bar)
+        assert deferred.status == OrderStatus.DEFERRED
+        assert deferred.filled_quantity == 0 and deferred.deal_date is None
+        bar = _make_bar(open=blocked, close="10")
+        assert matcher.match(_make_order(side=side), bar).status == OrderStatus.DEFERRED
+
+
+def test_add_then_sell_old_position_and_carry_missing_mark():
+    account = Account("test", cash=Decimal(5000))
+    matcher = Matcher()
+    matcher.register_market_rule(_make_market_rule())
+    symbol = "600000.SH"
+    for day in (15, 16):
+        account.update_date(date(2024, 1, day))
+        bar = _make_bar(trade_date=account.current_date, open="10")
+        account.process_order(matcher.match(_make_order(quantity=100), bar))
+    sell = matcher.match(_make_order(side=OrderSide.SELL, quantity=100), bar)
+    account.process_order(sell)
+    assert account.positions[symbol].quantity == 100
+    assert not account.can_sell(sell)[0]
+    assert account.get_total_value({symbol: Decimal(11)}) == 5100
+    assert account.get_total_value({}) == 5100
+    assert account.get_portfolio_summary({})["positions"][symbol]["market_value"] == 1100
+
+
+def test_trigger_cannot_sell_at_lower_limit():
+    matcher = Matcher()
+    matcher.register_market_rule(_make_market_rule())
+    order = _make_order(side=OrderSide.SELL)
+    bar = _make_bar(open="9.5", low="9", close="9.2")
+    assert matcher.match(order, bar, fill_base=Decimal(9)).status == OrderStatus.DEFERRED
+
+
+def test_batch_matching_uses_prior_liquidity_and_order_date():
+    matcher = Matcher()
+    matcher.register_market_rule(_make_market_rule())
+    bars = pd.DataFrame(
+        [
+            vars(_make_bar(trade_date=date(2024, 1, day), open=price, volume=volume))
+            for day, price, volume in [(12, "10", 5000), (15, "10", 10000), (16, "10.5", 1)]
+        ]
+    )
+    result = matcher.match_orders([_make_order()], bars)[0]
+    assert result.deal_date == date(2024, 1, 16)
+    assert result.filled_quantity == 1000
+    assert result.filled_price == Decimal("10.5")

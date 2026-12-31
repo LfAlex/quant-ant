@@ -2,7 +2,7 @@
 
 阈值（详细设计 §5.6）：
 - OHLC 价格差异 > 0.5% → 进审核队列
-- 成交量差异 > 5% → 进审核队列
+- 成交量或成交额差异 > 5% → 进审核队列
 - 换手率数量级差 ≥ 30× → 进审核队列（两源分母本就不同，只看单位是否破，票 56）
 
 对账报告落盘：logs/cross_validation_report.jsonl
@@ -74,23 +74,30 @@ def cross_validate_symbol(
                     }
                 )
 
-        p_vol = int(row_p["volume"])
-        f_vol = int(row_f["volume"])
-        if p_vol or f_vol:
-            vol_diff = abs(p_vol - f_vol) / max(p_vol, f_vol)
-            if vol_diff > VOLUME_THRESHOLD:
+        for field in ("volume", "amount"):
+            left, right = row_p.get(field), row_f.get(field)
+            if pd.isna(left) or pd.isna(right):
+                continue
+            primary_value, fallback_value = float(left), float(right)
+            scale = max(abs(primary_value), abs(fallback_value))
+            if not scale:
+                continue
+            difference = abs(primary_value - fallback_value) / scale
+            if difference > VOLUME_THRESHOLD:
                 discrepancies.append(
                     {
                         "symbol": symbol,
                         "date": d.isoformat(),
-                        "field": "volume",
-                        "primary": p_vol,
-                        "fallback": f_vol,
-                        "diff_pct": round(vol_diff * 100, 3),
+                        "field": field,
+                        "primary": primary_value,
+                        "fallback": fallback_value,
+                        "diff_pct": round(difference * 100, 3),
                         "threshold": VOLUME_THRESHOLD * 100,
                     }
                 )
 
+        if pd.isna(row_p["turnover_rate"]) or pd.isna(row_f["turnover_rate"]):
+            continue
         p_turn = float(row_p["turnover_rate"])
         f_turn = float(row_f["turnover_rate"])
         if p_turn > 0 and f_turn > 0:

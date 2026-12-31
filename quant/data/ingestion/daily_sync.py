@@ -21,6 +21,8 @@ import pandas as pd
 
 from quant.core.logger import logger
 from quant.data.ingestion.orchestrator import NoDailyDataError, SourceOrchestrator
+from quant.data.ingestion.worker import poll_result
+from quant.data.ingestion.worker import stop_worker as _stop_exact_worker
 from quant.data.store import read_daily, read_daily_range, store_daily
 
 OVERLAP_DAYS = 7
@@ -240,10 +242,10 @@ def _suspend_records(day: date) -> list[tuple[str, date, date | None]]:
             code = str(row.get("股票代码", "")).split(".")[0].strip()
             if not code or code.lower() == "nan":
                 continue
-            start = pd.to_datetime(row.get("停牌时间"), errors="coerce")
+            start = pd.to_datetime(str(row.get("停牌时间", "")), errors="coerce")
             if pd.isna(start):
                 continue
-            end = pd.to_datetime(row.get("复牌时间"), errors="coerce")
+            end = pd.to_datetime(str(row.get("复牌时间", "")), errors="coerce")
             records.append((code.zfill(6), start.date(), None if pd.isna(end) else end.date()))
     _suspend_feed_cache[day] = records
     return records
@@ -270,6 +272,13 @@ def _suspended_by_announcement(symbol: str, missing: set[date]) -> bool:
     return matched == missing
 
 
+def _numeric_value(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float("nan")
+
+
 def _halted_without_bar(data_dir: Path, symbol: str, missing: set[date]) -> bool:
     """缺失日是否属于停牌无成交的交易日。
 
@@ -292,9 +301,7 @@ def _halted_without_bar(data_dir: Path, symbol: str, missing: set[date]) -> bool
     tail_only = all(day > last_day.date() for day in missing)
     status: float | None = None
     if "tradestatus" in existing.columns:
-        parsed = pd.to_numeric(
-            pd.Series([latest["tradestatus"]], dtype=object), errors="coerce"
-        ).iloc[0]
+        parsed = _numeric_value(latest["tradestatus"])
         status = None if pd.isna(parsed) else int(parsed)
     if tail_only and status == 0:
         return True
@@ -349,7 +356,7 @@ def _fill_head_metrics_from_local(frame: pd.DataFrame, data_dir: Path, symbol: s
         return frame
     frame = frame.sort_values("date").reset_index(drop=True)
     first = frame.iloc[0]
-    current_change = pd.to_numeric(pd.Series([first.get("change")]), errors="coerce").iloc[0]
+    current_change = _numeric_value(first.get("change"))
     if pd.notna(current_change) and current_change != 0:
         return frame
     try:
@@ -362,10 +369,10 @@ def _fill_head_metrics_from_local(frame: pd.DataFrame, data_dir: Path, symbol: s
     prior = existing.loc[days < first["date"]].sort_values("date")
     if prior.empty:
         return frame
-    prev_close = pd.to_numeric(pd.Series([prior.iloc[-1]["close"]]), errors="coerce").iloc[0]
+    prev_close = _numeric_value(prior.iloc[-1]["close"])
     if pd.isna(prev_close) or prev_close <= 0:
         return frame
-    close = pd.to_numeric(pd.Series([first.get("close")]), errors="coerce").iloc[0]
+    close = _numeric_value(first.get("close"))
     if pd.isna(close):
         return frame
     frame.loc[0, "change"] = round(float(close) - prev_close, 2)
@@ -622,22 +629,6 @@ def _start_exact_worker(
     return _ExactWorker(process=process, connection=parent_connection)
 
 
-def _stop_exact_worker(worker: _ExactWorker, *, graceful: bool = False) -> None:
-    if graceful and worker.process.is_alive():
-        try:
-            worker.connection.send(None)
-            worker.process.join(timeout=2)
-        except (BrokenPipeError, EOFError, OSError, ValueError):
-            pass
-    if worker.process.is_alive():
-        worker.process.terminate()
-        worker.process.join(timeout=1)
-    if worker.process.is_alive():
-        worker.process.kill()
-        worker.process.join(timeout=1)
-    worker.connection.close()
-
-
 def _finish_exact_job(
     data_dir: Path,
     job: _ExactJob,
@@ -765,43 +756,16 @@ def iter_symbols_exact_parallel(
                 continue
             progressed = False
             for symbol, job in list(active.items()):
-                outcome = "ok"
-                written = 0
-                error = None
-                finished = False
-                broken = False
-                if job.connection.poll():
-                    try:
-                        outcome, written, error = job.connection.recv()
-                        broken = not job.process.is_alive()
-                    except (EOFError, OSError, ValueError) as exc:
-                        outcome = "error"
-                        broken = True
-                        if isinstance(exc, EOFError) and not job.process.is_alive():
-                            error = (
-                                f"RuntimeError: 抓取进程异常退出（exitcode={job.process.exitcode}）"
-                            )
-                        else:
-                            error = f"{type(exc).__name__}: {exc}"
-                    finished = True
-                elif not job.process.is_alive():
-                    broken = True
-                    if job.connection.poll(0.05):
-                        try:
-                            outcome, written, error = job.connection.recv()
-                        except (EOFError, OSError, ValueError) as exc:
-                            outcome, error = "error", f"{type(exc).__name__}: {exc}"
-                    else:
-                        outcome = "error"
-                        error = f"RuntimeError: 抓取进程异常退出（exitcode={job.process.exitcode}）"
-                    finished = True
-                elif time.monotonic() >= job.deadline:
-                    outcome = "error"
+                result = poll_result(job, "抓取")
+                if result is None:
+                    if time.monotonic() < job.deadline:
+                        continue
                     error = f"TimeoutError: 单票抓取超过 {symbol_timeout_seconds} 秒"
-                    finished = True
-                    broken = True
-                if not finished:
-                    continue
+                    outcome, written, broken = "error", 0, True
+                else:
+                    outcome, written, error, broken = result
+                    if written is None:
+                        written = 0
                 if broken:
                     worker = worker_pool[job.slot]
                     if worker is not None:

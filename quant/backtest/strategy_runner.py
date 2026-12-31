@@ -21,19 +21,20 @@ import numpy as np
 import pandas as pd
 
 from quant.account import Account, CorporateActionError
+from quant.backtest.execution import ChinaMarketMatcher
+from quant.backtest.exit_rules import macd_histogram, satisfied_modes, stop_fill_price
 from quant.backtest.market_rules import (
     RuleBook,
     default_rule_book,
-    market_of,
 )
 from quant.backtest.performance import PerformanceCalculator, PerformanceMetrics
+from quant.backtest.portfolio import affordable_shares, target_shares
+from quant.backtest.valuation import mark_close
 from quant.data.adjust import CorporateEvent
 from quant.fees import FeeCalculator
 from quant.matcher import (
     BarData,
     DealTiming,
-    MarketRule,
-    Matcher,
     Order,
     OrderSide,
     OrderStatus,
@@ -150,24 +151,6 @@ def _event_counts(events: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
-def _ema(values: list[float], span: int) -> list[float]:
-    multiplier = 2 / (span + 1)
-    result: list[float] = []
-    current = values[0]
-    for value in values:
-        current = value * multiplier + current * (1 - multiplier)
-        result.append(current)
-    return result
-
-
-def _macd_histogram(closes: list[float]) -> list[float]:
-    fast = _ema(closes, 12)
-    slow = _ema(closes, 26)
-    macd = [f - s for f, s in zip(fast, slow, strict=False)]
-    signal = _ema(macd, 9)
-    return [m - s for m, s in zip(macd, signal, strict=False)]
-
-
 @dataclass(frozen=True)
 class StrategyRunSettings:
     """单次回测参数。"""
@@ -235,69 +218,13 @@ class StrategyRunSettings:
         return cls(**params)
 
 
-class ChinaMarketMatcher(Matcher):
-    """按制度参数时间表解析板块涨跌停、参与率与冲击成本。"""
-
-    def __init__(
-        self,
-        *,
-        deal_timing: DealTiming,
-        participation_rate_cap: Decimal,
-        rule_book: RuleBook,
-        fee_multiplier: float,
-        slippage: float,
-        impact_coef: float | None = None,
-        max_impact: float | None = None,
-    ) -> None:
-        super().__init__(deal_timing=deal_timing, participation_rate_cap=participation_rate_cap)
-        self.rule_book = rule_book
-        self.fee_multiplier = fee_multiplier
-        self.slippage = slippage
-        self.impact_coef = impact_coef
-        self.max_impact = max_impact
-
-    def get_market_rule(self, symbol: str, trade_date: date | None = None) -> MarketRule:
-        if trade_date is None:
-            raise ValueError("按制度时间表撮合必须提供交易日期")
-        return self.rule_book.resolve_symbol(symbol, trade_date).to_market_rule(
-            market=market_of(symbol),
-            fee_multiplier=self.fee_multiplier,
-        )
-
-    def calculate_fill_quantity(self, order: Order, bar: BarData) -> int:
-        rule = self.rule_book.resolve_symbol(order.symbol, bar.trade_date)
-        max_fill = int(bar.volume * rule.participation_cap)
-        remaining = order.quantity - order.filled_quantity
-        return min(remaining, max_fill)
-
-    def calculate_fill_price(
-        self,
-        order: Order,
-        bar: BarData,
-        fill_base: Decimal | None = None,
-    ) -> Decimal:
-        base = super().calculate_fill_price(order, bar, fill_base)
-        rule = self.rule_book.resolve_symbol(order.symbol, bar.trade_date)
-        participation = order.quantity / max(bar.volume, 1)
-        impact_coef = self.impact_coef if self.impact_coef is not None else float(rule.impact_coef)
-        max_impact = self.max_impact if self.max_impact is not None else float(rule.max_impact)
-        impact = min(
-            self.slippage + impact_coef * participation,
-            max_impact,
-        )
-        multiplier = (
-            Decimal(str(1.0 + impact))
-            if order.side == OrderSide.BUY
-            else Decimal(str(1.0 - impact))
-        )
-        return (base * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
 def prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
     """标准化 bar：日期归一、补齐 high/low/pre_close、识别停牌。"""
     if bars is None or bars.empty:
         raise ValueError("bars 为空")
     df = bars.copy()
+    # The runner already saved the events. Pandas deep-copies attrs on every row access.
+    df.attrs.pop("corporate_events", None)
     if "trade_date" not in df.columns:
         if "date" in df.columns:
             df = df.rename(columns={"date": "trade_date"})
@@ -319,10 +246,11 @@ def prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
         df["low"] = df[["open", "close"]].min(axis=1)
     else:
         df["low"] = pd.to_numeric(df["low"], errors="coerce")
+    df = df.sort_values(["trade_date", "symbol"]).reset_index(drop=True)
     if "pre_close" not in df.columns:
         df["pre_close"] = df.groupby("symbol", sort=False)["close"].shift(1)
     df["pre_close"] = pd.to_numeric(df["pre_close"], errors="coerce")
-    df["pre_close"] = df["pre_close"].fillna(df["close"])
+    df["pre_close"] = df["pre_close"].fillna(df["open"])
 
     if "is_suspended" in df.columns:
         suspended = cast(pd.Series, df["is_suspended"]).fillna(False).astype(bool)
@@ -340,7 +268,6 @@ def prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
         df["last_price"] = np.nan
     df["last_price"] = pd.to_numeric(df["last_price"], errors="coerce")
 
-    df = df.sort_values(["trade_date", "symbol"]).reset_index(drop=True)
     return cast(
         pd.DataFrame,
         df.drop_duplicates(subset=["trade_date", "symbol"], keep="last"),
@@ -368,7 +295,7 @@ def _prepare_execution_frame(
     for column in _RAW_PRICE_COLUMNS:
         frame[column] = pd.to_numeric(frame[f"raw_{column}"], errors="coerce")
     frame["pre_close"] = frame.groupby("symbol", sort=False)["close"].shift(1)
-    frame["pre_close"] = frame["pre_close"].fillna(frame["close"])
+    frame["pre_close"] = frame["pre_close"].fillna(frame["open"])
     _adjust_ex_rights_preclose(frame, events)
     return frame, events, True
 
@@ -379,11 +306,13 @@ def _adjust_ex_rights_preclose(frame: pd.DataFrame, events: list[CorporateEvent]
         return
     by_key: dict[tuple[str, pd.Timestamp], list[CorporateEvent]] = {}
     for event in events:
-        by_key.setdefault((event.symbol, pd.Timestamp(event.ex_date)), []).append(event)
+        by_key.setdefault(
+            (event.symbol, cast(pd.Timestamp, pd.Timestamp(event.ex_date))), []
+        ).append(event)
     keyed = frame.set_index(["symbol", "trade_date"]).index
     matched = keyed.isin(list(by_key))
     for index, row in frame.loc[matched].iterrows():
-        events = by_key[(str(row["symbol"]), pd.Timestamp(row["trade_date"]))]
+        events = by_key[(str(row["symbol"]), cast(pd.Timestamp, pd.Timestamp(row["trade_date"])))]
         cash = sum(
             (float(event.cash_per_share) for event in events if event.event_type == "cash_div"),
             0.0,
@@ -575,9 +504,9 @@ class _Runner:
         )
         if self.frame.empty:
             raise ValueError("区间内无 bar 数据")
-        self.trading_days: pd.DatetimeIndex = _normalize_index(
+        self.trading_days: list[pd.Timestamp] = _normalize_index(
             sorted(self.frame["trade_date"].unique())
-        )
+        ).tolist()
         self.hfq_close_tbl = self._pivot("_hfq_close")
         self.open_tbl = self._pivot("open")
         self.close_tbl = self._pivot("close")
@@ -657,9 +586,7 @@ class _Runner:
     def _pivot(self, column: str) -> pd.DataFrame:
         return cast(
             pd.DataFrame,
-            self.frame.pivot_table(
-                index="trade_date", columns="symbol", values=column, aggfunc="last"
-            ),
+            self.frame.pivot(index="trade_date", columns="symbol", values=column),
         )
 
     @staticmethod
@@ -733,7 +660,7 @@ class _Runner:
             previous = {signal.symbol: signal.weight for signal in signals}
             self.n_signals += len(signals)
             self.n_signal_days += 1
-            signal_ts = pd.Timestamp(signal_day)
+            signal_ts = cast(pd.Timestamp, pd.Timestamp(signal_day))
             if signal_ts not in positions:
                 continue
             if self.settings.deal == "current_bar":
@@ -742,8 +669,8 @@ class _Runner:
                 idx = positions[signal_ts] + 1
                 if idx >= len(self.trading_days):
                     continue
-                fill_ts = cast(pd.Timestamp, self.trading_days[idx])
-            schedule.setdefault(cast(pd.Timestamp, fill_ts), []).extend(signals)
+                fill_ts = self.trading_days[idx]
+            schedule.setdefault(fill_ts, []).extend(signals)
         return schedule
 
     # ---- 执行 ----
@@ -794,6 +721,14 @@ class _Runner:
             quantity=int(quantity),
             order_date=ts.date(),
         )
+        if self.matcher.deal_timing == DealTiming.T1_OPEN:
+            # Opening liquidity proxy: only completed sessions are observable.
+            index = self._day_positions[ts]
+            previous = self.trading_days[index - 1] if index else None
+            volume = (
+                self._lookup(self.volume_tbl, previous, symbol) if previous is not None else None
+            )
+            bar = replace(bar, volume=int(volume or 0))
         filled = self.matcher.match(order, bar, fill_base=fill_base)
         if filled.filled_quantity <= 0:
             if filled.status == OrderStatus.DEFERRED:
@@ -873,11 +808,12 @@ class _Runner:
             self._high_since_entry.pop(symbol, None)
         return int(filled.filled_quantity)
 
-    def _rebalance(self, ts: pd.Timestamp, signals: list[Signal]) -> None:
-        targets = {signal.symbol: float(signal.weight) for signal in signals}
+    def _rebalance_value(
+        self, ts: pd.Timestamp, symbols: set[str]
+    ) -> tuple[dict[str, float], float]:
         price_table = self.close_tbl if self.settings.deal == "current_bar" else self.open_tbl
         reference: dict[str, float] = {}
-        for symbol in set(targets) | set(self.account.positions):
+        for symbol in symbols | set(self.account.positions):
             price = self._lookup(price_table, ts, symbol)
             if price is None:
                 price = self.last_close.get(symbol)
@@ -886,14 +822,17 @@ class _Runner:
 
         prices_for_value = {symbol: _dec(price) for symbol, price in reference.items()}
         total_value = float(self.account.get_total_value(prices_for_value))
+        return reference, total_value
+
+    def _rebalance(self, ts: pd.Timestamp, signals: list[Signal]) -> None:
+        targets = {signal.symbol: float(signal.weight) for signal in signals}
+        reference, total_value = self._rebalance_value(ts, set(targets))
         desired: dict[str, int] = {}
         for symbol, weight in targets.items():
             price = reference.get(symbol)
             if price is None:
                 continue
-            desired[symbol] = (
-                int(weight * total_value / price / self.settings.lot_size) * self.settings.lot_size
-            )
+            desired[symbol] = target_shares(weight, total_value, price, self.settings.lot_size)
 
         for symbol, position in list(self.account.positions.items()):
             if position.quantity <= 0:
@@ -918,8 +857,7 @@ class _Runner:
                 continue
             worst_rate = self._worst_buy_rate(symbol, ts.date())
             cash = float(self.account.cash)
-            affordable = int(cash / (price * (1 + worst_rate)) / self.settings.lot_size)
-            affordable *= self.settings.lot_size
+            affordable = affordable_shares(cash, price, worst_rate, self.settings.lot_size)
             self._place(ts, symbol, OrderSide.BUY, min(delta, affordable), reason="rebalance")
 
         self.n_rebalances += 1
@@ -950,10 +888,6 @@ class _Runner:
                     "detail": detail,
                 }
             )
-
-    def _exit_fill_price(self, bar: BarData, trigger: Decimal) -> Decimal:
-        """触发价成交；跳空越过触发价时按开盘价成交（更不利方向）。"""
-        return min(bar.open, trigger)
 
     def _atr(self, symbol: str, end_index: int, window: int) -> float | None:
         """[end_index-window, end_index) 区间真实波幅均值；数据不足返回 None。"""
@@ -1242,7 +1176,7 @@ class _Runner:
             if close is None:
                 return False
             closes.append(close)
-        hist = _macd_histogram(closes)
+        hist = macd_histogram(closes)
         prev_closes = closes[-lookback - 1 : -1]
         prev_hist = hist[-lookback - 1 : -1]
         if not prev_closes or not prev_hist:
@@ -1317,22 +1251,6 @@ class _Runner:
                 high = max(high, value)
         return high >= entry + distance
 
-    def _multi_satisfied_modes(
-        self, conditions: list[Any], triggered_keys: set[str]
-    ) -> tuple[bool, set[str]]:
-        """按条件连接符求值：or 开启新组，组内 and；任一组成立即该组条件生效。"""
-        groups: list[list[str]] = []
-        for condition in conditions:
-            if not groups or condition.join == "or":
-                groups.append([condition.mode])
-            else:
-                groups[-1].append(condition.mode)
-        active: set[str] = set()
-        for group in groups:
-            if set(group).issubset(triggered_keys):
-                active.update(group)
-        return bool(active), active
-
     def _multi_exit_triggers(
         self,
         ts: pd.Timestamp,
@@ -1354,7 +1272,7 @@ class _Runner:
             if mode in _PRICE_STOP_MODES:
                 level = levels.get(mode)
                 if level is not None and bar.low <= level:
-                    triggers.append((2, "stop_loss", self._exit_fill_price(bar, level), mode))
+                    triggers.append((2, "stop_loss", stop_fill_price(bar, level), mode))
             elif mode in _CONFIRMED_STOP_MODES:
                 broken = (
                     self._ma_break_broken(ts, symbol)
@@ -1386,9 +1304,7 @@ class _Runner:
                 and stop_price > anchor
                 and bar.low <= stop_price
             ):
-                triggers.append(
-                    (3, "trailing_stop", self._exit_fill_price(bar, stop_price), "trailing")
-                )
+                triggers.append((3, "trailing_stop", stop_fill_price(bar, stop_price), "trailing"))
         return triggers
 
     def _time_stop_trigger(
@@ -1426,10 +1342,8 @@ class _Runner:
         time_trigger = self._time_stop_trigger(symbol, day_index, close_fill)
 
         # 止损、止盈各自按条目连接符求值；两组任一成立即退出，时间止损独立。
-        stop_ok, stop_active = self._multi_satisfied_modes(stop_conditions, triggered_keys)
-        take_profit_ok, take_profit_active = self._multi_satisfied_modes(
-            take_profit_conditions, triggered_keys
-        )
+        stop_ok, stop_active = satisfied_modes(stop_conditions, triggered_keys)
+        take_profit_ok, take_profit_active = satisfied_modes(take_profit_conditions, triggered_keys)
         if not (stop_ok or take_profit_ok or time_trigger is not None):
             return None
         active_keys = stop_active | take_profit_active
@@ -1718,7 +1632,7 @@ class _Runner:
                 stop_trigger = (
                     _EXIT_LAYERS[stop_reason],
                     stop_reason,
-                    self._exit_fill_price(bar, stop_price),
+                    stop_fill_price(bar, stop_price),
                 )
                 if committee:
                     triggers.append(stop_trigger)
@@ -1768,17 +1682,8 @@ class _Runner:
     def _rebalance_hold(self, ts: pd.Timestamp, signals: list[Signal]) -> None:
         """持有型调仓：只补新入选，掉出 TopN 的持仓继续持有等退出规则。"""
         targets = {signal.symbol: float(signal.weight) for signal in signals}
-        price_table = self.close_tbl if self.settings.deal == "current_bar" else self.open_tbl
-        reference: dict[str, float] = {}
-        for symbol in targets:
-            price = self._lookup(price_table, ts, symbol)
-            if price is None:
-                price = self.last_close.get(symbol)
-            if price is not None and price > 0:
-                reference[symbol] = price
-
+        reference, total_value = self._rebalance_value(ts, set(targets))
         day_index = self._day_positions[ts]
-        total_value = self._mark(ts)
         held = [
             symbol for symbol, position in self.account.positions.items() if position.quantity > 0
         ]
@@ -1805,14 +1710,10 @@ class _Runner:
                         f"ATR% {atr / price:.4f} > {self.exit_rules.d_max:.4f}",
                     )
                     continue
-            target_qty = (
-                int(targets[symbol] * total_value / price / self.settings.lot_size)
-                * self.settings.lot_size
-            )
+            target_qty = target_shares(targets[symbol], total_value, price, self.settings.lot_size)
             worst_rate = self._worst_buy_rate(symbol, ts.date())
             cash = float(self.account.cash)
-            affordable = int(cash / (price * (1 + worst_rate)) / self.settings.lot_size)
-            affordable *= self.settings.lot_size
+            affordable = affordable_shares(cash, price, worst_rate, self.settings.lot_size)
             filled = self._place(
                 ts,
                 symbol,
@@ -1826,27 +1727,13 @@ class _Runner:
         self.n_rebalances += 1
 
     def _mark(self, ts: pd.Timestamp) -> float:
-        prices: dict[str, Decimal] = {}
-        for symbol, position in self.account.positions.items():
-            if position.quantity <= 0:
-                continue
-            close = self._lookup(self.close_tbl, ts, symbol)
-            if close is not None and close > 0:
-                self.last_close[symbol] = close
-            price = self.last_close.get(symbol)
-            if price is not None and price > 0:
-                prices[symbol] = _dec(price)
-                # 回撤按持仓价格峰值计算（不按市值，避免加减仓数量变化造成的假回撤）；
-                # 峰值以成本价为底，买入后一路下跌也能看出相对成本的最深浮亏。
-                cost_price = float(position.avg_cost)
-                peak = max(self._symbol_peaks.get(symbol, cost_price), cost_price, price)
-                self._symbol_peaks[symbol] = peak
-                if peak > 0:
-                    drawdown = price / peak - 1
-                    self._symbol_drawdown[symbol] = min(
-                        self._symbol_drawdown.get(symbol, 0.0), drawdown
-                    )
-        return float(self.account.get_total_value(prices))
+        return mark_close(
+            self.account,
+            self.close_tbl.loc[ts],
+            self.last_close,
+            self._symbol_peaks,
+            self._symbol_drawdown,
+        )
 
     def _symbol_stats(self) -> list[dict[str, Any]]:
         by_symbol: dict[str, list[dict[str, Any]]] = {}

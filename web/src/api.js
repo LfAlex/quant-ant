@@ -178,6 +178,8 @@ export const walkForwardStart = (strategyId) =>
   api.post(`/api/strategies/${strategyId}/walk-forward`);
 
 // AI 研究（票 114）：研究项目、候选、报告、诊断与产物
+export const labCreate = (body) => api.post("/api/lab/campaigns", body);
+export const labIterations = (id) => api.get(`/api/lab/campaigns/${id}/iterations`);
 export const labCampaigns = (params) => api.get("/api/lab/campaigns", params);
 export const labCampaign = (campaignId) => api.get(`/api/lab/campaigns/${campaignId}`);
 export const labCampaignStart = (campaignId) =>

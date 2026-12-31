@@ -28,8 +28,10 @@ from quant.factor.values import (
     start_backfill,
 )
 from quant.research_ai.actions import ActionName, validate_payload
+from quant.research_ai.agent import provider, validate_protocol
 from quant.research_ai.compiler import CompiledAction, compile_action
 from quant.research_ai.errors import ActionError
+from quant.research_ai.evidence import next_day, rows
 from quant.research_ai.orchestrator import (
     CONTROL_ACTIONS,
     TRIAL_TRANSITIONS,
@@ -60,6 +62,7 @@ from quant.research_ai.publish import (
 )
 from quant.research_ai.resolver import ResolverError
 from quant.research_ai.snapshot import SnapshotError, create_snapshot
+from quant.research_ai.worker import enqueue_research_trials
 from quant.strategy.config import StrategyConfig, StrategyConfigError, known_factor_names
 from quant.strategy.origin import strategy_origin_payload
 from quant.strategy.store import get_strategy, get_strategy_by_name
@@ -353,6 +356,11 @@ def create_lab_campaign(
     user = _user(request)
     owner = _owner(user)
     strategy_id, version, config_hash = _resolve_baseline(conn, payload, owner)
+    if payload.protocol.get("agent") is True:
+        try:
+            validate_protocol(payload.protocol)
+        except ValueError as exc:
+            raise _error("INVALID_VALUE", str(exc)) from exc
     campaign_id = _exec(
         create_campaign,
         conn,
@@ -430,6 +438,51 @@ def get_lab_campaign(
     return _campaign_payload(conn, _load_campaign(conn, campaign_id, _user(request)))
 
 
+@router.get("/campaigns/{campaign_id}/iterations")
+def iterations(
+    campaign_id: int, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict[str, Any]:
+    campaign = _load_campaign(conn, campaign_id, _user(request))
+    turns = rows(
+        conn,
+        """SELECT u.round_no,u.model,u.tokens_in,u.tokens_out,u.tokens_cached,
+        u.cost_cny,u.price_version,u.latency_ms,
+        a.trial_id,a.action_type,a.request->'payload' AS proposal,
+        a.request->>'reason' AS reason,t.status,t.task_id,t.error_code,
+        m.metrics->'comparison' AS comparison,m.metrics->'promotion' AS promotion,
+        m.metrics->'attribution' AS attribution,m.metrics->'factor_review' AS factor_review
+        FROM model_usage u LEFT JOIN research_action a
+        ON a.idempotency_key=concat('model:',u.campaign_id,':',u.round_no)
+        AND a.campaign_id=u.campaign_id
+        LEFT JOIN research_trial t ON t.trial_id=a.trial_id
+        LEFT JOIN research_metric m ON m.trial_id=t.trial_id AND m.window_name='research'
+        WHERE u.campaign_id=%s ORDER BY u.round_no DESC LIMIT 50""",
+        (campaign_id,),
+    )
+    notes = rows(
+        conn,
+        "SELECT claim,evidence,created_at FROM research_memory WHERE campaign_id=%s "
+        "AND status='active' ORDER BY memory_id DESC LIMIT 50",
+        (campaign_id,),
+    )
+    sid = campaign["base_strategy_id"]
+    published = rows(
+        conn,
+        """SELECT strategy_id FROM strategy_config WHERE ai_campaign_id=%s
+           AND status='active' ORDER BY version DESC LIMIT 1""",
+        (campaign_id,),
+    )
+    if published:
+        sid = published[0]["strategy_id"]
+    return {
+        "campaign_status": campaign["status"],
+        "turns": turns,
+        "notes": notes,
+        "strategy_id": sid,
+        "next_day": next_day(conn, sid, date.today()),
+    }
+
+
 def _transition(campaign_id: int, to_status: str, conn: Connection) -> None:
     _exec(transition_campaign, conn, campaign_id, to_status)
 
@@ -455,6 +508,24 @@ def start_lab_campaign(
 ) -> dict[str, Any]:
     user = _user(request)
     campaign = _load_campaign(conn, campaign_id, user)
+    if campaign["protocol"].get("agent") is True:
+        try:
+            validate_protocol(campaign["protocol"])
+            client = provider()
+        except ValueError as exc:
+            raise _error("INVALID_VALUE", str(exc)) from exc
+        snapshot = _snapshot_for_action(conn, campaign, None, user)
+        if snapshot["config"].get("exit_rules") is None:
+            raise _error("REQUIRED_FIELD_MISSING", "基线策略需先配置退出规则 exit_rules")
+        if (
+            snapshot["strategy_id"] != campaign["base_strategy_id"]
+            or snapshot["config_hash"] != campaign["base_config_hash"]
+        ):
+            raise _error("BASELINE_CHANGED", "项目基线版本已变化，请重新建项目")
+        conn.execute(
+            "UPDATE research_campaign SET model=%s WHERE campaign_id=%s",
+            (client.model, campaign_id),
+        )
     if campaign["status"] != "running":
         _transition(campaign_id, "running", conn)
     _open_generation_if_needed(conn, campaign_id)
@@ -639,6 +710,8 @@ def submit_lab_action(
         validate_payload(body.action, body.payload)
     except ValidationError as exc:
         raise _error("INVALID_VALUE", "动作载荷不合法", exc.errors()) from exc
+    if body.idempotency_key and body.idempotency_key.startswith("model:"):
+        raise _error("INVALID_VALUE", "model: 是模型调度专用前缀")
     key = body.idempotency_key or (
         f"api:{campaign_id}:{generation_id}:{spec_hash(body.action, body.payload)}"
     )
@@ -709,6 +782,14 @@ def submit_lab_action(
         ),
         enabled=True,
     )
+    if result.status == "created" and result.trial_id is not None:
+        enqueue_research_trials(
+            TaskService(),
+            conn,
+            campaign_id=campaign_id,
+            generation_id=generation_id,
+            trial_ids=[result.trial_id],
+        )
     return _submit_result_payload(result, compiled)
 
 
@@ -989,7 +1070,7 @@ def get_lab_campaign_report(
         try:
             ranking = rank_candidates(
                 metrics_by_trial,
-                n_trial=len(metrics_by_trial),
+                n_trial=len(trials),
                 n_eff=float(chosen["n_eff"]) if chosen["n_eff"] is not None else None,
             )
         except OrchestratorError as exc:

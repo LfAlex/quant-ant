@@ -125,7 +125,7 @@ def test_factors_signals_and_confirm_share_identical_price_window(
     )
     item = SimpleNamespace(strategy_id=1, name="alpha", version=1, config=config)
     backend = DefaultBackend(MagicMock(), tmp_path, PipelineSettings(factor_lookback_days=270))
-    monkeypatch.setattr(backend, "_active_configs", lambda: [item])
+    monkeypatch.setattr(backend, "_active_configs", lambda trade_date: [item])
     long = _long(SYMBOLS)
     reads: list[tuple[date, date]] = []
 

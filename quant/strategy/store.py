@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 
@@ -44,7 +44,9 @@ class StoredStrategy:
     ai_trial_id: int | None = None
 
 
-def _owner_condition(owner: Any, *, conjunction: str = "WHERE") -> tuple[str, tuple[Any, ...]]:
+def _owner_condition(
+    owner: Any, *, conjunction: LiteralString = "WHERE"
+) -> tuple[LiteralString, tuple[Any, ...]]:
     if owner is ANY_OWNER:
         return "", ()
     return (
@@ -234,6 +236,53 @@ def list_strategies(
             )
         rows = cur.fetchall()
     return [_row_to_stored(row) for row in rows]
+
+
+def active_strategy(conn: Connection, name: str, owner: int | None) -> StoredStrategy | None:
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {_COLUMNS} FROM strategy_config WHERE name = %s "
+            "AND owner_id IS NOT DISTINCT FROM %s AND status = 'active' "
+            "ORDER BY version DESC LIMIT 1",
+            (name, owner),
+        )
+        row = cur.fetchone()
+    return _row_to_stored(row) if row else None
+
+
+def effective_strategies(
+    conn: Connection, active: list[StoredStrategy], as_of: date
+) -> list[StoredStrategy]:
+    """沿尚未生效的发布或回滚记录回溯，遇到手工版本即停止。"""
+    names = [item.name for item in active if item.version > 1]
+    if not names:
+        return active
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT sc.name, sc.owner_id, pr.to_version, pr.from_version
+            FROM publish_record pr JOIN strategy_config sc USING (strategy_id)
+            WHERE sc.name = ANY(%s) AND pr.status = 'published'
+              AND pr.effective_from > %s AND pr.from_version IS NOT NULL
+            """,
+            (names, as_of),
+        )
+        pending = {(name, owner, version): previous for name, owner, version, previous in cur}
+    result = []
+    for item in active:
+        version = item.version
+        while (previous := pending.get((item.name, item.owner_id, version))) is not None:
+            if previous >= version:
+                raise ValueError(f"策略 {item.name} v{version} 发布版本链异常")
+            version = previous
+        if version == item.version:
+            result.append(item)
+            continue
+        stored = get_strategy_by_name(conn, item.name, version, owner=item.owner_id)
+        if stored is None:
+            raise ValueError(f"找不到生效策略 {item.name} v{version}")
+        result.append(stored)
+    return result
 
 
 def clone_strategy(

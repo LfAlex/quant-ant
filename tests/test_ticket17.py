@@ -494,3 +494,38 @@ def test_full_backtest_workflow():
     json_str = result.to_json()
     data = json.loads(json_str)
     assert "metrics" in data or "nav_curve" in data
+
+
+def test_next_open_is_causal_and_runs_are_isolated():
+    symbol = "600000.SH"
+    matcher = Matcher()
+    matcher.register_market_rule(_make_market_rule())
+    fees = FeeCalculator()
+    fees.register_market_rule(_make_market_rule())
+    engine = BacktestEngine(SimpleStrategy([symbol]), matcher=matcher, fee_calculator=fees)
+    days = pd.bdate_range("2024-01-05", periods=3)
+    bars = pd.DataFrame(
+        dict(
+            trade_date=days,
+            symbol=symbol,
+            open=[10, 10.5, 10],
+            close=10,
+            high=11,
+            low=9,
+            volume=100000,
+            pre_close=10,
+        )
+    )
+    start, end = days[0].date(), days[-1].date()
+    baseline = engine.run(bars, start, end)
+    assert len(baseline.trades) == 1
+    trade = baseline.trades[0]
+    assert trade.trade_date == days[1].date() and trade.price == Decimal("10.5")
+    again = engine.run(bars, start, end)
+    assert baseline.trades == again.trades
+    pd.testing.assert_series_equal(baseline.nav_curve, again.nav_curve)
+    bars.loc[1, ["close", "volume"]] = [11, 10]
+    bars.loc[2, ["open", "close"]] = [9, 9]
+    perturbed = engine.run(bars, start, end)
+    assert perturbed.trades == baseline.trades
+    assert not engine.run(bars, start, start).trades

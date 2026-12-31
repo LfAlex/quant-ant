@@ -398,9 +398,20 @@ def create_app(
         if dispatcher is not None:
             dispatcher.start()
         await realtime_hub.start()
+        research_stop = None
+        if (
+            dispatcher is not None
+            and get_settings().research_ai_enabled
+            and get_settings().research_model_enabled
+        ):
+            from quant.research_ai.agent import start_loop
+
+            research_stop = start_loop(connect_fn, task_service)
         try:
             yield
         finally:
+            if research_stop is not None:
+                research_stop.set()
             if dispatcher is not None:
                 dispatcher.stop()
             await realtime_hub.stop()

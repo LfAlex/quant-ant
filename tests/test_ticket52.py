@@ -271,7 +271,7 @@ def _patch_backend(
     *,
     pe_values: dict[str, float | None] | None = None,
 ) -> None:
-    monkeypatch.setattr(backend, "_active_configs", lambda: [item])
+    monkeypatch.setattr(backend, "_active_configs", lambda trade_date: [item])
     monkeypatch.setattr(
         backend,
         "_build_meta",

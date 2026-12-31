@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -47,6 +47,8 @@ from quant.data.ingestion.base import (
     StalledFetch,
     fetch_budget,
 )
+from quant.data.ingestion.worker import poll_result
+from quant.data.ingestion.worker import stop_worker as _stop_fund_flow_worker
 from quant.data.limit_pool import LimitPoolRecord, fetch_limit_pool, store_limit_pool
 from quant.data.margin import MarginDetail, fetch_margin_detail, store_margin
 from quant.data.top_traders import TopTraderRecord, fetch_top_traders, store_top_traders
@@ -197,7 +199,7 @@ class DefaultAltDataSource:
                 symbol=str(row["symbol"]),
                 sw_code=str(row["sw_code"]),
                 sw_name=str(row["sw_name"]),
-                effective_date=row["effective_date"],
+                effective_date=cast(date, row["effective_date"]),
             )
             for _, row in frame.iterrows()
         ]
@@ -285,22 +287,6 @@ def _start_fund_flow_worker(
     return _FundFlowWorker(process=process, connection=parent_connection)
 
 
-def _stop_fund_flow_worker(worker: _FundFlowWorker, *, graceful: bool = False) -> None:
-    if graceful and worker.process.is_alive():
-        try:
-            worker.connection.send(None)
-            worker.process.join(timeout=2)
-        except (BrokenPipeError, EOFError, OSError, ValueError):
-            pass
-    if worker.process.is_alive():
-        worker.process.terminate()
-        worker.process.join(timeout=1)
-    if worker.process.is_alive():
-        worker.process.kill()
-        worker.process.join(timeout=1)
-    worker.connection.close()
-
-
 def _check_alt_cancel(should_cancel: Callable[[], bool] | None) -> None:
     if should_cancel is not None and should_cancel():
         raise AltRefreshCancelled("另类数据刷新已取消")
@@ -365,35 +351,14 @@ def _iter_fund_flow_jobs(
                 if worker is None:
                     del active[slot]
                     continue
-                outcome = "ok"
-                payload = None
-                error = None
-                finished = False
-                broken = False
-                if worker.connection.poll():
-                    try:
-                        outcome, payload, error = worker.connection.recv()
-                        broken = not worker.process.is_alive()
-                    except (EOFError, OSError, ValueError) as exc:
-                        outcome = "error"
-                        broken = True
-                        error = f"{type(exc).__name__}: {exc}"
-                    finished = True
-                elif not worker.process.is_alive():
-                    broken = True
-                    outcome = "error"
-                    error = (
-                        "RuntimeError: 资金流抓取进程异常退出"
-                        f"（exitcode={worker.process.exitcode}）"
-                    )
-                    finished = True
-                elif time.monotonic() >= current.deadline:
-                    outcome = "error"
+                result = poll_result(worker, "资金流抓取")
+                if result is None:
+                    if time.monotonic() < current.deadline:
+                        continue
                     error = f"单标的抓取超过 {per_symbol_timeout}s 预算，判定连接卡死并跳过"
-                    broken = True
-                    finished = True
-                if not finished:
-                    continue
+                    outcome, payload, broken = "error", None, True
+                else:
+                    outcome, payload, error, broken = result
                 if broken:
                     _stop_fund_flow_worker(worker)
                     worker_pool[slot] = None
@@ -425,7 +390,7 @@ def _fill_fund_flow_from_snapshot(
     if not callable(fetcher):
         return 0, None
     try:
-        records = fetcher() or []
+        records = cast(list[FundFlowRecord], fetcher() or [])
     except AltRefreshCancelled:
         raise
     except Exception as exc:  # noqa: BLE001 - 备用源失败只告警

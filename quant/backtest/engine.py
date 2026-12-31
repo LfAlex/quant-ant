@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -20,7 +21,7 @@ import pandas as pd
 
 from quant.account import Account
 from quant.fees import FeeCalculator
-from quant.matcher import BarData, Matcher, Order, OrderStatus
+from quant.matcher import BarData, DealTiming, Matcher, Order, OrderStatus
 
 
 class Strategy(Protocol):
@@ -149,24 +150,22 @@ class BacktestEngine:
         # 按日期排序
         frame = cast(pd.DataFrame, frame.sort_values("trade_date"))
 
-        # 获取所有交易日
-        trade_dates = sorted(frame["trade_date"].unique())
-
-        # 事件循环
-        for trade_date in trade_dates:
-            # 更新账户日期
-            self.account.update_date(trade_date)
-
-            # 获取当前及历史数据（禁未来数据）
-            current_bars = cast(pd.DataFrame, frame[frame["trade_date"] == trade_date])
-            historical_bars = cast(pd.DataFrame, frame[frame["trade_date"] < trade_date])
-
-            # 生成信号
-            history = cast(pd.DataFrame, pd.concat([historical_bars, current_bars]))
-            orders = self.strategy.generate_signals(
-                trade_date,
-                history,
-                self.account,
+        account = Account(account_id="backtest", cash=self.initial_cash)
+        trades: list[TradeRecord] = []
+        nav_history: list[tuple[date, Decimal]] = []
+        strategy = deepcopy(self.strategy)
+        pending: list[Order] = []
+        next_open = self.matcher.deal_timing == DealTiming.T1_OPEN
+        previous: dict[str, tuple[Decimal, int]] = {}
+        end = 0
+        columns = ["symbol", "close", "volume"]
+        for day, current_bars in frame.groupby("trade_date", sort=False):
+            trade_date = cast(date, day)
+            account.update_date(trade_date)
+            end += len(current_bars)
+            history = frame.iloc[:end]
+            orders = (
+                pending if next_open else strategy.generate_signals(trade_date, history, account)
             )
 
             # 撮合订单
@@ -177,6 +176,10 @@ class BacktestEngine:
                     continue
 
                 bar_row = bar_rows.iloc[0]
+                last_close, last_volume = previous.get(
+                    order.symbol, (Decimal(str(bar_row["open"])), 0)
+                )
+                pre_close = bar_row.get("pre_close")
                 bar = BarData(
                     trade_date=trade_date,
                     symbol=bar_row["symbol"],
@@ -184,8 +187,8 @@ class BacktestEngine:
                     high=Decimal(str(bar_row["high"])),
                     low=Decimal(str(bar_row["low"])),
                     close=Decimal(str(bar_row["close"])),
-                    volume=int(bar_row["volume"]),
-                    pre_close=Decimal(str(bar_row.get("pre_close", bar_row["close"]))),
+                    volume=last_volume if next_open else int(bar_row["volume"]),
+                    pre_close=Decimal(str(pre_close)) if pd.notna(pre_close) else last_close,
                     is_suspended=bool(bar_row.get("is_suspended", False)),
                     is_delisting=bool(bar_row.get("is_delisting", False)),
                     last_price=(
@@ -207,7 +210,7 @@ class BacktestEngine:
                     )
 
                     # 更新账户（可能被 T+1 校验拒绝）
-                    self.account.process_order(filled_order, fee_breakdown.total)
+                    account.process_order(filled_order, fee_breakdown.total)
 
                     if filled_order.status not in [
                         OrderStatus.FILLED,
@@ -216,7 +219,7 @@ class BacktestEngine:
                         continue
 
                     # 记录成交
-                    self.trades.append(
+                    trades.append(
                         TradeRecord(
                             trade_date=trade_date,
                             order_id=filled_order.order_id,
@@ -232,17 +235,20 @@ class BacktestEngine:
                     )
 
             # 记录净值
-            prices = {}
-            for _, bar_row in current_bars.iterrows():
-                prices[bar_row["symbol"]] = Decimal(str(bar_row["close"]))
-
-            nav = self.account.get_total_value(prices)
-            self.nav_history.append((trade_date, nav))
+            previous = {}
+            for symbol, close, volume in current_bars[columns].itertuples(index=False, name=None):
+                if pd.notna(close) and close > 0:
+                    previous[symbol] = (Decimal(str(close)), int(volume) if pd.notna(volume) else 0)
+            prices = {symbol: data[0] for symbol, data in previous.items()}
+            nav = account.get_total_value(prices)
+            nav_history.append((trade_date, nav))
+            if next_open:
+                pending = strategy.generate_signals(trade_date, history, account)
 
         # 构建结果
         nav_series = pd.Series(
-            [float(nav) for _, nav in self.nav_history],
-            index=pd.DatetimeIndex([dt for dt, _ in self.nav_history]),
+            [float(nav) for _, nav in nav_history],
+            index=pd.DatetimeIndex([dt for dt, _ in nav_history]),
             name="nav",
         )
 
@@ -255,10 +261,13 @@ class BacktestEngine:
             initial_cash=self.initial_cash,
             final_cash=nav_series.iloc[-1] if len(nav_series) > 0 else self.initial_cash,
             nav_curve=nav_series / float(self.initial_cash),  # 归一化
-            trades=self.trades,
+            trades=trades,
             daily_returns=daily_returns,
         )
 
+        self.account = account
+        self.trades = trades
+        self.nav_history = nav_history
         return result
 
     def save_result(self, result: BacktestResult, output_path: Path) -> None:

@@ -42,6 +42,7 @@ class Account:
     trade_history: list[dict[str, Any]] = field(default_factory=list)
     corporate_actions: list[dict[str, Any]] = field(default_factory=list)
     current_date: date = None  # type: ignore
+    _last_prices: dict[str, Decimal] = field(default_factory=dict, init=False)
 
     def update_date(self, trade_date: date) -> None:
         """更新当前日期，处理 T+1 可用持仓。"""
@@ -66,7 +67,7 @@ class Account:
         position = self.get_position(order.symbol)
 
         # T+1 校验：当日买入不可当日卖出（优先检查）
-        if position.buy_date == self.current_date:
+        if position.buy_date == self.current_date and position.available_quantity < order.quantity:
             return False, "T+1_violation"
 
         # 检查可用持仓
@@ -98,6 +99,8 @@ class Account:
         # 更新持仓
         old_total_cost = position.avg_cost * position.quantity
         new_total_cost = old_total_cost + fill_price * fill_qty
+        if not position.quantity:
+            self._last_prices[order.symbol] = fill_price
         position.quantity += fill_qty
         position.avg_cost = (
             new_total_cost / position.quantity if position.quantity > 0 else Decimal("0")
@@ -325,8 +328,10 @@ class Account:
         """计算账户总价值。"""
         total = self.cash
         for symbol, position in self.positions.items():
-            if symbol in prices:
-                total += prices[symbol] * position.quantity
+            price = prices.get(symbol)
+            if price is not None and price.is_finite() and price > 0:
+                self._last_prices[symbol] = price
+            total += self._last_prices.get(symbol, position.avg_cost) * position.quantity
         return total
 
     def get_portfolio_summary(self, prices: dict[str, Decimal]) -> dict[str, Any]:
@@ -345,8 +350,9 @@ class Account:
                     "quantity": pos.quantity,
                     "available_quantity": pos.available_quantity,
                     "avg_cost": pos.avg_cost,
-                    "market_value": prices.get(symbol, Decimal("0")) * pos.quantity,
-                    "pnl": (prices.get(symbol, Decimal("0")) - pos.avg_cost) * pos.quantity,
+                    "market_value": self._last_prices.get(symbol, pos.avg_cost) * pos.quantity,
+                    "pnl": (self._last_prices.get(symbol, pos.avg_cost) - pos.avg_cost)
+                    * pos.quantity,
                 }
                 for symbol, pos in self.positions.items()
             },

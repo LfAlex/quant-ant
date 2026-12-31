@@ -15,6 +15,7 @@ from typing import Any
 from psycopg.connection import Connection
 
 from quant.core.version import code_version as current_code_version
+from quant.data.attempts import AttemptSummary
 from quant.data.news.base import FetchOutcome, NewsAttempt
 from quant.data.news.providers import NewsProvider
 from quant.data.news.store import (
@@ -26,7 +27,7 @@ from quant.data.news.store import (
 
 
 @dataclass
-class NewsRunReport:
+class NewsRunReport(AttemptSummary):
     trade_date: date
     providers: list[str] = field(default_factory=list)
     symbols: int = 0
@@ -39,13 +40,6 @@ class NewsRunReport:
     fetched: int = 0
     failures: list[dict[str, Any]] = field(default_factory=list)
     batch: str | None = None
-
-    @property
-    def failure_ratio(self) -> float:
-        evaluated = self.ok + self.empty + self.failed
-        if evaluated <= 0:
-            return 0.0
-        return (self.empty + self.failed) / evaluated
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,14 +205,6 @@ def _record(
     *,
     dry_run: bool,
 ) -> None:
-    report.attempts += 1
-    if attempt.status == "ok":
-        report.ok += 1
-    elif attempt.status == "empty":
-        report.empty += 1
-    elif attempt.status == "failed":
-        report.failed += 1
-    else:
-        report.skipped += 1
+    report.count_attempt(attempt.status)
     if not dry_run:
         record_attempt(conn, attempt)

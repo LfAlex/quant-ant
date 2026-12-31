@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
+from typing import Any, cast
 
 import pandas as pd
 
@@ -112,11 +113,11 @@ class Matcher:
         """获取市场规则；trade_date 供按制度时间表解析的子类使用。"""
         # 根据 symbol 判断市场
         if symbol.endswith(".SH"):
-            return self.market_rules.get("SH")
+            return self.market_rules["SH"]
         elif symbol.endswith(".SZ"):
-            return self.market_rules.get("SZ")
+            return self.market_rules["SZ"]
         elif symbol.endswith(".BJ"):
-            return self.market_rules.get("BJ")
+            return self.market_rules["BJ"]
         else:
             raise ValueError(f"Unknown market for symbol: {symbol}")
 
@@ -145,6 +146,7 @@ class Matcher:
         order: Order,
         bar: BarData,
         market_rule: MarketRule,
+        fill_base: Decimal | None = None,
     ) -> tuple[bool, str]:
         """检查是否可以成交。
 
@@ -163,11 +165,14 @@ class Matcher:
         limit_up, limit_down = self.calculate_limit_price(bar.pre_close, market_rule)
 
         # 涨停买不进
-        if order.side == OrderSide.BUY and bar.close >= limit_up:
+        reference = fill_base
+        if reference is None:
+            reference = bar.open if self.deal_timing == DealTiming.T1_OPEN else bar.close
+        if order.side == OrderSide.BUY and reference >= limit_up:
             return False, "limit_up"
 
         # 跌停卖不出
-        if order.side == OrderSide.SELL and bar.close <= limit_down:
+        if order.side == OrderSide.SELL and reference <= limit_down:
             return False, "limit_down"
 
         return True, "ok"
@@ -222,7 +227,7 @@ class Matcher:
             return order
 
         # 检查是否可以成交
-        can_trade, reason = self.can_trade(order, bar, market_rule)
+        can_trade, reason = self.can_trade(order, bar, market_rule, fill_base)
 
         if not can_trade:
             if reason == "limit_up" or reason == "limit_down":
@@ -237,6 +242,13 @@ class Matcher:
         # 计算成交数量和价格
         fill_qty = self.calculate_fill_quantity(order, bar)
         fill_price = self.calculate_fill_price(order, bar, fill_base)
+        if order.price is not None and (
+            (order.side == OrderSide.BUY and fill_price > order.price)
+            or (order.side == OrderSide.SELL and fill_price < order.price)
+        ):
+            order.status = OrderStatus.DEFERRED
+            order.defer_count += 1
+            return order
 
         # 更新订单状态
         order.filled_quantity += fill_qty
@@ -270,7 +282,7 @@ class Matcher:
 
         for order in orders:
             # 找到对应的 bar
-            order_bars = bars[bars["symbol"] == order.symbol]
+            order_bars = cast(pd.DataFrame, bars[bars["symbol"] == order.symbol])
 
             if order_bars.empty:
                 order.status = OrderStatus.REJECTED
@@ -281,21 +293,39 @@ class Matcher:
             order_bars = order_bars.sort_values("trade_date")
 
             # 撮合
-            for _, bar_row in order_bars.iterrows():
+            previous_volume = 0
+            previous_close = None
+            for bar_row in cast(list[dict[str, Any]], order_bars.to_dict("records")):
+                timestamp = pd.Timestamp(bar_row["trade_date"])
+                if timestamp is pd.NaT:
+                    raise ValueError("Missing trade date")
+                day = cast(date, timestamp.date())
+                next_open = self.deal_timing == DealTiming.T1_OPEN
+                volume = int(bar_row["volume"])
+                liquidity = previous_volume if next_open else volume
+                pre_close = bar_row.get("pre_close")
+                if cast(bool, pd.isna(pre_close)):
+                    pre_close = previous_close or bar_row["open"]
+                previous_volume = volume
+                previous_close = bar_row["close"]
+                if order.order_date and (
+                    day < order.order_date or (next_open and day == order.order_date)
+                ):
+                    continue
                 bar = BarData(
-                    trade_date=bar_row["trade_date"],
+                    trade_date=day,
                     symbol=bar_row["symbol"],
                     open=Decimal(str(bar_row["open"])),
                     high=Decimal(str(bar_row["high"])),
                     low=Decimal(str(bar_row["low"])),
                     close=Decimal(str(bar_row["close"])),
-                    volume=int(bar_row["volume"]),
-                    pre_close=Decimal(str(bar_row.get("pre_close", bar_row["close"]))),
+                    volume=liquidity,
+                    pre_close=Decimal(str(pre_close)),
                     is_suspended=bool(bar_row.get("is_suspended", False)),
                     is_delisting=bool(bar_row.get("is_delisting", False)),
                     last_price=(
                         Decimal(str(bar_row["last_price"]))
-                        if pd.notna(bar_row.get("last_price"))
+                        if cast(bool, pd.notna(bar_row.get("last_price")))
                         else None
                     ),
                 )

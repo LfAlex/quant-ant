@@ -11,9 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
-from quant.backtest.market_rules import RuleBook, market_of
 from quant.matcher import MarketRule, OrderSide
+
+if TYPE_CHECKING:
+    from quant.backtest.market_rules import RuleBook
 
 
 @dataclass
@@ -54,6 +57,8 @@ class FeeCalculator:
     def get_market_rule(self, symbol: str, trade_date: date | None = None) -> MarketRule:
         """获取市场规则；有 RuleBook 时按代码与日期解析。"""
         if self.rule_book is not None:
+            from quant.backtest.market_rules import market_of
+
             if trade_date is None:
                 raise ValueError("按制度时间表计费必须提供交易日期")
             return self.rule_book.resolve_symbol(symbol, trade_date).to_market_rule(
@@ -61,11 +66,11 @@ class FeeCalculator:
                 fee_multiplier=self.commission_multiplier,
             )
         if symbol.endswith(".SH"):
-            return self.market_rules.get("SH")
+            return self.market_rules["SH"]
         elif symbol.endswith(".SZ"):
-            return self.market_rules.get("SZ")
+            return self.market_rules["SZ"]
         elif symbol.endswith(".BJ"):
-            return self.market_rules.get("BJ")
+            return self.market_rules["BJ"]
         else:
             raise ValueError(f"Unknown market for symbol: {symbol}")
 

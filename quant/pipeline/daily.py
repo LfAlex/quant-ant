@@ -36,6 +36,7 @@ from quant.experiment import ExperimentStore, PgExperimentStore
 from quant.notify.base import NotifyMessage
 from quant.notify.router import NotifyRouter
 from quant.strategy.engine import Signal
+from quant.strategy.store import StoredStrategy
 
 STEP_NAMES = (
     "ingest",
@@ -151,6 +152,7 @@ class PipelineContext:
     filter_unavailable: dict[int, list[str]] = field(default_factory=dict)
     details: dict[str, Any] = field(default_factory=dict)
     should_cancel: Callable[[], bool] | None = field(default=None, repr=False)
+    effective_configs: list[StoredStrategy] | None = field(default=None, repr=False)
 
 
 class PipelineBackend(Protocol):
@@ -589,10 +591,11 @@ class DailyPipeline:
         on_step: Callable[[int, int, StepResult], None] | None,
     ) -> dict[str, StepResult]:
         """执行互不依赖的软步骤；每个分支使用独立后端和数据库连接。"""
-        assert self.parallel_backend_factory is not None
+        factory = self.parallel_backend_factory
+        assert factory is not None
 
         def execute(name: str) -> tuple[str, StepResult]:
-            branch_backend = self.parallel_backend_factory()
+            branch_backend = factory()
             try:
                 return name, self._execute_step(name, ctx, on_step, backend=branch_backend)
             finally:

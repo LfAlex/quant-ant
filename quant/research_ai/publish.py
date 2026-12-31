@@ -25,7 +25,12 @@ from psycopg.types.json import Jsonb
 from quant.research_ai.resolver import CURRENT_CONFIG_SCHEMA_VERSION
 from quant.research_ai.snapshot import Snapshot, SnapshotError, get_snapshot
 from quant.strategy.config import SavedStrategy, StrategyConfig, StrategyConfigError
-from quant.strategy.store import StoredStrategy, get_strategy_by_name
+from quant.strategy.store import (
+    StoredStrategy,
+    active_strategy,
+    effective_strategies,
+    get_strategy_by_name,
+)
 
 PublishMode = Literal["normal", "rebase", "rollback"]
 
@@ -241,6 +246,7 @@ def _next_version(conn: Connection, name: str) -> int:
             "SELECT COALESCE(MAX(version), 0) + 1 FROM strategy_config WHERE name = %s", (name,)
         )
         row = cur.fetchone()
+    assert row is not None
     return int(row[0])
 
 
@@ -835,6 +841,19 @@ def publish(
 
     snapshot = _load_snapshot(conn, snapshot_id)
     name, owner_id = _baseline_identity(conn, snapshot.ref.strategy_id)
+    if snapshot.protocol.get("agent") is True:
+        eligible = conn.execute(
+            """SELECT 1 FROM research_metric m JOIN research_trial t USING(trial_id)
+            JOIN research_campaign c ON c.campaign_id=t.campaign_id
+            WHERE t.trial_id=%s AND t.snapshot_id=%s AND m.window_name='research'
+            AND m.metrics->'promotion'->'eligible'='true'::jsonb AND m.verdict='ok'
+            AND c.status IN ('converged','awaiting_review','completed')""",
+            (trial_id, snapshot_id),
+        ).fetchone()
+        if not eligible or mode != "normal":
+            raise PublishError(
+                "INVALID_VALUE", "自动研究候选需通过独立窗口与模拟比较，并按原基线审批"
+            )
     if trial_id is not None:
         candidate_raw, trial_hash, schema_version = _load_trial(
             conn, trial_id=trial_id, snapshot_id=snapshot_id
@@ -1074,7 +1093,10 @@ def rollback(
                     effective_from,
                 ),
             )
-            publish_id = int(cur.fetchone()[0])
+            record = cur.fetchone()
+            if record is None:
+                raise PublishError("ROLLBACK_FAILED", "回滚记录写入失败")
+            publish_id = int(record[0])
     return _saved_to_result(
         saved,
         publish_id=publish_id,
@@ -1121,49 +1143,23 @@ def resolve_effective_version(
     conn: Connection, *, name: str, owner_id: int | None, as_of: date
 ) -> int:
     """按 `effective_from` 解析某日应使用的版本号。"""
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT pr.to_version, pr.from_version, pr.effective_from "
-            "FROM publish_record pr JOIN strategy_config sc ON sc.strategy_id = pr.strategy_id "
-            "WHERE sc.name = %s AND sc.owner_id IS NOT DISTINCT FROM %s "
-            "AND pr.status = 'published' ORDER BY pr.to_version",
-            (name, owner_id),
-        )
-        rows = cur.fetchall()
-    if not rows:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT version FROM strategy_config WHERE name = %s "
-                "AND owner_id IS NOT DISTINCT FROM %s AND status = 'active'",
-                (name, owner_id),
-            )
-            row = cur.fetchone()
-        if row is None:
-            raise PublishError(
-                "BASELINE_NOT_FOUND",
-                f"策略 {name} 没有可解析版本",
-                {"name": name, "owner_id": owner_id},
-            )
-        return int(row[0])
-    eligible = [row for row in rows if row[2] <= as_of]
-    if eligible:
-        return int(eligible[-1][0])
-    first = rows[0]
-    if first[1] is not None:
-        return int(first[1])
-    return int(first[0])
+    return resolve_effective_config(conn, name=name, owner_id=owner_id, as_of=as_of).version
 
 
 def resolve_effective_config(
     conn: Connection, *, name: str, owner_id: int | None, as_of: date
 ) -> StoredStrategy:
     """下单解析入口：`effective_from` 之前仍返回旧配置。"""
-    version = resolve_effective_version(conn, name=name, owner_id=owner_id, as_of=as_of)
-    stored = get_strategy_by_name(conn, name, version, owner=owner_id)
-    if stored is None:
+    active = active_strategy(conn, name, owner_id)
+    if active is None:
         raise PublishError(
-            "STRATEGY_NOT_FOUND",
-            f"找不到 {name} v{version}",
-            {"name": name, "version": version, "owner_id": owner_id},
+            "BASELINE_NOT_FOUND",
+            f"策略 {name} 没有可解析版本",
+            {"name": name, "owner_id": owner_id},
         )
-    return stored
+    try:
+        return effective_strategies(conn, [active], as_of)[0]
+    except ValueError as exc:
+        raise PublishError(
+            "STRATEGY_NOT_FOUND", str(exc), {"name": name, "owner_id": owner_id}
+        ) from exc

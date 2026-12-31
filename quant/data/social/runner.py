@@ -16,6 +16,7 @@ from psycopg.connection import Connection
 
 from quant.core.logger import logger
 from quant.core.version import code_version as current_code_version
+from quant.data.attempts import AttemptSummary
 from quant.data.social.base import (
     SHANGHAI,
     STOCK_RANK_BOARDS,
@@ -49,7 +50,7 @@ DEFAULT_LOOKBACK_DAYS = 3
 
 
 @dataclass
-class SocialRunReport:
+class SocialRunReport(AttemptSummary):
     biz_date: date
     platforms: list[str] = field(default_factory=list)
     symbols: int = 0
@@ -65,13 +66,6 @@ class SocialRunReport:
     blocked: int = 0
     failures: list[dict[str, Any]] = field(default_factory=list)
     batch: str | None = None
-
-    @property
-    def failure_ratio(self) -> float:
-        evaluated = self.ok + self.empty + self.failed
-        if evaluated <= 0:
-            return 0.0
-        return (self.empty + self.failed) / evaluated
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -312,7 +306,12 @@ def run_social_stock_rank(
             report.boards += 1
             started = perf_counter()
             try:
-                rows = provider.rank_stocks(board, rank_date)
+                rank_stocks = getattr(provider, "rank_stocks", None)
+                if not callable(rank_stocks):
+                    raise ValueError(f"{provider.platform} 不支持人气榜")
+                rows = rank_stocks(board, rank_date)
+                if not isinstance(rows, Sequence):
+                    raise ValueError("人气榜返回格式错误")
                 status, error, kind = ("ok" if rows else "empty"), None, None
             except Exception as exc:  # noqa: BLE001 - 榜单失败不中断整批
                 rows, status = [], "failed"
@@ -806,15 +805,7 @@ def _record(
     *,
     dry_run: bool,
 ) -> None:
-    report.attempts += 1
-    if attempt.status == "ok":
-        report.ok += 1
-    elif attempt.status == "empty":
-        report.empty += 1
-    elif attempt.status == "failed":
-        report.failed += 1
-    else:
-        report.skipped += 1
+    report.count_attempt(attempt.status)
     if not dry_run:
         record_attempt(conn, attempt)
 

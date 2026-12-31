@@ -39,7 +39,14 @@ NEW_BRANCH_ACTIONS = frozenset(
     {"propose_strategy", "propose_factor", "mutate_factor", "drop_factor"}
 )
 TRIAL_ACTIONS = frozenset(
-    {"patch_config", "propose_strategy", "adjust_weights", "propose_factor", "mutate_factor"}
+    {
+        "patch_config",
+        "propose_strategy",
+        "adjust_weights",
+        "propose_factor",
+        "mutate_factor",
+        "drop_factor",
+    }
 )
 CONTROL_ACTIONS = frozenset({"request_diagnostics", "stop"})
 

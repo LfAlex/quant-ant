@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="904" height="1240" viewBox="0 0 904 1240" role="img" aria-labelledby="title desc">
+  <title id="title">量化选股与大模型研究闭环</title>
+  <desc id="desc">模型提出候选策略，经基线对照、独立验证与人工审核后按生效日选股，次日表现反馈给模型。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path fill="#407488" d="M0 0L8 4L0 8Z"/></marker>
+  </defs>
+  <style>
+    text { font: 18px "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif; fill:#15344b; text-anchor:middle }
+    .label { font-size:16px; fill:#24655f }
+  </style>
+  <rect width="904" height="1240" fill="#f8fbfc"/>
+  <text x="440" y="54" style="font-size:28px;font-weight:bold">量化选股与大模型研究闭环</text>
+  <g fill="none" stroke="#407488" stroke-width="2" stroke-linejoin="round" marker-end="url(#arrow)">
+    <path d="M440 140V168"/>
+    <path d="M440 222V250"/>
+    <path d="M440 304V332"/>
+    <path d="M440 386V414"/>
+    <path d="M440 468V512"/>
+    <path d="M440 488H170V512"/>
+    <path d="M440 488H710V512"/>
+    <path d="M170 566V585H440V606"/>
+    <path d="M710 566V585H440V606"/>
+    <path d="M440 566V606"/>
+    <path d="M440 660V688"/>
+    <path d="M440 742V770"/>
+    <path d="M440 860V898"/>
+    <path d="M440 952V980"/>
+    <path d="M440 1034V1062"/>
+    <path d="M440 1116V1144"/>
+    <path d="M310 816H38V442H278"/>
+    <path d="M600 1172H866V442H602"/>
+  </g>
+  <g transform="translate(440 114)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">行情、财务、资金流等基础数据</text>
+  </g>
+  <g transform="translate(440 196)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">基础因子计算</text>
+  </g>
+  <g transform="translate(440 278)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">策略选股与历史回测</text>
+  </g>
+  <g transform="translate(440 360)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">收益、回撤、交易归因</text>
+  </g>
+  <g transform="translate(440 442)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#d5f3ea" stroke="#328579"/>
+    <text y="6">大模型分析</text>
+  </g>
+  <g transform="translate(170 540)">
+    <rect x="-109" y="-26" width="218" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">调整策略参数</text>
+  </g>
+  <g transform="translate(440 540)">
+    <rect x="-109" y="-26" width="218" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">提出新因子</text>
+  </g>
+  <g transform="translate(710 540)">
+    <rect x="-109" y="-26" width="218" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">调整因子权重</text>
+  </g>
+  <g transform="translate(440 634)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">候选策略回测</text>
+  </g>
+  <g transform="translate(440 716)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#e5eff9" stroke="#7fa6c7"/>
+    <text y="6">与基线策略对照</text>
+  </g>
+  <g transform="translate(440 816)">
+    <path d="M-130 0L0 -44L130 0L0 44Z" fill="#fff2d6" stroke="#bb872c"/>
+    <text y="6">是否改善？</text>
+  </g>
+  <g transform="translate(440 926)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#d5f3ea" stroke="#328579"/>
+    <text y="6">独立窗口验证与模拟</text>
+  </g>
+  <g transform="translate(440 1008)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#d5f3ea" stroke="#328579"/>
+    <text y="6">人工审核发布</text>
+  </g>
+  <g transform="translate(440 1090)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#d5f3ea" stroke="#328579"/>
+    <text y="6">按生效日期执行选股</text>
+  </g>
+  <g transform="translate(440 1172)">
+    <rect x="-160" y="-26" width="320" height="52" rx="10" fill="#d5f3ea" stroke="#328579"/>
+    <text y="6">次日计划与实际表现反馈</text>
+  </g>
+  <text class="label" x="173" y="802">否，继续迭代</text>
+  <text class="label" x="463" y="885">是</text>
+  <text class="label" x="733" y="1158">已到期表现反馈</text>
+</svg>

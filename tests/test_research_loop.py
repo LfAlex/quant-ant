@@ -49,6 +49,15 @@ from quant.tasks.service import TaskService
 SCHEMA = "research_loop_test"
 TABLES = (
     "strategy_config",
+    "model_usage",
+    "research_memory",
+    "stock",
+    "financial_report",
+    "daily_valuation",
+    "strategy_signal",
+    "next_day_confirm",
+    "trade_calendar",
+    "backtest_run",
     "task_definition",
     "task_run",
     "task_run_dependency",
@@ -308,6 +317,121 @@ def _rows(conn: psycopg.Connection, query: str, params: tuple[Any, ...] = ()) ->
     with conn.cursor() as cur:
         cur.execute(query, params)
         return list(cur.fetchall())
+
+
+def test_agent_round_trip(env):
+    import json
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from quant.llm.client import ChatClient
+    from quant.research_ai.agent import advance
+    from quant.research_ai.evidence import next_day
+
+    ctx = _campaign(env)
+    cid = ctx["campaign_id"]
+    pg = env["conn"]
+    protocol = {
+        **PROTOCOL,
+        "agent": True,
+        "shadow_window": ["2024-10-01", "2024-12-31"],
+    }
+    pg.execute("UPDATE research_campaign SET protocol=%s", (Jsonb(protocol),))
+    pg.execute("""INSERT INTO trade_calendar(cal_date,is_open)
+        VALUES ('2024-06-28',true),('2024-07-01',true)""")
+    pg.execute(
+        """INSERT INTO strategy_signal(strategy_id,trade_date,symbol,weight)
+        VALUES (%s,'2024-06-28','600000.SH',0.05)""",
+        (env["strategy_id"],),
+    )
+    for signal, observed in [("2024-06-26", "2024-06-27"), ("2024-06-27", "2024-07-01")]:
+        pg.execute(
+            """INSERT INTO next_day_confirm(strategy_id,trade_date,symbol,realized)
+            VALUES (%s,%s,'600000.SH',%s)""",
+            (
+                env["strategy_id"],
+                signal,
+                Jsonb({"next_date": observed, "next_return": 0.01, "passed": True}),
+            ),
+        )
+    config = {**BASE_DICT, "exit_rules": {"stop_loss": 0.08}}
+    pg.execute(
+        "UPDATE research_snapshot SET protocol=%s,config=%s,config_hash=%s",
+        (Jsonb(protocol), Jsonb(config), StrategyConfig.from_dict(config).config_hash),
+    )
+    prompts = []
+
+    def model(body):
+        prompts.append(json.loads(body["messages"][-1]["content"]))
+        action = {
+            "action": "patch_config",
+            "payload": {"ops": [{"op": "set", "path": "selection.top_n", "value": 20}]},
+        }
+        if len(prompts) > 1:
+            action = {"action": "stop", "payload": {"conclusion": "done"}}
+        text = json.dumps({"schema_version": "research-action-v1", "reason": "test", **action})
+        return {
+            "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 20, "prompt_cache_hit_tokens": 3},
+        }
+
+    client = ChatClient(api_key="test", transport=model)
+    prices = SimpleNamespace(research_input_cny_per_million=1, research_output_cny_per_million=2)
+    service = env["task_service"]
+
+    def tick():
+        with env["connect_fn"]() as conn:
+            conn.autocommit = False
+            advance(conn, service, cid, client, prices)
+
+    tick()
+    tick()
+    assert len(prompts) == 1, prompts[-1]["memory"]
+    assert prompts[0]["rebalance"] == "daily"
+    observations = prompts[0]["observations"]
+    assert observations["by_confirmation"]["True"]["count"] == 1
+    assert observations["plan"][0]["target_date"] == "2024-07-01"
+    sid = env["strategy_id"]
+    assert next_day(pg, sid, date(2024, 7, 1))["plan"][0]["trade_date"] == date(2024, 6, 28)
+    assert not next_day(pg, sid, date(2024, 7, 2))["plan"]
+    task_id = pg.execute("SELECT task_id FROM research_trial").fetchone()[0]
+    service.start(task_id)
+    calls = []
+
+    def run(config, start, end, **kwargs):
+        calls.append((start, end, kwargs["rebalance"]))
+        return {
+            **GOOD_RESULT,
+            "metrics": {
+                **GOOD_RESULT["metrics"],
+                "n_trades": 5,
+                "total_return": 0.2 if config.selection.top_n == 20 else 0.1,
+            },
+            "daily_returns": [
+                {"date": str(day.date()), "value": 0.001 * i}
+                for i, day in enumerate(pd.bdate_range(start, end))
+            ],
+        }
+
+    execute_research_trial(
+        task_service=service,
+        task_id=task_id,
+        connect_fn=env["connect_fn"],
+        data_dir=env["data_dir"],
+        params=ctx,
+        runner=run,
+    )
+    assert len(calls) == 6 and all(row[2] == "daily" for row in calls)
+    tick()
+    assert prompts[-1]["history"][0]["comparison"]["improved"]
+    assert "promotion" not in json.dumps(prompts)
+    assert pg.execute("SELECT status FROM research_campaign").fetchone()[0] == "converged"
+    assert pg.execute("SELECT sum(tokens_cached) FROM model_usage").fetchone()[0] == 6
+    assert (
+        pg.execute("SELECT metrics->'promotion'->>'eligible' FROM research_metric").fetchone()[0]
+        == "true"
+    )
 
 
 def test_full_loop_preview_publish_rollback(env: dict[str, Any]) -> None:

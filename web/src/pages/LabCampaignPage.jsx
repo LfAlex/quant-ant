@@ -48,6 +48,7 @@ import {
   trialStatus,
   verdictInfo,
 } from "../labShared.js";
+import { Iterations } from "./LabIterations.jsx";
 
 const { Text } = Typography;
 
@@ -581,6 +582,7 @@ export default function LabCampaignPage() {
           </Card>
         </Col>
         <Col xs={24} md={14} xl={15}>
+          {campaign?.protocol?.agent && <Iterations campaign={campaign} reload={load} />}
           <Card title="代级报告">
             <Space wrap style={{ marginBottom: 16 }}>
               <Select

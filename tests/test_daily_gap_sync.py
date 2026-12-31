@@ -277,7 +277,8 @@ def test_orchestrator_keeps_primary_when_gap_refill_fails(tmp_path):
     assert source == "akshare"
     pd.testing.assert_frame_equal(result, primary_frame)
     entries = [
-        json.loads(line) for line in (tmp_path / "source_switches.jsonl").read_text().splitlines()
+        json.loads(line)
+        for line in (tmp_path / "source_switches.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     assert [(entry["from"], entry["to"]) for entry in entries] == [
         ("akshare", "baostock"),

@@ -41,7 +41,11 @@ from quant.core.config import get_settings
 from quant.core.db import connect
 from quant.core.jsonutil import jsonable
 from quant.pipeline.backend import DefaultBackend
+from quant.research_ai.evidence import attribution, compare, evaluate_windows
+from quant.research_ai.experimental import evaluate_factor, trial_config
 from quant.research_ai.orchestrator import transition_trial
+from quant.research_ai.protocol import parse_date_pair, resolve_rebalance
+from quant.research_ai.snapshot import verify_inputs
 from quant.strategy.config import StrategyConfig, StrategyConfigError
 from quant.strategy.engine import ConfigurableStrategy
 from quant.tasks.service import TaskService
@@ -99,7 +103,8 @@ def enqueue_research_trials(
             cur.execute(
                 """
                 SELECT task_id, params FROM task_run
-                WHERE kind = %s AND status IN ('queued', 'running', 'cancelling')
+                WHERE kind = %s AND status IN ('queued','running')
+                  AND NOT (params @> '{"batch_sealed":true}'::jsonb)
                   AND params->>'campaign_id' = %s AND params->>'generation_id' = %s
                 ORDER BY task_id DESC LIMIT 1
                 FOR UPDATE
@@ -160,7 +165,12 @@ def enqueue_research_trials(
     return task_id
 
 
-def _default_runner(conn: Connection, data_dir: Path) -> BacktestRunner:
+def _dated_values(series: pd.Series) -> list[dict[str, Any]]:
+    dates = pd.DatetimeIndex(series.index).strftime("%Y-%m-%d")
+    return [{"date": day, "value": float(value)} for day, value in zip(dates, series, strict=True)]
+
+
+def _default_runner(conn: Connection, data_dir: Path, trial: dict[str, Any]) -> BacktestRunner:
     def run(
         config: StrategyConfig,
         start: date,
@@ -172,11 +182,17 @@ def _default_runner(conn: Connection, data_dir: Path) -> BacktestRunner:
     ) -> Mapping[str, Any]:
         settings = StrategyRunSettings.from_config(config, start=start, end=end)
         backend = DefaultBackend(conn, data_dir)
+        protocol = trial["protocol"]
+        base = StrategyConfig.from_dict(trial["baseline"])
+        source = base if trial["dsl"] else config
         panels, meta, bars, benchmark = backend.backtest_inputs(
-            config, settings.start, settings.end
+            source, settings.start, settings.end
         )
-        strategy = ConfigurableStrategy(config, factor_panels=panels, meta=meta)
         rule_book = load_rule_book(conn)
+        review = {}
+        if trial["dsl"]:
+            review = evaluate_factor(trial["dsl"], bars, panels, protocol)
+        strategy = ConfigurableStrategy(config, factor_panels=panels, meta=meta)
         result = run_strategy_backtest(
             strategy,
             bars,
@@ -188,15 +204,11 @@ def _default_runner(conn: Connection, data_dir: Path) -> BacktestRunner:
             rule_book=rule_book,
         )
         payload = dict(jsonable(result.to_dict()))
-        payload["nav"] = [
-            {"date": pd.Timestamp(index).strftime("%Y-%m-%d"), "value": float(value)}
-            for index, value in result.nav.items()
-        ]
+        if review:
+            payload["metrics"]["factor_review"] = review
+        payload["nav"] = _dated_values(result.nav)
         payload["trades"] = jsonable(result.trades)
-        payload["daily_returns"] = [
-            {"date": pd.Timestamp(index).strftime("%Y-%m-%d"), "value": float(value)}
-            for index, value in result.daily_returns.items()
-        ]
+        payload["daily_returns"] = _dated_values(result.daily_returns)
         payload["n_samples"] = int(len(result.daily_returns))
         payload["window_name"] = "research"
         return payload
@@ -204,28 +216,13 @@ def _default_runner(conn: Connection, data_dir: Path) -> BacktestRunner:
     return run
 
 
-def _parse_window(protocol: Mapping[str, Any]) -> tuple[date, date]:
-    raw = protocol.get("research_window")
-    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
-        raise ResearchWorkerError("PROTOCOL_INVALID: 快照协议缺少 research_window")
-    try:
-        start = date.fromisoformat(str(raw[0]))
-        end = date.fromisoformat(str(raw[1]))
-    except ValueError as exc:
-        raise ResearchWorkerError(
-            "PROTOCOL_INVALID: research_window 日期格式必须为 YYYY-MM-DD"
-        ) from exc
-    if start > end:
-        raise ResearchWorkerError("PROTOCOL_INVALID: research_window 开始日晚于结束日")
-    return start, end
-
-
 def _load_trial(conn: Connection, trial_id: int) -> dict[str, Any] | None:
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
             SELECT t.trial_id, t.campaign_id, t.generation_id, t.task_id, t.status,
-                   t.resolved_config, t.spec_hash, s.protocol
+                   t.resolved_config, t.spec_hash, s.protocol,s.config AS baseline,
+                   s.factor_versions,s.data_snapshot_date,s.data_fingerprint,s.rule_set_hash,t.action_type
             FROM research_trial t
             JOIN research_snapshot s ON s.snapshot_id = t.snapshot_id
             WHERE t.trial_id = %s
@@ -233,7 +230,19 @@ def _load_trial(conn: Connection, trial_id: int) -> dict[str, Any] | None:
             (trial_id,),
         )
         row = cur.fetchone()
-    return dict(row) if row is not None else None
+    if row is None:
+        return None
+    trial = dict(row)
+    trial["dsl"] = None
+    if trial["action_type"] in ("propose_factor", "mutate_factor"):
+        record = conn.execute(
+            """SELECT request->'payload'->'dsl' FROM research_action
+              WHERE trial_id=%s ORDER BY action_id LIMIT 1""",
+            (trial_id,),
+        ).fetchone()
+        if record:
+            trial["dsl"] = record[0]
+    return trial
 
 
 def _resume_running_trial(conn: Connection, trial_id: int) -> None:
@@ -276,7 +285,7 @@ def _move_to_running(conn: Connection, trial: dict[str, Any]) -> None:
     status = str(trial["status"])
     if status == "received":
         try:
-            StrategyConfig.from_dict(dict(trial["resolved_config"]))
+            trial_config(trial)
         except StrategyConfigError as exc:
             raise ResearchWorkerError(f"CONFIG_INVALID: {exc}") from exc
         transition_trial(conn, int(trial["trial_id"]), "validated")
@@ -290,6 +299,13 @@ def _move_to_running(conn: Connection, trial: dict[str, Any]) -> None:
 
 def _error_code(exc: Exception) -> str:
     text = str(exc)
+    code = getattr(exc, "code", None)
+    if code:
+        return str(code)[:48]
+    if "相关性超限" in text:
+        return "FACTOR_REDUNDANT"
+    if "因子覆盖不足" in text:
+        return "FACTOR_LOW_COVERAGE"
     if isinstance(exc, StrategyConfigError):
         return "CONFIG_INVALID"
     if isinstance(exc, ResearchWorkerError) and text.startswith("CONFIG_INVALID:"):
@@ -307,6 +323,8 @@ def _returns_values(payload: Mapping[str, Any]) -> list[float]:
     for item in raw:
         try:
             value = item.get("value") if isinstance(item, Mapping) else item
+            if value is None:
+                continue
             number = float(value)
         except (TypeError, ValueError):
             continue
@@ -390,7 +408,10 @@ def _persist_result(
                     len(raw),
                 ),
             )
-            artifact_id = int(cur.fetchone()[0])
+            artifact = cur.fetchone()
+            if artifact is None:
+                raise ResearchWorkerError("回测产物登记失败")
+            artifact_id = int(artifact[0])
             summary: dict[str, Any] = {}
             for name, window in _window_rows(body):
                 metrics = window.get("metrics")
@@ -499,6 +520,8 @@ def execute_research_trial(
     except Exception as exc:  # noqa: BLE001 - handler 未捕获异常统一落终态
         logger.exception("研究试验任务 %s 执行失败", task_id)
         task_service.fail(task_id, f"{type(exc).__name__}: {exc}")
+        with connect_fn() as conn:
+            fail_trials_for_abandoned_task(conn, task_id)
 
 
 def _execute(
@@ -517,6 +540,13 @@ def _execute(
         raise ResearchWorkerError("campaign_id/generation_id 必须是正整数")
     configured_timeout = timeout_seconds or get_settings().research_trial_timeout_seconds
     batch_timeout = max(1, int(configured_timeout))
+    # Serialize with enqueue's task row lock before taking the work-item snapshot.
+    with connect_fn() as conn:
+        conn.execute(
+            """UPDATE task_run SET params=params || '{"batch_sealed":true}'::jsonb
+            WHERE task_id=%s AND kind=%s""",
+            (task_id, TASK_KIND),
+        )
     started = time.monotonic()
     items = [
         item
@@ -700,8 +730,10 @@ def _run_one(
         task_service.log(task_id, "info", f"候选 {trial_id} 开始回测")
         try:
             _move_to_running(conn, trial)
-            start, end = _parse_window(dict(trial["protocol"] or {}))
-            config = StrategyConfig.from_dict(dict(trial["resolved_config"]))
+            start, end = parse_date_pair(
+                trial["protocol"].get("research_window"), "research_window"
+            )
+            config = trial_config(trial)
         except ResearchWorkerError as exc:
             code = _error_code(exc)
             _fail_trial(conn, trial_id, code, str(exc))
@@ -740,16 +772,48 @@ def _run_one(
             # 只刷心跳与时间戳，避免每个调仓日写一条日志。
             task_service.progress(task_id, completed, total=total)
 
-        active_runner = runner or _default_runner(conn, data_dir)
+        active_runner = runner or _default_runner(conn, data_dir, trial)
         try:
-            payload = active_runner(
-                config,
-                start,
-                end,
+            if runner is None and trial["protocol"].get("agent") is True:
+                verify_inputs(conn, trial)
+            options = dict(
                 should_cancel=should_cancel,
                 on_progress=on_progress,
-                rebalance=rebalance,
+                rebalance=resolve_rebalance(trial["protocol"], rebalance),
             )
+            payload = dict(active_runner(config, start, end, **options))
+            if trial["protocol"].get("agent") is True:
+                base = StrategyConfig.from_dict(trial["baseline"])
+                baseline_runner = runner or _default_runner(conn, data_dir, {**trial, "dsl": None})
+                baseline = baseline_runner(base, start, end, **options)
+                metrics = payload.setdefault("metrics", {})
+                metrics["degraded"] = bool(payload.get("degraded"))
+                stat = psr(_returns_values(payload))
+                if stat.status == "ok":
+                    metrics.update(stat.details)
+                reference = {**baseline["metrics"], "degraded": bool(baseline.get("degraded"))}
+                metrics["baseline"] = reference
+                metrics["comparison"] = compare(metrics, reference)
+                metrics["attribution"] = attribution(payload.get("trades", []))
+                metrics["baseline_attribution"] = attribution(baseline.get("trades", []))
+                # Independent evaluation never enters the model context.
+                if metrics["comparison"]["improved"]:
+                    try:
+                        metrics["promotion"] = evaluate_windows(
+                            trial["protocol"], config, base, active_runner, baseline_runner, options
+                        )
+                    except BacktestCancelled:
+                        raise
+                    except (ValueError, RuntimeError) as exc:
+                        # Keep holdout diagnostics out of the next round's model input.
+                        metrics["promotion"] = {"eligible": False, "error_code": _error_code(exc)}
+                    if trial["dsl"]:
+                        metrics["promotion"]["requires_factor_review"] = True
+                        metrics["promotion"]["eligible"] = False
+                if runner is None:
+                    verify_inputs(conn, trial)
+                if should_cancel():
+                    raise BacktestCancelled("研究任务已取消")
             if state["timed_out"]:
                 raise BacktestCancelled("回测越过超时边界")
             saved = _persist_result(conn, trial_id, payload, data_dir=data_dir)

@@ -321,7 +321,10 @@ def test_rollback_appends_new_version_and_replays_idempotently(env: dict[str, An
     assert modes == ["normal", "rollback"]
 
 
-def test_effective_from_keeps_old_config(env: dict[str, Any]) -> None:
+def test_effective_from_keeps_old_config(env: dict[str, Any], tmp_path: Path) -> None:
+    from quant.pipeline.backend import DefaultBackend
+    from quant.pipeline.daily import PipelineContext
+
     published = _publish(env)
     old = resolve_effective_config(
         env["conn"], name=BASE.name, owner_id=None, as_of=date(2026, 12, 12)
@@ -331,6 +334,12 @@ def test_effective_from_keeps_old_config(env: dict[str, Any]) -> None:
     )
     assert old.version == 1 and old.config.config_hash == BASE_HASH
     assert new.version == 2 and new.config.config_hash == published.config_hash
+    backend = DefaultBackend(env["conn"], tmp_path)
+    for day, expected in [(date(2026, 12, 12), old), (date(2026, 12, 13), new)]:
+        ctx = PipelineContext(trade_date=day, data_snapshot_date=day)
+        configs = backend._configs_for_day(ctx)
+        assert backend._configs_for_day(ctx) is configs
+        assert {item.name: item.strategy_id for item in configs}[BASE.name] == expected.strategy_id
 
 
 def test_single_person_requires_confirm_and_marks_degraded(env: dict[str, Any]) -> None:

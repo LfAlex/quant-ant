@@ -10,6 +10,7 @@ vi.mock("../api.js", () => ({
   downloadJson: vi.fn(),
   errorText: (error) => String(error?.message || error),
   labCampaign: vi.fn(),
+  labIterations: vi.fn(),
   labCampaignDiagnostics: vi.fn(),
   labCampaignPause: vi.fn(),
   labCampaignReport: vi.fn(),
@@ -19,6 +20,7 @@ vi.mock("../api.js", () => ({
 
 import {
   labCampaign,
+  labIterations,
   labCampaignDiagnostics,
   labCampaignReport,
   labCampaignStart,
@@ -179,6 +181,20 @@ describe("研究项目详情", () => {
     );
     await user.click(document.querySelector(".ant-popconfirm-buttons .ant-btn-primary"));
     await waitFor(() => expect(labCampaignStart).toHaveBeenCalledWith(1));
+  });
+
+  it("模型研究展示候选差异和次日确认", async () => {
+    labCampaign.mockResolvedValue({ ...CAMPAIGN, status: "paused", protocol: { agent: true } });
+    labIterations.mockResolvedValue({
+      campaign_status: "paused", strategy_id: 7, notes: [],
+      turns: [{ round_no: 1, action_type: "patch_config", trial_id: 24, status: "scored",
+        comparison: { delta: { total_return: 0.012 } } }],
+      next_day: { plan: [{ symbol: "600000.SH", action: "按条件确认" }], by_confirmation: {} },
+    });
+    renderPage();
+    expect(await screen.findByText("调整配置 #24")).toBeTruthy();
+    expect(screen.getByText("1.20%")).toBeTruthy();
+    expect(screen.getByText("按条件确认")).toBeTruthy();
   });
 
   it("无代次时给出启动提示", async () => {

@@ -175,6 +175,8 @@ def test_rebalance_mode_sells_dropped_symbol() -> None:
 def test_stop_loss_fills_at_trigger_when_touched_intraday() -> None:
     bars = _bars(
         {
+            # Keep the stop fill above the daily lower limit.
+            (9, "600000.SH"): {"low": 9.6, "close": 9.6},
             (10, "600000.SH"): {
                 "open": 9.5,
                 "high": 9.6,
@@ -202,6 +204,8 @@ def test_stop_loss_fills_at_trigger_when_touched_intraday() -> None:
 def test_stop_loss_gap_down_fills_below_trigger() -> None:
     bars = _bars(
         {
+            # Keep the stop fill above the daily lower limit.
+            (9, "600000.SH"): {"low": 9.3, "close": 9.3},
             (10, "600000.SH"): {
                 "open": 8.5,
                 "high": 9.2,
@@ -318,6 +322,8 @@ def test_structural_stop_take_profit_uses_r_multiple() -> None:
 def test_structural_stop_falls_back_to_pct_without_bullish_candle() -> None:
     bars = _bars(
         {
+            # Keep the stop fill above the daily lower limit.
+            (9, "600000.SH"): {"low": 9.6, "close": 9.6},
             (10, "600000.SH"): {
                 "open": 9.5,
                 "high": 9.6,
@@ -361,6 +367,8 @@ def test_max_holding_days_exits_on_schedule() -> None:
 def test_cooldown_blocks_reentry_after_stop_loss() -> None:
     bars = _bars(
         {
+            # Keep the stop fill above the daily lower limit.
+            (9, "600000.SH"): {"low": 9.6, "close": 9.6},
             (10, "600000.SH"): {
                 "open": 9.5,
                 "high": 9.6,
@@ -393,6 +401,8 @@ def _symbol_stats(result) -> dict[str, dict]:
 def test_symbol_stats_match_sell_trades_and_holding_days() -> None:
     bars = _bars(
         {
+            # Keep the stop fill above the daily lower limit.
+            (9, "600000.SH"): {"low": 9.6, "close": 9.6},
             (10, "600000.SH"): {
                 "open": 9.5,
                 "high": 9.6,
@@ -466,3 +476,12 @@ def test_symbol_stats_track_held_drawdown_and_open_position() -> None:
     assert entry["open_quantity"] > 0
     assert entry["open_pnl"] == pytest.approx(0.0, abs=0.01)
     assert entry["max_drawdown_pct"] == pytest.approx(-0.10, abs=0.011)
+
+
+def test_next_open_trade_ignores_later_prices_volume_and_scores():
+    baseline = _run(scores=_scores(), bars=_bars())
+    changed = _bars({(1, SYMBOLS[0]): {"close": 11, "high": 11, "volume": 10}})
+    perturbed = _run(scores=_scores(switch_at=2), bars=changed)
+    first = _trades(baseline, "buy")[0]
+    assert first["symbol"] == SYMBOLS[0]
+    assert _trades(perturbed, "buy")[0] == first
