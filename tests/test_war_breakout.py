@@ -50,9 +50,9 @@ def _box_data(
         highs[-1], lows[-1], closes[-1], volumes[-1] = last
     close = _frame(closes)
     return FactorData(
-        qfq_close=close,
-        qfq_high=_frame(highs),
-        qfq_low=_frame(lows),
+        hfq_close=close,
+        hfq_high=_frame(highs),
+        hfq_low=_frame(lows),
         volume=_frame(volumes),
         raw_close=close,
         raw_high=_frame(highs),
@@ -114,7 +114,7 @@ def test_s34_rejects_broken_lower_rail():
 
 
 def _turtle_data(closes: list[float], highs: list[float]) -> FactorData:
-    return FactorData(qfq_close=_frame(closes), qfq_high=_frame(highs))
+    return FactorData(hfq_close=_frame(closes), hfq_high=_frame(highs))
 
 
 def test_s38_breaks_prior_20_day_high():

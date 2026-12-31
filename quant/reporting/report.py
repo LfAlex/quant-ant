@@ -14,6 +14,7 @@ from psycopg.connection import Connection
 
 from quant.core.jsonutil import jsonable
 from quant.market_review import limit_up_review, market_overview
+from quant.strategy.origin import factor_origin_payload, strategy_origin_payload
 
 REPORT_KINDS = ("weekly", "monthly")
 KIND_LABELS = {"weekly": "周报", "monthly": "月报"}
@@ -80,15 +81,18 @@ def strategy_performance(conn: Connection) -> list[dict[str, Any]]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT DISTINCT ON (name) strategy_id, name, version
+            SELECT DISTINCT ON (name) strategy_id, name, version,
+                   origin, last_editor, config, ai_campaign_id, ai_trial_id
             FROM strategy_config
             WHERE status = 'active'
             ORDER BY name, version DESC
             """
         )
         configs = cur.fetchall()
+        cur.execute("SELECT name FROM factor_registry WHERE source_type = 'ai'")
+        ai_names = {str(row[0]) for row in cur.fetchall()}
     rows: list[dict[str, Any]] = []
-    for strategy_id, name, version in configs:
+    for strategy_id, name, version, origin, last_editor, config, campaign, trial in configs:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -110,6 +114,14 @@ def strategy_performance(conn: Connection) -> list[dict[str, Any]]:
                 "metrics": metrics,
                 "params": params,
                 "run_id": run[0] if run else None,
+                **strategy_origin_payload(
+                    config=config or {},
+                    origin=origin,
+                    last_editor=last_editor,
+                    ai_campaign_id=campaign,
+                    ai_trial_id=trial,
+                    ai_factor_names=ai_names,
+                ),
             }
         )
     return rows
@@ -182,6 +194,11 @@ def factor_ranking(conn: Connection) -> list[dict[str, Any]]:
             """
         )
         latest = {row[0]: row[1] for row in cur.fetchall()}
+        cur.execute(
+            "SELECT name, source_type FROM factor_registry WHERE name = ANY(%s)",
+            (list(latest),),
+        )
+        sources = {str(row[0]): str(row[1]) for row in cur.fetchall()}
     rows: list[dict[str, Any]] = []
     for name, as_of in latest.items():
         with conn.cursor() as cur:
@@ -204,6 +221,7 @@ def factor_ranking(conn: Connection) -> list[dict[str, Any]]:
                 "month": last.get("month"),
                 "rank_ic": last.get("rank_ic"),
                 "ir": last.get("ir"),
+                **factor_origin_payload(sources.get(name)),
             }
         )
     rows.sort(key=lambda item: (item["rank_ic"] is None, -(item["rank_ic"] or 0.0)))

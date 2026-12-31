@@ -238,12 +238,13 @@ def _strategy_section(report: dict[str, Any], styles: dict[str, ParagraphStyle])
                 _num(metrics.get("sharpe_ratio")),
                 _pct(metrics.get("max_drawdown")),
                 _num(metrics.get("turnover"), 3),
+                str(item.get("origin_badge") or NA),
             ]
         )
     story.append(
         _table(
-            ["策略", "版本", "年化收益", "夏普", "最大回撤", "换手"],
-            rows or [[NA, NA, NA, NA, NA, NA]],
+            ["策略", "版本", "年化收益", "夏普", "最大回撤", "换手", "来源"],
+            rows or [[NA, NA, NA, NA, NA, NA, NA]],
             styles,
         )
     )
@@ -288,10 +289,17 @@ def _factor_section(report: dict[str, Any], styles: dict[str, ParagraphStyle]) -
             str(item.get("month") or NA),
             _num(item.get("rank_ic"), 4),
             _num(item.get("ir")),
+            str(item.get("origin_badge") or NA),
         ]
         for item in report.get("factors") or []
     ]
-    story.append(_table(["因子", "月份", "RankIC", "IR"], rows or [[NA, NA, NA, NA]], styles))
+    story.append(
+        _table(
+            ["因子", "月份", "RankIC", "IR", "来源"],
+            rows or [[NA, NA, NA, NA, NA]],
+            styles,
+        )
+    )
     if not rows:
         story.append(Paragraph("尚未运行因子生命周期月度任务，因子排名暂无。", styles["small"]))
     return story

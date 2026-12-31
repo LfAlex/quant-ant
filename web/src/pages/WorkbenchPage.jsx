@@ -285,7 +285,6 @@ export default function WorkbenchPage() {
   const [rebalance, setRebalance] = useState("monthly");
   const [deal, setDeal] = useState();
   const [fee, setFee] = useState();
-  const [stamp, setStamp] = useState();
   const [slippage, setSlippage] = useState();
   const [participationCap, setParticipationCap] = useState();
   const [initialCash, setInitialCash] = useState();
@@ -413,7 +412,6 @@ export default function WorkbenchPage() {
         setRebalance("monthly");
         setDeal(backtest.deal);
         setFee(backtest.fee);
-        setStamp(backtest.stamp);
         setSlippage(backtest.slippage);
         setParticipationCap(backtest.participation_cap);
         setInitialCash(backtest.initial_cash);
@@ -605,7 +603,6 @@ export default function WorkbenchPage() {
             rebalance,
             deal,
             fee,
-            stamp,
             slippage,
             participation_cap: participationCap,
             initial_cash: initialCash,
@@ -1137,10 +1134,7 @@ export default function WorkbenchPage() {
                   <Form.Item label="成交价"><Select value={deal} onChange={setDeal} allowClear options={DEAL_OPTIONS} placeholder="策略默认" /></Form.Item>
                 </Col>
                 <Col xs={12} md={6}>
-                  <Form.Item label="佣金"><InputNumber value={fee} onChange={setFee} min={0} max={0.01} step={0.0001} style={{ width: "100%" }} placeholder="策略默认" /></Form.Item>
-                </Col>
-                <Col xs={12} md={6}>
-                  <Form.Item label="印花税"><InputNumber value={stamp} onChange={setStamp} min={0} max={0.01} step={0.0001} style={{ width: "100%" }} placeholder="策略默认" /></Form.Item>
+                  <Form.Item label="佣金乘子" tooltip="基准费率按制度参数时间表取值，1.0 为基准"><InputNumber value={fee} onChange={setFee} min={1} max={10} step={0.1} style={{ width: "100%" }} placeholder="策略默认" /></Form.Item>
                 </Col>
                 <Col xs={12} md={6}>
                   <Form.Item label="滑点"><InputNumber value={slippage} onChange={setSlippage} min={0} max={0.1} step={0.0005} style={{ width: "100%" }} placeholder="策略默认" /></Form.Item>

@@ -20,7 +20,7 @@ def _market_stats(data: FactorData) -> SimpleNamespace | None:
     up, _, heights = sentiment_factors.limit_flags(data)
     if up.empty:
         return None
-    close = data.raw_close if not data.raw_close.empty else data.qfq_close
+    close = data.raw_close if not data.raw_close.empty else data.hfq_close
     close = sentiment_factors._normalize(close)
     ret = close.div(close.shift(1)) - 1.0
     zt_count = (heights >= 1).sum(axis=1).astype(float)
@@ -82,7 +82,7 @@ def _first_board_success(heights: pd.DataFrame, ret: pd.DataFrame, window: int =
         "计算：涨停家数、1-炸板率、昨日连板股今日涨幅、连板高度四个分量各取过去60个交易日百分位，"
         "按0.3/0.25/0.25/0.2加权后乘100；任一分量不足20个有效观测，当日输出NaN。"
         "炸板率在limit_pool缺失日用最高价触及涨停但收盘未封测算。"
-        "数据：limit_pool、raw/qfq日线OHLC与is_st；收盘口径，无集合竞价数据故不提供开盘口径。"
+        "数据：limit_pool、raw/hfq日线OHLC与is_st；收盘口径，无集合竞价数据故不提供开盘口径。"
         "判断意义：分数越高代表涨停扩散、封板稳、溢价强、高度打开，用于仓位与风格切换。"
     ),
     category="alt",
@@ -115,7 +115,7 @@ def emotion_score(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：昨日涨停股今日收盘平均涨幅。"
         "计算：以涨停状态机识别t-1日涨停（含复现口径），统计其close_t/close_{t-1}-1的均值；"
         "当日无昨日涨停股输出NaN。收盘口径，无竞价数据不提供open口径。"
-        "数据：limit_pool优先、raw/qfq收盘价兜底；按日期广播到全部股票。"
+        "数据：limit_pool优先、raw/hfq收盘价兜底；按日期广播到全部股票。"
         "判断意义：溢价越高说明打板赚钱效应越强，用于评估接力环境。"
     ),
     category="alt",
@@ -137,7 +137,7 @@ def limit_premium_y1(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：昨日连板股今日收盘平均涨幅。"
         "计算：以涨停状态机识别t-1日连板高度≥2的股票，统计其close_t/close_{t-1}-1的均值；"
         "当日无昨日连板股输出NaN。收盘口径，无竞价数据不提供open口径。"
-        "数据：limit_pool优先、raw/qfq收盘价兜底；按日期广播到全部股票。"
+        "数据：limit_pool优先、raw/hfq收盘价兜底；按日期广播到全部股票。"
         "判断意义：连板溢价反映高位接力意愿，收缩通常先于情绪退潮。"
     ),
     category="alt",
@@ -159,7 +159,7 @@ def limit_premium_y2(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：滚动20个交易日内首板股次日收涨的比例。"
         "计算：识别连板高度=1的首板事件，次日收盘涨幅>0记成功；"
         "统计窗口内次日收益已实现的事件，除以事件数；当日无事件输出NaN。"
-        "数据：limit_pool优先、raw/qfq收盘价兜底；按日期广播到全部股票，收盘口径。"
+        "数据：limit_pool优先、raw/hfq收盘价兜底；按日期广播到全部股票，收盘口径。"
         "判断意义：比例持续走高说明首板赚钱效应扩散，走低代表打板亏钱效应上升。"
     ),
     category="alt",

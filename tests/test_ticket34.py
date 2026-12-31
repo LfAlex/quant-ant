@@ -295,7 +295,7 @@ def _sector_data() -> tuple[FactorData, pd.DatetimeIndex]:
         ]
     )
     data = FactorData(
-        qfq_close=close,
+        hfq_close=close,
         amount=amount,
         turnover_rate=turnover,
         concept_member=members,

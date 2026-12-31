@@ -22,6 +22,7 @@ import {
 import { ReloadOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
 import EChart from "../components/EChart.jsx";
+import OriginBadge from "../components/OriginBadge.jsx";
 import StockKLineChart, { shiftDate } from "../components/StockKLineChart.jsx";
 import StockLink from "../components/StockLink.jsx";
 import {
@@ -423,7 +424,7 @@ function SymbolDrawer({ portfolio, symbolItem, onClose }) {
             <StockKLineChart
               symbol={symbolItem.symbol}
               period="day"
-              adjust="qfq"
+              adjust="hfq"
               realtime={false}
               indicators={{ ma: true }}
               start={portfolio?.start_date ? shiftDate(portfolio.start_date, -60) : undefined}
@@ -786,6 +787,7 @@ export default function PortfolioPage() {
             <Typography.Title level={4} style={{ margin: 0 }}>
               模拟组合
             </Typography.Title>
+            {detail ? <OriginBadge item={detail} /> : null}
             <Text type="secondary">
               自动跟随启用策略，按实际信号次日开盘回放，含佣金、印花税与滑点；研究口径，不构成实盘成交。
             </Text>

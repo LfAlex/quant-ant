@@ -25,6 +25,7 @@ from psycopg.rows import dict_row
 
 from quant.api.review_cache import review_cached, review_version
 from quant.backtest.hit_tracking import hit_rate_summary, hit_rate_timeseries
+from quant.backtest.market_rules import load_rule_book
 from quant.backtest.strategy_runner import (
     BacktestCancelled,
     StrategyRunSettings,
@@ -35,6 +36,7 @@ from quant.core.config import get_settings
 from quant.core.db import connect
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
+from quant.data.adjust import AdjustModeForbidden
 from quant.data.calendar import latest_trade_date as _calendar_latest_trade_date
 from quant.data.events import load_events
 from quant.data.ingestion.baostock_adapter import BaostockAdapter
@@ -115,6 +117,7 @@ from quant.strategy.config import SavedStrategy, StrategyConfig
 from quant.strategy.confirm import confirm_payload
 from quant.strategy.engine import ConfigurableStrategy
 from quant.strategy.feasibility import FeasibilityGate, require_feasible
+from quant.strategy.origin import factor_origin_payload, strategy_origin_payload
 from quant.strategy.store import (
     ANY_OWNER,
     StoredStrategy,
@@ -187,7 +190,14 @@ class Repository(Protocol):
 
     def list_industries(self) -> list[str]: ...
 
-    def list_strategies(self, status: str | None = None) -> list[dict[str, Any]]: ...
+    def list_strategies(
+        self,
+        status: str | None = None,
+        *,
+        origin: str | None = None,
+        last_editor: str | None = None,
+        has_ai_factor: bool | None = None,
+    ) -> list[dict[str, Any]]: ...
 
     def strategy_library(self) -> dict[str, Any]: ...
 
@@ -234,7 +244,7 @@ class Repository(Protocol):
     ) -> dict[str, Any]: ...
 
     def factors(
-        self, category: str | None = None, q: str | None = None
+        self, category: str | None = None, q: str | None = None, origin: str | None = None
     ) -> list[dict[str, Any]]: ...
 
     def create_factor(self, data: Mapping[str, Any]) -> dict[str, Any]: ...
@@ -332,7 +342,7 @@ class Repository(Protocol):
         ma_windows: tuple[int, ...] | None = None,
     ) -> dict[str, Any]: ...
 
-    def stock_intraday(self, symbol: str) -> dict[str, Any]: ...
+    def stock_intraday(self, symbol: str, day: date | None = None) -> dict[str, Any]: ...
 
     def stock_chips(
         self, symbol: str, window: int = 120, end: date | None = None
@@ -683,17 +693,30 @@ class PgRepository:
         self,
         status: str | None = None,
         owner_id: int | None = None,
+        *,
+        origin: str | None = None,
+        last_editor: str | None = None,
+        has_ai_factor: bool | None = None,
     ) -> list[dict[str, Any]]:
         with self._connection() as conn:
             stored = list_strategies(conn, status=status, owner=owner_id or ANY_OWNER)
-        return [_strategy_summary(item) for item in stored]
+            ai_names = _ai_factor_names(conn)
+        rows = [_strategy_summary(item, ai_names) for item in stored]
+        if origin is not None:
+            rows = [row for row in rows if row["origin"] == origin]
+        if last_editor is not None:
+            rows = [row for row in rows if row["last_editor"] == last_editor]
+        if has_ai_factor is not None:
+            rows = [row for row in rows if row["has_ai_factor"] is has_ai_factor]
+        return rows
 
     def strategy_library(self) -> dict[str, Any]:
         from quant.strategy.library import build_library_payload
 
         with self._connection() as conn:
             stored = list_strategies(conn, status=None, owner=ANY_OWNER)
-        strategies = [_strategy_summary(item) for item in stored]
+            ai_names = _ai_factor_names(conn)
+        strategies = [_strategy_summary(item, ai_names) for item in stored]
         runs = self.list_backtest_runs(limit=500)
         return build_library_payload(strategies, runs)
 
@@ -704,9 +727,10 @@ class PgRepository:
     ) -> dict[str, Any]:
         with self._connection() as conn:
             stored = get_strategy(conn, strategy_id)
+            ai_names = _ai_factor_names(conn)
         if stored is None or (owner_id is not None and stored.owner_id != owner_id):
             raise NotFound(f"策略 {strategy_id} 不存在")
-        return _strategy_detail(stored)
+        return _strategy_detail(stored, ai_names)
 
     def create_strategy(
         self,
@@ -767,9 +791,10 @@ class PgRepository:
             if target_status != existing.status:
                 set_strategy_status(conn, saved.strategy_id, target_status)
             updated = get_strategy(conn, saved.strategy_id)
+            ai_names = _ai_factor_names(conn)
         if updated is None:
             raise NotFound(f"策略 {strategy_id} 保存后读取失败")
-        return _strategy_detail(updated)
+        return _strategy_detail(updated, ai_names)
 
     def clone_strategy(
         self,
@@ -838,9 +863,10 @@ class PgRepository:
             if not set_strategy_status(conn, strategy_id, status, feasibility=gate):
                 raise NotFound(f"策略 {strategy_id} 不存在")
             updated = get_strategy(conn, strategy_id)
+            ai_names = _ai_factor_names(conn)
         if updated is None:
             raise NotFound(f"策略 {strategy_id} 状态更新后读取失败")
-        return _strategy_detail(updated)
+        return _strategy_detail(updated, ai_names)
 
     def delete_strategy(self, strategy_id: int, owner_id: int | None = None) -> None:
         with self._connection() as conn:
@@ -1005,12 +1031,20 @@ class PgRepository:
 
     # ---- 因子 ----
 
-    def factors(self, category: str | None = None, q: str | None = None) -> list[dict[str, Any]]:
+    def factors(
+        self,
+        category: str | None = None,
+        q: str | None = None,
+        origin: str | None = None,
+    ) -> list[dict[str, Any]]:
         conditions: list[str] = []
         params: list[Any] = []
         if category:
             conditions.append("category = %s")
             params.append(category)
+        if origin:
+            conditions.append("source_type = %s")
+            params.append(origin)
         search = q.strip().lower() if q else ""
         if search:
             conditions.append(
@@ -1228,12 +1262,18 @@ class PgRepository:
     ) -> dict[str, Any]:
         payload = dict(overrides or {})
         rebalance = str(payload.pop("rebalance", "monthly"))
+        adjust = payload.pop("adjust", None)
+        if adjust not in (None, "hfq"):
+            raise AdjustModeForbidden("ADJUST_MODE_FORBIDDEN: 回测禁用前复权(qfq)，请使用 hfq")
         with self._connection() as conn:
             stored = get_strategy(conn, strategy_id)
             if stored is None or (owner_id is not None and stored.owner_id != owner_id):
                 raise NotFound(f"策略 {strategy_id} 不存在")
             try:
+                universe_index = _normalize_universe_index(payload)
                 symbols = _normalize_backtest_scope(payload)
+                if universe_index is not None and symbols is not None:
+                    raise ValueError("universe_index 与 symbols 不能同时指定")
                 settings = StrategyRunSettings.from_config(
                     stored.config,
                     start=_date_or_none(payload.pop("start", None)),
@@ -1242,7 +1282,14 @@ class PgRepository:
                 )
             except (TypeError, ValueError) as exc:
                 raise ValueError(str(exc)) from exc
-            run_params = _run_params(settings, rebalance, symbols=symbols)
+            rule_book = load_rule_book(conn)
+            run_params = _run_params(
+                settings,
+                rebalance,
+                symbols=symbols,
+                universe_index=universe_index,
+                rule_set_hash=rule_book.hash,
+            )
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO backtest_run (strategy_id, params, status) "
@@ -1286,10 +1333,13 @@ class PgRepository:
                     )
         if run_id < 0:
             raise RuntimeError("backtest_run 插入未返回 run_id")
+        thread_kwargs: dict[str, Any] = {"symbols": symbols}
+        if universe_index is not None:
+            thread_kwargs["universe_index"] = universe_index
         thread = threading.Thread(
             target=self._execute_backtest,
             args=(run_id, strategy_id, settings, rebalance, task_id),
-            kwargs={"symbols": symbols},
+            kwargs=thread_kwargs,
             name=f"backtest-{run_id}",
             daemon=True,
         )
@@ -1308,8 +1358,9 @@ class PgRepository:
         task_id: int | None = None,
         *,
         symbols: Sequence[str] | None = None,
+        universe_index: str | None = None,
     ) -> None:
-        params = _run_params(settings, rebalance, symbols=symbols)
+        params = _run_params(settings, rebalance, symbols=symbols, universe_index=universe_index)
         strategy_name: str | None = None
         try:
             with self._connection() as conn:
@@ -1317,15 +1368,25 @@ class PgRepository:
                 if stored is None:
                     raise NotFound(f"策略 {strategy_id} 不存在")
                 strategy_name = stored.name
+                rule_book = load_rule_book(conn)
+                params["rule_set_hash"] = rule_book.hash
                 backend = DefaultBackend(conn, self.data_dir)
-                if symbols is None:
+                if symbols is None and universe_index is None:
                     panels, meta, bars, benchmark = backend.backtest_inputs(
                         stored.config, settings.start, settings.end
+                    )
+                elif symbols is None:
+                    panels, meta, bars, benchmark = backend.backtest_inputs(
+                        stored.config,
+                        settings.start,
+                        settings.end,
+                        universe_index=universe_index,
                     )
                 else:
                     panels, meta, bars, benchmark = backend.backtest_inputs(
                         stored.config, settings.start, settings.end, symbols=symbols
                     )
+                _apply_universe_params(params, bars.attrs.get("universe"))
                 strategy = ConfigurableStrategy(
                     stored.config,
                     factor_panels=panels,
@@ -1361,16 +1422,20 @@ class PgRepository:
                 rebalance=rebalance,
                 should_cancel=should_cancel,
                 on_progress=on_progress,
+                rule_book=rule_book,
             )
             payload = cast(dict[str, Any], jsonable(result.to_dict()))
+            payload["universe"] = bars.attrs.get("universe")
             n_trials = prior_trials + 1
             if n_trials >= 2:
-                from quant.backtest.performance import PerformanceCalculator
+                from quant.backtest.multiple_testing import dsr as deflated_sharpe_ratio
 
                 metrics_payload = payload.setdefault("metrics", {})
-                metrics_payload["dsr"] = PerformanceCalculator(
-                    risk_free_rate=settings.risk_free_rate
-                ).calculate_dsr(float(metrics_payload.get("sharpe_ratio") or 0.0), n_trials)
+                metrics_payload["dsr"] = deflated_sharpe_ratio(
+                    result.daily_returns,
+                    n_trials=n_trials,
+                    risk_free_rate=settings.risk_free_rate,
+                ).value
             payload["nav"] = [
                 {
                     "date": cast(pd.Timestamp, pd.Timestamp(cast(Any, idx))).strftime("%Y-%m-%d"),
@@ -2490,9 +2555,9 @@ class PgRepository:
                 symbol, snapshots, period, adjust, ma_windows=ma_windows
             )
 
-    def stock_intraday(self, symbol: str) -> dict[str, Any]:
+    def stock_intraday(self, symbol: str, day: date | None = None) -> dict[str, Any]:
         with self._connection() as conn:
-            return StockDetailService(conn, self.data_dir).intraday(symbol)
+            return StockDetailService(conn, self.data_dir).intraday(symbol, day)
 
     def stock_chips(
         self, symbol: str, window: int = 120, end: date | None = None
@@ -2887,7 +2952,10 @@ class PgRepository:
                 params,
             )
             rows = cur.fetchall()
-        return [_paper_summary(dict(row)) for row in rows]
+            badges = _strategy_badges(conn, [int(row["strategy_id"]) for row in rows])
+        return [
+            {**_paper_summary(dict(row)), **badges.get(int(row["strategy_id"]), {})} for row in rows
+        ]
 
     def paper_portfolio_detail(
         self,
@@ -3020,6 +3088,7 @@ class PgRepository:
                 (portfolio_id,),
             )
             stats = {item["symbol"]: dict(item) for item in cur.fetchall()}
+            badge = _strategy_badges(conn, [int(row["strategy_id"])])
         position_map = {item["symbol"]: item for item in positions}
         symbols: list[dict[str, Any]] = []
         for symbol, stat in stats.items():
@@ -3065,6 +3134,7 @@ class PgRepository:
         )
         return {
             **_paper_summary(dict(row)),
+            **badge.get(int(row["strategy_id"]), {}),
             "nav": nav,
             "positions": positions,
             "trades": trades,
@@ -3448,13 +3518,42 @@ def _normalize_backtest_scope(payload: dict[str, Any]) -> list[str] | None:
     return symbols or None
 
 
+def _normalize_universe_index(payload: dict[str, Any]) -> str | None:
+    """剥离并校验指数池代码；None 表示不使用指数池。"""
+    raw = payload.pop("universe_index", None)
+    if raw is None or raw == "":
+        return None
+    text = str(raw).strip().upper()
+    if not re.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", text):
+        raise ValueError(f"指数代码格式错误：{text}；示例 000300.SH")
+    return text
+
+
+def _apply_universe_params(
+    params: dict[str, Any], universe: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """把后端解析出的股票池来源写进回测参数快照。"""
+    if not universe:
+        return params
+    params["universe_source"] = universe.get("source")
+    params["universe_label"] = universe.get("label")
+    params["index_code"] = universe.get("index_code")
+    params["member_snap_date"] = universe.get("member_snap_date")
+    params["universe_size"] = universe.get("size")
+    params["industry_version"] = universe.get("industry_version")
+    params["all_market"] = universe.get("source") == "all"
+    return params
+
+
 def _run_params(
     settings: StrategyRunSettings,
     rebalance: str,
     *,
     symbols: Sequence[str] | None = None,
+    universe_index: str | None = None,
+    rule_set_hash: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    params = {
         "start": settings.start.isoformat(),
         "end": settings.end.isoformat(),
         "rebalance": rebalance,
@@ -3464,9 +3563,18 @@ def _run_params(
         "slippage": settings.slippage,
         "participation_cap": settings.participation_cap,
         "deal": settings.deal,
+        "adjust": "hfq",
+        "dividend_tax_rate": settings.dividend_tax_rate,
         "symbols": list(symbols or []),
-        "all_market": symbols is None,
+        "universe_index": universe_index,
+        "universe_source": (
+            "explicit" if symbols is not None else ("index" if universe_index else "all")
+        ),
+        "all_market": symbols is None and universe_index is None,
     }
+    if rule_set_hash is not None:
+        params["rule_set_hash"] = rule_set_hash
+    return params
 
 
 def _factor_lineage_entry(
@@ -3532,7 +3640,17 @@ def _assess_replay(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"consistent": consistent, "notes": notes}
 
 
-def _strategy_summary(stored: StoredStrategy) -> dict[str, Any]:
+def _strategy_summary(
+    stored: StoredStrategy, ai_factor_names: frozenset[str] | set[str] = frozenset()
+) -> dict[str, Any]:
+    origin = strategy_origin_payload(
+        config=stored.config,
+        origin=stored.origin,
+        last_editor=stored.last_editor,
+        ai_campaign_id=stored.ai_campaign_id,
+        ai_trial_id=stored.ai_trial_id,
+        ai_factor_names=ai_factor_names,
+    )
     return {
         "strategy_id": stored.strategy_id,
         "name": stored.name,
@@ -3540,6 +3658,7 @@ def _strategy_summary(stored: StoredStrategy) -> dict[str, Any]:
         "status": stored.status,
         "config_hash": stored.config.config_hash,
         "created_at": jsonable(stored.created_at),
+        **origin,
     }
 
 
@@ -3553,16 +3672,56 @@ def _saved_strategy(saved: SavedStrategy) -> dict[str, Any]:
     }
 
 
-def _strategy_detail(stored: StoredStrategy) -> dict[str, Any]:
-    detail = _strategy_summary(stored)
+def _strategy_detail(
+    stored: StoredStrategy, ai_factor_names: frozenset[str] | set[str] = frozenset()
+) -> dict[str, Any]:
+    detail = _strategy_summary(stored, ai_factor_names)
     detail["config"] = stored.config.to_dict()
     detail["lineage"] = stored.lineage
     return jsonable(detail)
 
 
+def _ai_factor_names(conn: Connection) -> set[str]:
+    """已注册的 AI 因子名（`factor_registry.source_type='ai'`）；无表时按空集处理。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('factor_registry')")
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            return set()
+        cur.execute("SELECT name FROM factor_registry WHERE source_type = 'ai'")
+        return {str(item[0]) for item in cur.fetchall()}
+
+
+def _strategy_badges(conn: Connection, strategy_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """按策略 id 批量取来源徽标载荷（列表页整批一次查询）。"""
+    ids = sorted({int(item) for item in strategy_ids})
+    if not ids:
+        return {}
+    ai_names = _ai_factor_names(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT strategy_id, origin, last_editor, config, ai_campaign_id, ai_trial_id "
+            "FROM strategy_config WHERE strategy_id = ANY(%s)",
+            (ids,),
+        )
+        rows = cur.fetchall()
+    return {
+        int(row[0]): strategy_origin_payload(
+            config=row[3] or {},
+            origin=row[1],
+            last_editor=row[2],
+            ai_campaign_id=row[4],
+            ai_trial_id=row[5],
+            ai_factor_names=ai_names,
+        )
+        for row in rows
+    }
+
+
 def _factor_row(row: Sequence[Any]) -> dict[str, Any]:
     metadata = jsonable(row[11]) if row[11] else {}
     metadata = metadata if isinstance(metadata, dict) else {}
+    source_type = str(row[8])
     return {
         "factor_id": int(row[0]),
         "name": str(row[1]),
@@ -3572,12 +3731,13 @@ def _factor_row(row: Sequence[Any]) -> dict[str, Any]:
         "func_name": str(row[3]),
         "version": int(row[6]),
         "status": str(row[7]),
-        "source_type": str(row[8]),
+        "source_type": source_type,
         "params": jsonable(row[4]) if row[4] else {},
         "preprocess": jsonable(row[5]) if row[5] else [],
         "metadata": metadata,
         "rule_version": str(metadata.get("rule_version") or f"v{int(row[6])}"),
         "data_missing_flags": list(metadata.get("data_missing_flags") or []),
+        **factor_origin_payload(source_type),
     }
 
 
@@ -3599,6 +3759,7 @@ def _factor_summary(
         "metadata": spec.metadata,
         "rule_version": str(spec.metadata.get("rule_version") or f"v{spec.version}"),
         "data_missing_flags": list(spec.metadata.get("data_missing_flags") or []),
+        **factor_origin_payload(source_type),
     }
 
 

@@ -20,7 +20,7 @@ from quant.factor.factors import weekly as weekly_factors
 
 
 def _open_panel(data: FactorData) -> pd.DataFrame:
-    return data.qfq_open if not data.qfq_open.empty else data.raw_open
+    return data.hfq_open if not data.hfq_open.empty else data.raw_open
 
 
 @register_factor_decorator(
@@ -30,7 +30,7 @@ def _open_panel(data: FactorData) -> pd.DataFrame:
         "定义：超跌末端出现收阳确认的反弹候选。"
         "计算：BIAS20 当日截面百分位<5%（且该股累计≥250个有效观测）、RSI14<30、收阳、"
         "成交量<前60日均量（不含当日）的50%；全部满足输出1，否则0，数据不足输出NaN。"
-        "数据：FactorData.qfq_close/qfq_open/volume与raw_open兜底。"
+        "数据：FactorData.hfq_close/hfq_open/volume与raw_open兜底。"
         "判断意义：1代表跌深、超卖且缩量后首根阳线，是超跌反弹的候选买点（非必然反弹）。"
     ),
     category="tech",
@@ -47,7 +47,7 @@ def s26_oversold_rebound(data: FactorData, params: dict[str, Any]) -> pd.DataFra
     rsi_threshold = float(params.get("rsi_threshold", 30.0))
     vol_window = int(params.get("vol_window", 60))
     vol_ratio = float(params.get("vol_ratio", 0.5))
-    close, volume = data.qfq_close, data.volume
+    close, volume = data.hfq_close, data.volume
     open_ = _open_panel(data)
     if close.empty or volume.empty or open_.empty:
         return pd.DataFrame()
@@ -83,7 +83,7 @@ def s26_oversold_rebound(data: FactorData, params: dict[str, Any]) -> pd.DataFra
         "计算：最近1—5日内出现 gap_up，且缺口上沿=缺口日前一日最高价；"
         "其间收盘价始终高于缺口上沿、当日最低价高于上沿、收盘高于上沿且收阳，输出1；否则0，数据不足NaN。"
         "上沿按收盘口径判定回补（不含盘中影线），不使用未来K线。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close/qfq_open前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close/hfq_open后复权日线面板。"
         "判断意义：1代表缺口支撑有效且价格重新走强，用于缺口战法的回踩入场。"
     ),
     category="tech",
@@ -93,7 +93,7 @@ def s26_oversold_rebound(data: FactorData, params: dict[str, Any]) -> pd.DataFra
 )
 def s27_gap_reclaim(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     max_wait = int(params.get("max_wait", 5))
-    high, low, close = data.qfq_high, data.qfq_low, data.qfq_close
+    high, low, close = data.hfq_high, data.hfq_low, data.hfq_close
     open_ = _open_panel(data)
     if high.empty or low.empty or close.empty or open_.empty:
         return pd.DataFrame()
@@ -143,7 +143,7 @@ def _triple_screen(
         "定义：周线定势 + 日线回调的三重滤网候选买点。"
         "计算：周线HIST>0、周线收盘>MA30周、日线收盘距EMA13在±2%内、日线RSI14<50；"
         "全部满足输出1，否则0，任一层数据不足输出NaN。周线值在周结束后后移一根日线可见。"
-        "数据：FactorData.qfq_close前复权日线面板（周线重采样）与EMA13/RSI14。"
+        "数据：FactorData.hfq_close后复权日线面板（周线重采样）与EMA13/RSI14。"
         "判断意义：1代表中期向上且短期回调到位，是三重滤网的日线回踩候选。"
     ),
     category="tech",
@@ -173,7 +173,7 @@ def s30_triple_screen(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：MACD底背离或价跌量缩确认日，且短期相对强度未创新低。"
         "计算：macd_bottom_divergence=1 或 price_low_volume_shrink=1，且RPS20≥前20日RPS20最低值；"
         "同时满足输出1，否则0，背离或RPS数据不足输出NaN。"
-        "数据：FactorData.qfq_close/qfq_low/qfq_high/volume前复权面板。"
+        "数据：FactorData.hfq_close/hfq_low/hfq_high/volume后复权面板。"
         "判断意义：1代表下跌动能衰竭的确认日，用于背离类反转买入。"
     ),
     category="tech",
@@ -183,7 +183,7 @@ def s30_triple_screen(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 )
 def s33_divergence(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     window = int(params.get("rps_window", 20))
-    close = data.qfq_close
+    close = data.hfq_close
     if close.empty:
         return pd.DataFrame()
     bottom = divergence_factors.macd_bottom_divergence(data, {})

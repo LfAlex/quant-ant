@@ -193,7 +193,7 @@ start_web() {
     echo "$pid" >"$WEB_PID"
 
     if wait_port "$WEB_PORT" 40; then
-        info "Web   已启动  pid $pid  http://127.0.0.1:$WEB_PORT  (监听 $WEB_HOST，日志 $WEB_LOG)"
+        info "Web   已启动  pid $pid  http://127.0.0.1:$WEB_PORT  (监听 ${WEB_HOST}，日志 $WEB_LOG)"
         return 0
     fi
     err "Web 40 秒内未监听 ${WEB_PORT}，最近日志："
@@ -296,7 +296,7 @@ cmd_lan() {
     local ip
     if [ -n "$(port_pids "$API_PORT")" ] \
         && curl -s -o /dev/null -m 3 "http://127.0.0.1:$API_PORT/healthz" 2>/dev/null; then
-        info "API   已在监听 $API_PORT，复用现有进程"
+        info "API   已在监听 ${API_PORT}，复用现有进程"
     else
         info "API   未就绪，先启动本机 API ..."
         start_api || return 1
@@ -313,7 +313,7 @@ cmd_lan() {
     else
         info "未取到局域网 IP：用 ipconfig getifaddr en0 查看后访问 http://<IP>:$WEB_PORT"
     fi
-    info "API 仍只监听 127.0.0.1:$API_PORT，由 Vite 代理 /api、/healthz、/ws。"
+    info "API 仍只监听 127.0.0.1:${API_PORT}，由 Vite 代理 /api、/healthz、/ws。"
 }
 
 usage() {

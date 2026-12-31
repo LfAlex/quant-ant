@@ -140,7 +140,7 @@ def compute_hit_tracking(
     """计算榜单事后表现（纯函数，不读写库）。
 
     signals: 至少含 trade_date/symbol，strategy_id 缺省为 0；也接受 Signal 序列。
-    bars: 长表，含 symbol/date/open/close；可选 qfq_open/qfq_close 用于复权收益，
+    bars: 长表，含 symbol/date/open/close；可选 hfq_open/hfq_close 用于复权收益，
           volume/tradestatus/isST 用于停牌与 ST 涨停判断。
     benchmark: 含 date/open/close 的指数日线。
     """
@@ -468,8 +468,8 @@ def _normalize_bars(bars: pd.DataFrame | None) -> pd.DataFrame:
     else:
         frame["is_st"] = False
 
-    frame["adj_open"] = _adjusted_column(frame, "qfq_open", "open")
-    frame["adj_close"] = _adjusted_column(frame, "qfq_close", "close")
+    frame["adj_open"] = _adjusted_column(frame, "hfq_open", "open")
+    frame["adj_close"] = _adjusted_column(frame, "hfq_close", "close")
 
     return cast(pd.DataFrame, frame.reset_index(drop=True)[columns])
 
@@ -726,7 +726,8 @@ def backfill_hit_tracking(
 ) -> HitBackfillResult:
     """回填历史榜单胜率：读信号 → 本地行情 → 计算 → parquet → 回写 strategy_signal。
 
-    调用方负责 commit；同区间重复执行结果一致（parquet 覆盖、DB 覆盖）。
+    adjust=True 时使用后复权（hfq），不再使用前复权；调用方负责 commit；
+    同区间重复执行结果一致（parquet 覆盖、DB 覆盖）。
     """
     cfg = settings or HitTrackingSettings()
     signals = _load_signals(conn, strategy_id=strategy_id, start=start, end=end)
@@ -760,7 +761,7 @@ def backfill_hit_tracking(
         raw = cast(pd.DataFrame, raw.copy())
         raw["date"] = cast(pd.Series, raw["date"]).map(_as_date)
         adjusted = (
-            cast(pd.DataFrame, engine.calculate_qfq(str(symbol), raw))
+            cast(pd.DataFrame, engine.calculate_hfq(str(symbol), raw))
             if engine is not None
             else raw
         )

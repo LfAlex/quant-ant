@@ -380,7 +380,7 @@ def test_repository_status_route_uses_gate_without_creating_version() -> None:
 
     conn, cursor = mock_conn()
     retired_row = (*row[:-1], "retired")
-    cursor.fetchone.side_effect = [row, retired_row]
+    cursor.fetchone.side_effect = [row, retired_row, (None,)]
     cursor.rowcount = 1
     repo = PgRepository(connect_fn=lambda: conn)
 
@@ -404,7 +404,7 @@ def test_revised_threshold_saves_as_new_version_with_derived_from() -> None:
     stale["filters"]["factor_min"] = {ROE: 1.0, PE: 0.6, TO: 0.4}
 
     conn, cursor = mock_conn()
-    cursor.fetchone.side_effect = [(18, 2, stale), (25,)]
+    cursor.fetchone.side_effect = [(18, 2, stale, "manual", None, None), (25,)]
 
     saved = save_strategy_config(
         conn,

@@ -233,6 +233,7 @@ TABLES = (
     "paper_portfolio_trade",
     "stock",
     "factor_registry",
+    "market_rule_version",
 )
 
 
@@ -263,6 +264,9 @@ def pg() -> Iterator[psycopg.Connection]:
             cur.execute(f"CREATE SCHEMA {SCHEMA}")
             for table in TABLES:
                 cur.execute(f"CREATE TABLE {SCHEMA}.{table} (LIKE public.{table} INCLUDING ALL)")
+            cur.execute(
+                f"INSERT INTO {SCHEMA}.market_rule_version SELECT * FROM public.market_rule_version"
+            )
         conn = _connect_with_search_path(get_settings().database_url)()
         yield conn
     finally:

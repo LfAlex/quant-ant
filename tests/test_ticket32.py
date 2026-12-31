@@ -187,10 +187,10 @@ def _market() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Series]:
             {
                 "date": day.date(),
                 "symbol": symbol,
-                "qfq_open": float(close.at[day, symbol]) * 0.999,
-                "qfq_high": float(close.at[day, symbol]) * 1.01,
-                "qfq_low": float(close.at[day, symbol]) * 0.99,
-                "qfq_close": float(close.at[day, symbol]),
+                "hfq_open": float(close.at[day, symbol]) * 0.999,
+                "hfq_high": float(close.at[day, symbol]) * 1.01,
+                "hfq_low": float(close.at[day, symbol]) * 0.99,
+                "hfq_close": float(close.at[day, symbol]),
                 "volume": 1_000_000.0,
             }
             for day in days

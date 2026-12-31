@@ -555,7 +555,7 @@ def test_save_same_config_is_idempotent_and_bumps_version_on_change():
     conn, cursor = mock_conn()
     config = get_factory_config("多因子综合v1")
 
-    cursor.fetchone.side_effect = [(7, 2, config.to_dict())]
+    cursor.fetchone.side_effect = [(7, 2, config.to_dict(), "manual", None, None)]
     saved = save_strategy_config(conn, config)
     assert saved.created is False
     assert saved.strategy_id == 7
@@ -564,7 +564,7 @@ def test_save_same_config_is_idempotent_and_bumps_version_on_change():
     changed_data = config.to_dict()
     changed_data["selection"]["top_n"] = 25
     changed = StrategyConfig.from_dict(changed_data)
-    cursor.fetchone.side_effect = [(7, 2, config.to_dict()), (8,)]
+    cursor.fetchone.side_effect = [(7, 2, config.to_dict(), "manual", None, None), (8,)]
     saved2 = save_strategy_config(conn, changed)
     assert saved2.created is True
     assert saved2.version == 3
@@ -576,7 +576,7 @@ def test_save_active_version_retires_previous_active_same_name():
     changed_data = config.to_dict()
     changed_data["selection"]["top_n"] = 25
     changed = StrategyConfig.from_dict(changed_data)
-    cursor.fetchone.side_effect = [(7, 2, config.to_dict()), (8,)]
+    cursor.fetchone.side_effect = [(7, 2, config.to_dict(), "manual", None, None), (8,)]
 
     saved = save_strategy_config(conn, changed, status="active")
 

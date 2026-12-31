@@ -21,6 +21,7 @@ import pandas as pd
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.backtest.market_rules import RuleSetMissing, resolve_rule
 from quant.core.logger import logger
 from quant.data.industry import get_industry_at
 from quant.strategy.config import ExitRules
@@ -850,10 +851,16 @@ def rebuild_paper_portfolios(
                 )
                 row = cur.fetchone()
             initial_cash = float(row[0]) if row else float(config.backtest.initial_cash)
+            try:
+                rule = resolve_rule(conn, board="sh_main", trade_date=as_of)
+            except RuleSetMissing as exc:
+                summary.error = str(exc)
+                summaries.append(summary.to_dict())
+                continue
             settings = PaperSettings(
                 initial_cash=initial_cash,
-                fee=float(config.backtest.fee),
-                stamp=float(config.backtest.stamp),
+                fee=float(rule.commission_rate),
+                stamp=float(rule.stamp_tax_rate),
                 slippage=float(config.backtest.slippage),
             )
             signals_all = _load_signals(conn, stored.strategy_id, raw_start, as_of)

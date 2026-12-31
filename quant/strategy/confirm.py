@@ -190,13 +190,13 @@ def next_day_outcomes(
 ) -> pd.DataFrame:
     """候选信号 × 日线 → 次日跳空/量比/收益。
 
-    prices 需含 date/symbol/qfq_open/qfq_close/amount；以信号日收盘为基准，
+    prices 需含 date/symbol/hfq_open/hfq_close/amount；以信号日收盘为基准，
     取该股票下一个有行情的交易日计算实现值。
     """
     if signals is None or signals.empty or prices is None or prices.empty:
         return pd.DataFrame(columns=pd.Index(_HISTORY_COLUMNS))
 
-    required = {"date", "symbol", "qfq_open", "qfq_close", "amount"}
+    required = {"date", "symbol", "hfq_open", "hfq_close", "amount"}
     missing = required - set(prices.columns)
     if missing:
         raise ValueError(f"行情缺少列 {sorted(missing)}")
@@ -206,7 +206,7 @@ def next_day_outcomes(
     signal_frame["symbol"] = signal_frame["symbol"].astype(str)
     by_symbol = {symbol: group for symbol, group in signal_frame.groupby("symbol", sort=False)}
 
-    price_frame = prices[["date", "symbol", "qfq_open", "qfq_close", "amount"]].copy()
+    price_frame = prices[["date", "symbol", "hfq_open", "hfq_close", "amount"]].copy()
     price_frame["date"] = [_as_date(value) for value in price_frame["date"]]
     price_frame["symbol"] = price_frame["symbol"].astype(str)
 
@@ -217,8 +217,8 @@ def next_day_outcomes(
             continue
         group = group.sort_values("date")
         dates = list(group["date"])
-        opens = _numeric(group["qfq_open"]).to_numpy(dtype=float)
-        closes = _numeric(group["qfq_close"]).to_numpy(dtype=float)
+        opens = _numeric(group["hfq_open"]).to_numpy(dtype=float)
+        closes = _numeric(group["hfq_close"]).to_numpy(dtype=float)
         amounts = _numeric(group["amount"]).to_numpy(dtype=float)
         for record in candidates.itertuples(index=False):
             signal_date = record.trade_date

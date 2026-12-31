@@ -43,7 +43,7 @@ class _FakeCursor:
     def execute(self, sql: str, params: Any = None) -> None:
         text = " ".join(sql.split())
         if "FROM strategy_config" in text:
-            self._rows = [(2, "institution_cluster", 3)]
+            self._rows = [(2, "institution_cluster", 3, "manual", "manual", {}, None, None)]
         elif "FROM backtest_run" in text:
             self._rows = [
                 (

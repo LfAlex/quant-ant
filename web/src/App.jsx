@@ -58,6 +58,10 @@ const PortfolioPage = lazy(() => import("./pages/PortfolioPage.jsx"));
 const AlertsPage = lazy(() => import("./pages/AlertsPage.jsx"));
 const DataQualityPage = lazy(() => import("./pages/DataQualityPage.jsx"));
 const ResearchPage = lazy(() => import("./pages/ResearchPage.jsx"));
+const LabCampaignsPage = lazy(() => import("./pages/LabCampaignsPage.jsx"));
+const LabCampaignPage = lazy(() => import("./pages/LabCampaignPage.jsx"));
+const LabTrialPage = lazy(() => import("./pages/LabTrialPage.jsx"));
+const LabPublishPage = lazy(() => import("./pages/LabPublishPage.jsx"));
 const AiReviewPage = lazy(() => import("./pages/AiReviewPage.jsx"));
 const AdminUsersPage = lazy(() => import("./pages/admin/AdminUsersPage.jsx"));
 const AdminRolesPage = lazy(() => import("./pages/admin/AdminRolesPage.jsx"));
@@ -104,6 +108,8 @@ const NAV_GROUPS = [
       { key: "/factors", label: "因子管理" },
       { key: "/strategy", label: "策略配置" },
       { key: "/strategy-library", label: "战法库" },
+      { key: "/lab", label: "AI 研究" },
+      { key: "/lab/publish", label: "发布中心" },
       { key: "/backtest", label: "回测报告" },
       { key: "/portfolio", label: "模拟组合" },
       { key: "/research", label: "研究笔记" },
@@ -174,6 +180,16 @@ export function navigationForPath(pathname, navGroups = NAV_GROUPS) {
   const children = navGroups.flatMap((group) => (
     group.children.map((child) => ({ group, child }))
   ));
+  const labDetail = /^\/lab\/(campaigns|trials)\//.exec(pathname);
+  if (labDetail) {
+    const lab = children.find(({ child }) => child.key === "/lab");
+    return {
+      selectedKey: "/lab",
+      groupKey: lab?.group.key || "strategy",
+      groupLabel: lab?.group.label || "策略研究",
+      title: labDetail[1] === "trials" ? "候选详情" : "项目详情",
+    };
+  }
   // 先精确匹配；前缀匹配取最长 key，避免 /market-volume 被 /market 抢先命中
   const matched =
     children.find(({ child }) => child.key === pathname) ||
@@ -358,6 +374,10 @@ function Shell() {
                 <Route path="/ai-review" element={<AiReviewPage />} />
                 <Route path="/strategy" element={<StrategyPage />} />
                 <Route path="/strategy-library" element={<StrategyLibraryPage />} />
+                <Route path="/lab" element={<LabCampaignsPage />} />
+                <Route path="/lab/campaigns/:campaignId" element={<LabCampaignPage />} />
+                <Route path="/lab/trials/:trialId" element={<LabTrialPage />} />
+                <Route path="/lab/publish" element={<LabPublishPage />} />
                 <Route path="/replay" element={<ReplayPage />} />
                 <Route path="/market" element={<MarketPage />} />
                 <Route path="/market-volume" element={<MarketVolumePage />} />

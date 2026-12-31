@@ -108,8 +108,8 @@ class Matcher:
         """注册市场规则。"""
         self.market_rules[rule.market] = rule
 
-    def get_market_rule(self, symbol: str) -> MarketRule:
-        """获取市场规则。"""
+    def get_market_rule(self, symbol: str, trade_date: date | None = None) -> MarketRule:
+        """获取市场规则；trade_date 供按制度时间表解析的子类使用。"""
         # 根据 symbol 判断市场
         if symbol.endswith(".SH"):
             return self.market_rules.get("SH")
@@ -211,7 +211,7 @@ class Matcher:
         fill_base: Decimal | None = None,
     ) -> Order:
         """撮合订单。"""
-        market_rule = self.get_market_rule(order.symbol)
+        market_rule = self.get_market_rule(order.symbol, bar.trade_date)
 
         # 退市日强平
         if bar.is_delisting and bar.last_price is not None:

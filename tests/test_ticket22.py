@@ -57,8 +57,8 @@ def make_bar(
     volume: float = 100000.0,
     tradestatus: int = 1,
     is_st: int = 0,
-    qfq_open: float | None = None,
-    qfq_close: float | None = None,
+    hfq_open: float | None = None,
+    hfq_close: float | None = None,
 ) -> dict[str, object]:
     row: dict[str, object] = {
         "symbol": symbol,
@@ -71,10 +71,10 @@ def make_bar(
     }
     if pre_close is not None:
         row["pre_close"] = pre_close
-    if qfq_open is not None:
-        row["qfq_open"] = qfq_open
-    if qfq_close is not None:
-        row["qfq_close"] = qfq_close
+    if hfq_open is not None:
+        row["hfq_open"] = hfq_open
+    if hfq_close is not None:
+        row["hfq_close"] = hfq_close
     return row
 
 
@@ -145,7 +145,7 @@ def test_stock_beats_benchmark_is_hit():
 
 def test_adjusted_prices_used_for_returns():
     days = CALENDAR[:10]
-    bars = pd.DataFrame([make_bar(day, qfq_open=5.0, qfq_close=5.05) for day in days])
+    bars = pd.DataFrame([make_bar(day, hfq_open=5.0, hfq_close=5.05) for day in days])
     bench = make_benchmark(days, open_price=1000.0, close_price=1000.0)
     rows = compute_hit_tracking(signals_frame(trade_date=CALENDAR[0]), bars, bench)
     row = rows[rows["horizon"] == 1].iloc[0]

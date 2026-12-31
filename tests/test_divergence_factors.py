@@ -86,7 +86,7 @@ def test_divergence_factor_masks_missing_bars():
     close = _panel(values)
     low = close * 0.99
     high = close * 1.01
-    data = FactorData(qfq_close=close, qfq_low=low, qfq_high=high)
+    data = FactorData(hfq_close=close, hfq_low=low, hfq_high=high)
 
     bottom = macd_bottom_divergence(data, {})
     top = macd_top_divergence(data, {})
@@ -98,7 +98,7 @@ def test_divergence_factor_masks_missing_bars():
 
 
 def _volume_panel(close_values: list[float], volume_values: list[float]) -> FactorData:
-    return FactorData(qfq_close=_panel(close_values), volume=_panel(volume_values))
+    return FactorData(hfq_close=_panel(close_values), volume=_panel(volume_values))
 
 
 def test_price_low_volume_shrink_signal():

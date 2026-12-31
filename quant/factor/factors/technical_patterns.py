@@ -15,7 +15,7 @@ from quant.factor.factors.sentiment import limit_flags
 
 def _prices(data: FactorData, field: str) -> pd.DataFrame:
     raw = getattr(data, f"raw_{field}", pd.DataFrame())
-    return raw if not raw.empty else getattr(data, f"qfq_{field}", pd.DataFrame())
+    return raw if not raw.empty else getattr(data, f"hfq_{field}", pd.DataFrame())
 
 
 def _mask_valid(result: pd.DataFrame, *frames: pd.DataFrame) -> pd.DataFrame:
@@ -34,7 +34,7 @@ def _mask_valid(result: pd.DataFrame, *frames: pd.DataFrame) -> pd.DataFrame:
         "定义：识别昨日涨停后，今日放量收阴但收盘仍守住昨收的洗盘观察候选。"
         "计算：同时满足昨日涨停、今日成交量大于此前5日均量的1.5倍、close<open且close>=昨收时输出1，"
         "否则输出0；均量窗口shift(1)不含今日，必要输入不可判定时保留NaN，不包含次日确认逻辑。"
-        "数据：FactorData.limit_pool与raw_close/raw_open（缺失时回退qfq_close/qfq_open）用于涨停和价格判断，"
+        "数据：FactorData.limit_pool与raw_close/raw_open（缺失时回退hfq_close/hfq_open）用于涨停和价格判断，"
         "另使用volume成交量及is_st辅助复现历史涨停。"
         "判断意义：该事件用于区分涨停后的放量分歧是否仍未破坏昨收支撑，是后续确认的候选而非已完成反转信号。"
     ),
@@ -78,8 +78,8 @@ def limit_shakeout(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：识别均线上升趋势中，近期跌停之后出现阳线并收复跌停日收盘价的反包事件。"
         "计算：要求此前1至3日内出现跌停、昨日MA20高于昨日MA60，且今日close>open、close>昨收，"
         "并高于近3日窗口内跌停日收盘价的最大值；满足输出1、否则0，必要输入不足为NaN。"
-        "数据：limit_pool及raw_close/raw_open（缺失回退前复权字段）用于跌停和反包，"
-        "趋势均线优先使用FactorData.qfq_close，limit_flags还使用is_st复现历史跌停。"
+        "数据：limit_pool及raw_close/raw_open（缺失回退后复权字段）用于跌停和反包，"
+        "趋势均线优先使用FactorData.hfq_close，limit_flags还使用is_st复现历史跌停。"
         "判断意义：输出1表示下跌趋势冲击后出现价格修复且原有中期趋势未破，可筛选跌停后的强修复候选。"
     ),
     category="tech",
@@ -95,7 +95,7 @@ def limit_down_reversal(data: FactorData, params: dict[str, Any]) -> pd.DataFram
     _, down, _ = limit_flags(data)
     close = _prices(data, "close")
     open_ = _prices(data, "open")
-    trend_px = data.qfq_close if not data.qfq_close.empty else close
+    trend_px = data.hfq_close if not data.hfq_close.empty else close
     if down.empty or close.empty or open_.empty or trend_px.empty:
         return pd.DataFrame()
 
@@ -124,7 +124,7 @@ def limit_down_reversal(data: FactorData, params: dict[str, Any]) -> pd.DataFram
         "定义：识别120日相对强度处于市场前列且收盘价接近自身120日新高的动量突破事件。"
         "计算：以120日涨跌幅的当日截面百分位作为RPS，要求RPS>=0.90，且close不低于完整120日"
         "滚动最高收盘价的0.95倍；同时满足输出1、否则0，窗口或必要价格不足时输出NaN。"
-        "数据：FactorData.qfq_close前复权收盘价，既用于收益率排名，也用于滚动高点判断。"
+        "数据：FactorData.hfq_close后复权收盘价，既用于收益率排名，也用于滚动高点判断。"
         "判断意义：输出1兼具跨股票相对强势和自身接近新高的绝对趋势确认，可筛选强势延续候选。"
     ),
     category="tech",
@@ -138,7 +138,7 @@ def limit_down_reversal(data: FactorData, params: dict[str, Any]) -> pd.DataFram
 )
 def rps_breakout(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     """RPS 动量突破（1/0）。"""
-    close = data.qfq_close
+    close = data.hfq_close
     if close is None or close.empty:
         return pd.DataFrame()
     window = int(params.get("window", 120))

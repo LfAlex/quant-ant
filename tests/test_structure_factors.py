@@ -32,9 +32,9 @@ def _ohlc(
     highs = [[value] for value in (high or [value + 0.2 for value in closes])]
     lows = [[value] for value in (low or [value - 0.2 for value in closes])]
     return FactorData(
-        qfq_close=_frame(closes_2d),
-        qfq_high=_frame(highs),
-        qfq_low=_frame(lows),
+        hfq_close=_frame(closes_2d),
+        hfq_high=_frame(highs),
+        hfq_low=_frame(lows),
         volume=_frame([[value] for value in volume]) if volume else pd.DataFrame(),
         raw_close=(
             _frame([[value] for value in (raw_close or closes)]) if raw_close else pd.DataFrame()

@@ -21,6 +21,7 @@ import {
   message,
 } from "antd";
 import EChart from "../components/EChart.jsx";
+import OriginBadge from "../components/OriginBadge.jsx";
 import { api, errorText } from "../api.js";
 
 const INDEX_KEYS = new Set(["index", "date", "trade_date"]);
@@ -51,7 +52,9 @@ function formatPreprocess(preprocess) {
 }
 
 export function sourceTypeText(value) {
-  return value === "manual" ? "人工维护" : "系统生成";
+  if (value === "manual") return "人工维护";
+  if (value === "ai") return "AI 生成";
+  return "系统生成";
 }
 
 export function buildFactorPayload(values) {
@@ -147,8 +150,16 @@ function factorColumns(onEdit, onDelete) {
       dataIndex: "source_type",
       width: 110,
       render: (value) => (
-        <Tag color={value === "manual" ? "purple" : "geekblue"}>{sourceTypeText(value)}</Tag>
+        <Tag color={value === "manual" ? "purple" : value === "ai" ? "magenta" : "geekblue"}>
+          {sourceTypeText(value)}
+        </Tag>
       ),
+    },
+    {
+      title: "来源标识",
+      key: "origin_badge",
+      width: 150,
+      render: (_, record) => <OriginBadge item={record} />,
     },
     {
       title: "类别",
@@ -506,9 +517,18 @@ export default function FactorsPage() {
           />
           {factor ? (
             <Space wrap>
-              <Tag color={factor.source_type === "manual" ? "purple" : "geekblue"}>
+              <Tag
+                color={
+                  factor.source_type === "manual"
+                    ? "purple"
+                    : factor.source_type === "ai"
+                      ? "magenta"
+                      : "geekblue"
+                }
+              >
                 {sourceTypeText(factor.source_type)}
               </Tag>
+              <OriginBadge item={factor} />
               <Tag color="blue">{factor.category}</Tag>
               <Typography.Text type="secondary">{factor.func_name}</Typography.Text>
             </Space>

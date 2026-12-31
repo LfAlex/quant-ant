@@ -690,7 +690,7 @@ export default function KLineChartView({
   maWindows = DEFAULT_MA_WINDOWS, fitTrainingRange = false,
   positionCost = null, showCostSegments = false, baseHeight = 390,
   enableDrawing = false, drawingScope = "", savedDrawings = null, savedDrawingsScope = null,
-  onDrawingsChange = null, fillHeight = false,
+  onDrawingsChange = null, fillHeight = false, overlay = null,
 }) {
   const rootRef = useRef(null);
   const chartRef = useRef(null);
@@ -1238,12 +1238,31 @@ export default function KLineChartView({
           minHeight: fillHeight ? 0 : undefined,
         }}>
           <div
-            ref={rootRef}
             style={{
-              flex: "1 1 auto", minWidth: 0, height: fillHeight ? "100%" : height,
-              opacity: loading ? 0.45 : 1,
+              position: "relative",
+              flex: "1 1 auto",
+              minWidth: 0,
+              height: fillHeight ? "100%" : height,
             }}
-          />
+          >
+            <div
+              ref={rootRef}
+              style={{ width: "100%", height: "100%", opacity: loading ? 0.45 : 1 }}
+            />
+            {overlay ? (
+              <div
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  overflow: "hidden",
+                  pointerEvents: "none",
+                  zIndex: 5,
+                }}
+              >
+                {overlay}
+              </div>
+            ) : null}
+          </div>
           {chipColumn ? (
             <div
               data-testid="chip-column"

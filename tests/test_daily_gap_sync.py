@@ -15,7 +15,7 @@ from quant.data.ingestion.daily_sync import (
     iter_symbols_exact_parallel,
     sync_symbol_exact,
 )
-from quant.data.ingestion.orchestrator import SourceOrchestrator
+from quant.data.ingestion.orchestrator import NoDailyDataError, SourceOrchestrator
 from quant.data.store import read_daily, read_daily_range, store_daily
 from quant.tasks.ingest import execute_daily_ingest, normalize_ingest_params
 
@@ -129,6 +129,82 @@ def test_exact_sync_fills_middle_gap_by_requesting_only_missing_day(tmp_path):
     stored = read_daily(tmp_path, SYMBOL)
     assert stored is not None
     assert set(stored["date"]) == days
+
+
+def test_exact_sync_resume_day_uses_local_pre_close(tmp_path):
+    """停牌复牌日：前收应取停牌前最后收盘，而非被适配器置 0。"""
+    store_daily(
+        tmp_path,
+        SYMBOL,
+        pd.DataFrame(
+            {
+                "date": [date(2024, 1, 2), date(2024, 1, 3)],
+                "close": [10.30, 10.30],
+                "high": [10.40, 10.30],
+                "low": [10.10, 10.30],
+                "volume": [1000, None],
+                "tradestatus": [1, 0],
+            }
+        ),
+    )
+    resume = pd.DataFrame(
+        {
+            "date": [date(2024, 1, 4)],
+            "open": [9.50],
+            "high": [9.60],
+            "low": [9.10],
+            "close": [9.27],
+            "volume": [2000],
+            "amount": [1_000_000.0],
+            "turnover_rate": [0.01],
+            "amplitude": [0.0],
+            "pct_change": [0.0],
+            "change": [0.0],
+        }
+    )
+    orchestrator = _FakeOrchestrator(resume)
+
+    item = sync_symbol_exact(
+        orchestrator, tmp_path, SYMBOL, date(2024, 1, 4), date(2024, 1, 4), {date(2024, 1, 4)}
+    )
+
+    assert item[2] == "ok"
+    stored = read_daily_range(tmp_path, SYMBOL, date(2024, 1, 4), date(2024, 1, 4))
+    assert stored.iloc[0]["pct_change"] == pytest.approx(-10.0)
+    assert stored.iloc[0]["change"] == pytest.approx(-1.03)
+    assert stored.iloc[0]["amplitude"] == pytest.approx(4.85)
+
+
+def test_exact_sync_treats_missing_from_all_sources_as_empty(tmp_path):
+    """停牌复牌当日 K 线未发布时，单票应记空数据而非任务失败。"""
+    day = date(2024, 1, 3)
+    store_daily(tmp_path, SYMBOL, _frame([date(2024, 1, 2)]))
+    orchestrator = _FakeOrchestrator(
+        error=NoDailyDataError(f"{SYMBOL} 各可达数据源均无 {day} 日线")
+    )
+
+    item = sync_symbol_exact(orchestrator, tmp_path, SYMBOL, day, day, {day})
+
+    assert item[2] == "empty"
+
+
+def test_exact_sync_single_day_window_uses_local_previous_close(tmp_path):
+    previous_day = date(2024, 1, 2)
+    missing_day = date(2024, 1, 3)
+    store_daily(tmp_path, SYMBOL, _frame([previous_day]))
+    orchestrator = _FakeOrchestrator(_frame([previous_day, missing_day]))
+
+    item = sync_symbol_exact(
+        orchestrator,
+        tmp_path,
+        SYMBOL,
+        missing_day,
+        missing_day,
+        {missing_day},
+    )
+
+    assert item[2] == "ok"
+    assert orchestrator.calls == [(SYMBOL, previous_day, missing_day)]
 
 
 def test_exact_sync_requests_only_consecutive_missing_segments(tmp_path):

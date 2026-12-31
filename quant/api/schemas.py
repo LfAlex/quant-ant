@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, time
 from typing import Any, Literal
 
@@ -33,20 +34,52 @@ class BacktestRunRequest(BaseModel):
     start: date | None = None
     end: date | None = None
     rebalance: Literal["daily", "weekly", "monthly"] = "monthly"
-    fee: float | None = Field(default=None, ge=0, le=0.01)
+    fee: float | None = Field(default=None, ge=1.0, le=10.0)
     stamp: float | None = Field(default=None, ge=0, le=0.01)
     slippage: float | None = Field(default=None, ge=0, le=0.1)
     participation_cap: float | None = Field(default=None, gt=0, le=1)
     initial_cash: float | None = Field(default=None, gt=0)
     deal: Literal["T1_open", "current_bar"] | None = None
+    dividend_tax_rate: float | None = Field(
+        default=None, ge=0, lt=1, description="现金分红统一税率，默认 0"
+    )
+    adjust: str | None = Field(default=None, description="回测口径，仅允许 hfq；qfq 被拒绝")
     symbols: list[str] | None = None
+    universe_index: str | None = Field(
+        default=None, description="指数池代码，如 000300.SH；按回测起始日取历史成分"
+    )
     all_market: bool = False
     confirm: bool = False
+
+    @field_validator("adjust")
+    @classmethod
+    def _check_adjust(cls, value: str | None) -> str | None:
+        if value is None or value == "hfq":
+            return value
+        from quant.data.adjust import AdjustModeForbidden
+
+        if value == "qfq":
+            raise AdjustModeForbidden("ADJUST_MODE_FORBIDDEN: 回测禁用前复权(qfq)，请使用 hfq")
+        raise ValueError("回测口径固定为后复权(hfq)")
+
+    @field_validator("universe_index")
+    @classmethod
+    def _check_universe_index(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip().upper()
+        if not re.fullmatch(r"\d{6}\.(?:SH|SZ|BJ)", text):
+            raise ValueError(f"指数代码格式错误：{value}；示例 000300.SH")
+        return text
 
     @model_validator(mode="after")
     def validate_scope(self):
         if self.symbols and self.all_market:
             raise ValueError("symbols 与 all_market 不能同时指定")
+        if self.universe_index and self.symbols:
+            raise ValueError("universe_index 与 symbols 不能同时指定")
+        if self.universe_index and self.all_market:
+            raise ValueError("universe_index 与 all_market 不能同时指定")
         if self.all_market and not self.confirm:
             raise ValueError("全市场回测必须显式二次确认")
         return self
@@ -75,6 +108,11 @@ class StrategySummary(BaseModel):
     status: str
     config_hash: str | None = None
     created_at: datetime | None = None
+    origin: str = "manual"
+    last_editor: str = "manual"
+    origin_badge: str | None = None
+    has_ai_factor: bool = False
+    ai: dict[str, Any] | None = None
 
 
 class StrategyDetail(StrategySummary):
@@ -204,12 +242,16 @@ class FactorSummary(BaseModel):
     func_name: str
     version: int = 1
     status: str = "active"
-    source_type: Literal["manual", "system"] = "system"
+    source_type: Literal["manual", "system", "ai"] = "system"
     params: dict[str, Any] = Field(default_factory=dict)
     preprocess: list[Any] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     rule_version: str | None = None
     data_missing_flags: list[str] = Field(default_factory=list)
+    origin: str = "system"
+    last_editor: str = "manual"
+    origin_badge: str | None = None
+    has_ai_factor: bool = False
 
 
 def _required_display_text(value: str) -> str:
@@ -587,8 +629,8 @@ class BacktestBatchCreateRequest(BacktestRunRequest):
             raise ValueError("请指定 strategy_id，或设置 all_strategies=true")
         if self.all_strategies and not self.confirm:
             raise ValueError("全策略回测必须显式二次确认")
-        if not self.all_market and not self.symbols:
-            raise ValueError("请指定 symbols，或使用 all_market=true 并二次确认")
+        if not self.all_market and not self.symbols and not self.universe_index:
+            raise ValueError("请指定 symbols / universe_index，或使用 all_market=true 并二次确认")
         return self
 
 

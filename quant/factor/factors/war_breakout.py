@@ -40,7 +40,7 @@ def _not_ebb(data: FactorData, index: pd.Index) -> pd.Series:
         "计算：box_state=1 且 close_t > 上轨_t + 0.5×ATR_{t-1}、kv>1.5、"
         "布林带宽 BW_{t-1}<12%、市场情绪五段状态≠4（板块退潮代理）；条件全满足输出1，否则0，"
         "箱体或情绪数据不足输出NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close/volume与raw_close（情绪序列）。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close/volume与raw_close（情绪序列）。"
         "判断意义：1代表箱体向上选择方向且量能确认，用于突破战法入场。"
     ),
     category="tech",
@@ -52,7 +52,7 @@ def s20_box_breakout(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     bt_mult = float(params.get("bt_mult", 0.5))
     kv_min = float(params.get("kv_min", 1.5))
     max_bw = float(params.get("max_bw", 0.12))
-    high, low, close = data.qfq_high, data.qfq_low, data.qfq_close
+    high, low, close = data.hfq_high, data.hfq_low, data.hfq_close
     if high.empty or low.empty or close.empty:
         return pd.DataFrame()
     upper, _, boxed = box_levels(data)
@@ -93,7 +93,7 @@ def s20_box_breakout(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：箱体成立期间回踩下轨缩量的低吸信号（只保留做多侧）。"
         "计算：box_state=1 且 low_t ≤ 下轨_t + 0.3×ATR_t、close_t ≥ 下轨_t、kv<0.8；"
         "条件全满足输出1，否则0，箱体数据不足输出NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close/volume前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close/volume后复权日线面板。"
         "判断意义：1代表缩量回踩箱底且未破位，用于箱体高抛低吸的低吸端入场。"
     ),
     category="tech",
@@ -104,7 +104,7 @@ def s20_box_breakout(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 def s34_box_reversion(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     touch_atr = float(params.get("touch_atr", 0.3))
     kv_max = float(params.get("kv_max", 0.8))
-    high, low, close = data.qfq_high, data.qfq_low, data.qfq_close
+    high, low, close = data.hfq_high, data.hfq_low, data.hfq_close
     if high.empty or low.empty or close.empty:
         return pd.DataFrame()
     _, lower, boxed = box_levels(data)
@@ -127,7 +127,7 @@ def s34_box_reversion(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：收盘突破前20日最高价的趋势入场信号（海龟 20/10）。"
         "计算：close_t > max(high_{t-20..t-1}) 输出1，否则0；前20日数据不足输出NaN。"
         "10日新低离场由 exit_rules 的 donchian_10 模式表达，本因子不提前使用未来K线。"
-        "数据：FactorData.qfq_high/qfq_close前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_close后复权日线面板。"
         "判断意义：1代表趋势通道向上突破，用于海龟式顺势入场。"
     ),
     category="tech",
@@ -137,7 +137,7 @@ def s34_box_reversion(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 )
 def s38_turtle_20_10(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     window = int(params.get("entry_window", 20))
-    high, close = data.qfq_high, data.qfq_close
+    high, close = data.hfq_high, data.hfq_close
     if high.empty or close.empty:
         return pd.DataFrame()
     channel_high = high.shift(1).rolling(window, min_periods=window).max()

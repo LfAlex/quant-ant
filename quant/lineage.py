@@ -17,6 +17,30 @@ import pandas as pd
 from psycopg.connection import Connection
 
 
+class FactorValuesDrift(ValueError):
+    """同版本同快照日重算结果变化；禁止覆盖旧值。"""
+
+    code = "FACTOR_VALUES_DRIFT"
+
+    def __init__(
+        self,
+        factor_name: str,
+        factor_version: int,
+        data_snapshot_date: date,
+        old_hash: str,
+        new_hash: str,
+    ) -> None:
+        self.factor_name = factor_name
+        self.factor_version = factor_version
+        self.data_snapshot_date = data_snapshot_date
+        self.old_hash = old_hash
+        self.new_hash = new_hash
+        super().__init__(
+            f"FACTOR_VALUES_DRIFT: {factor_name} v{factor_version} @ "
+            f"{data_snapshot_date} 旧哈希 {old_hash} ≠ 新哈希 {new_hash}"
+        )
+
+
 @dataclass
 class FactorLineage:
     """因子计算血缘记录。"""
@@ -86,7 +110,7 @@ def record_factor_lineage(
     conn: Connection,
     lineage: FactorLineage,
 ) -> int:
-    """记录因子血缘到数据库（同因子同日重算覆盖，保证流水线重跑幂等）。"""
+    """记录因子血缘到数据库（同因子同版本同日重算覆盖，不同版本并存）。"""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -95,13 +119,14 @@ def record_factor_lineage(
                 preprocess_params, compute_params, input_hash, output_hash,
                 created_at
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (factor_name, data_snapshot_date) DO UPDATE SET
-              factor_version = EXCLUDED.factor_version,
+            ON CONFLICT (factor_name, factor_version, data_snapshot_date) DO UPDATE SET
               preprocess_params = EXCLUDED.preprocess_params,
               compute_params = EXCLUDED.compute_params,
               input_hash = EXCLUDED.input_hash,
               output_hash = EXCLUDED.output_hash,
               created_at = EXCLUDED.created_at
+            WHERE factor_lineage.output_hash = EXCLUDED.output_hash
+               OR factor_lineage.output_hash = ''
             RETURNING lineage_id
             """,
             (
@@ -118,28 +143,55 @@ def record_factor_lineage(
         result = cur.fetchone()
         if result:
             return result[0]
-        raise RuntimeError("Failed to insert factor lineage")
+        cur.execute(
+            "SELECT output_hash FROM factor_lineage "
+            "WHERE factor_name = %s AND factor_version = %s AND data_snapshot_date = %s",
+            (lineage.factor_name, lineage.factor_version, lineage.data_snapshot_date),
+        )
+        existing = cur.fetchone()
+    raise FactorValuesDrift(
+        lineage.factor_name,
+        lineage.factor_version,
+        lineage.data_snapshot_date,
+        str(existing[0]) if existing else "",
+        lineage.output_hash,
+    )
 
 
 def get_factor_lineage(
     conn: Connection,
     factor_name: str,
     data_snapshot_date: date,
+    *,
+    factor_version: int | None = None,
 ) -> FactorLineage | None:
-    """查询因子血缘记录。"""
+    """查询因子血缘记录；指定版本时按版本精确定位。"""
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT factor_name, factor_version, data_snapshot_date,
-                   preprocess_params, compute_params, input_hash, output_hash,
-                   created_at
-            FROM factor_lineage
-            WHERE factor_name = %s AND data_snapshot_date = %s
-            ORDER BY created_at DESC
-            LIMIT 1
-            """,
-            (factor_name, data_snapshot_date),
-        )
+        if factor_version is None:
+            cur.execute(
+                """
+                SELECT factor_name, factor_version, data_snapshot_date,
+                       preprocess_params, compute_params, input_hash, output_hash,
+                       created_at
+                FROM factor_lineage
+                WHERE factor_name = %s AND data_snapshot_date = %s
+                ORDER BY factor_version DESC, created_at DESC
+                LIMIT 1
+                """,
+                (factor_name, data_snapshot_date),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT factor_name, factor_version, data_snapshot_date,
+                       preprocess_params, compute_params, input_hash, output_hash,
+                       created_at
+                FROM factor_lineage
+                WHERE factor_name = %s AND data_snapshot_date = %s
+                  AND factor_version = %s
+                """,
+                (factor_name, data_snapshot_date, factor_version),
+            )
         row = cur.fetchone()
         if not row:
             return None

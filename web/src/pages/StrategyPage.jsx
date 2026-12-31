@@ -27,6 +27,7 @@ import { PlusOutlined, QuestionCircleOutlined } from "@ant-design/icons";
 import dayjs from "dayjs";
 import { api, errorText } from "../api.js";
 import LineageModal from "../components/LineageModal.jsx";
+import OriginBadge from "../components/OriginBadge.jsx";
 import WalkForwardPanel from "../components/WalkForwardPanel.jsx";
 
 const STATUS_OPTIONS = [
@@ -215,7 +216,7 @@ function defaultConfig(name = "新策略") {
       end: "2025-12-31",
       benchmark: "000300.SH",
       deal: "T1_open",
-      fee: 0.0003,
+      fee: 1.0,
       stamp: 0.0005,
       slippage: 0.001,
       participation_cap: 0.1,
@@ -683,6 +684,8 @@ export default function StrategyPage() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyName, setHistoryName] = useState(null);
   const [statusFilter, setStatusFilter] = useState("all");
+  const [originFilter, setOriginFilter] = useState("all");
+  const [aiFactorFilter, setAiFactorFilter] = useState("all");
   const [listLoading, setListLoading] = useState(false);
   const [rowActionId, setRowActionId] = useState(null);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -1123,15 +1126,20 @@ export default function StrategyPage() {
   const latestStrategies = useMemo(() => latestStrategyRows(strategies), [strategies]);
   const filteredStrategies = useMemo(
     () => latestStrategies.filter((row) => {
-      if (statusFilter === "all") {
-        return true;
+      if (statusFilter !== "all") {
+        if (statusFilter === "inactive" ? row.status === "active" : row.status !== statusFilter) {
+          return false;
+        }
       }
-      if (statusFilter === "inactive") {
-        return row.status !== "active";
+      if (originFilter !== "all" && row.origin !== originFilter) {
+        return false;
       }
-      return row.status === statusFilter;
+      if (aiFactorFilter !== "all" && Boolean(row.has_ai_factor) !== (aiFactorFilter === "yes")) {
+        return false;
+      }
+      return true;
     }),
-    [statusFilter, latestStrategies]
+    [statusFilter, originFilter, aiFactorFilter, latestStrategies]
   );
   const historyRows = useMemo(
     () =>
@@ -1169,6 +1177,26 @@ export default function StrategyPage() {
                 { value: "inactive", label: "未激活" },
               ]}
             />
+            <Select
+              value={originFilter}
+              onChange={setOriginFilter}
+              style={{ width: 120 }}
+              options={[
+                { value: "all", label: "全部来源" },
+                { value: "ai", label: "AI 生成" },
+                { value: "manual", label: "人工" },
+              ]}
+            />
+            <Select
+              value={aiFactorFilter}
+              onChange={setAiFactorFilter}
+              style={{ width: 140 }}
+              options={[
+                { value: "all", label: "AI 因子不限" },
+                { value: "yes", label: "含 AI 因子" },
+                { value: "no", label: "不含 AI 因子" },
+              ]}
+            />
             <Button onClick={refreshStrategies} loading={listLoading}>刷新</Button>
             <Button type="primary" onClick={createNew}>新增策略配置</Button>
           </Space>
@@ -1183,6 +1211,12 @@ export default function StrategyPage() {
           locale={{ emptyText: <Empty description="暂无符合条件的策略配置" /> }}
           columns={[
             { title: "策略名", dataIndex: "name", width: 180, fixed: "left" },
+            {
+              title: "来源",
+              key: "origin_badge",
+              width: 150,
+              render: (_, row) => <OriginBadge item={row} />,
+            },
             { title: "版本", dataIndex: "version", width: 80, render: (value) => `v${value}` },
             {
               title: "状态",
@@ -1285,6 +1319,12 @@ export default function StrategyPage() {
               ),
             },
             {
+              title: "来源",
+              key: "origin_badge",
+              width: 150,
+              render: (_, row) => <OriginBadge item={row} />,
+            },
+            {
               title: "状态",
               dataIndex: "status",
               width: 150,
@@ -1370,6 +1410,7 @@ export default function StrategyPage() {
           {detail ? (
             <Space wrap>
               <Tag color={STATUS_COLORS[detail.status] || "default"}>{detail.status}</Tag>
+              <OriginBadge item={detail} />
               <Typography.Text type="secondary">
                 v{detail.version} · {detail.config_hash?.slice(0, 12)}
               </Typography.Text>
@@ -1641,13 +1682,12 @@ export default function StrategyPage() {
                   </Form.Item>
                 </Col>
                 <Col xs={12} md={8}>
-                  <Form.Item name={["backtest", "fee"]} label="佣金">
-                    <InputNumber min={0} max={0.01} step={0.0001} style={{ width: "100%" }} />
-                  </Form.Item>
-                </Col>
-                <Col xs={12} md={8}>
-                  <Form.Item name={["backtest", "stamp"]} label="印花税">
-                    <InputNumber min={0} max={0.01} step={0.0001} style={{ width: "100%" }} />
+                  <Form.Item
+                    name={["backtest", "fee"]}
+                    label="佣金乘子"
+                    extra="基准佣金率、印花税与过户费按制度参数时间表逐日取值；1.0 为基准费率"
+                  >
+                    <InputNumber min={1} max={10} step={0.1} style={{ width: "100%" }} />
                   </Form.Item>
                 </Col>
                 <Col xs={12} md={8}>

@@ -13,6 +13,68 @@ function formatNumber(value, digits = 2) {
   return isFiniteNumber(value) ? Number(value).toFixed(digits) : "-";
 }
 
+const PREVIEW_LABELS = new Set(["09:30", "10:30", "11:30", "13:30", "14:30", "15:00"]);
+
+/** 悬停预览用的紧凑分时图：只保留价格线与昨收线，坐标轴尽量少占空间。 */
+export function buildIntradayPreviewOption(points, previousClose) {
+  const times = points.map((item) => item.time);
+  const previous = Number(previousClose);
+  const hasPreviousClose = isFiniteNumber(previousClose) && previous > 0;
+
+  return {
+    animation: false,
+    tooltip: { show: false },
+    grid: { left: 42, right: 10, top: 12, bottom: 20 },
+    xAxis: {
+      type: "category",
+      data: times,
+      boundaryGap: false,
+      axisTick: { show: false },
+      axisLine: { lineStyle: { color: "#d9d9d9" } },
+      axisLabel: {
+        fontSize: 10,
+        hideOverlap: true,
+        formatter: (value) => (PREVIEW_LABELS.has(value) ? value : ""),
+      },
+    },
+    yAxis: {
+      type: "value",
+      scale: true,
+      splitNumber: 2,
+      axisLabel: { fontSize: 10, formatter: (value) => Number(value).toFixed(2) },
+      splitLine: { lineStyle: { color: "#eef1f6" } },
+    },
+    series: [
+      {
+        name: "价格",
+        type: "line",
+        data: points.map((item) => item.close),
+        showSymbol: false,
+        lineStyle: { color: "#1677ff", width: 1.2 },
+        markLine: hasPreviousClose
+          ? {
+              silent: true,
+              symbol: "none",
+              data: [
+                {
+                  yAxis: previous,
+                  label: {
+                    show: true,
+                    formatter: "昨收",
+                    position: "insideEndTop",
+                    fontSize: 9,
+                    color: "#8c8c8c",
+                  },
+                  lineStyle: { color: "#8c8c8c", type: "dashed" },
+                },
+              ],
+            }
+          : undefined,
+      },
+    ],
+  };
+}
+
 export function buildIntradayOption(points, previousClose, cost = null) {
   let cumulativeVolume = 0;
   let cumulativeAmount = 0;

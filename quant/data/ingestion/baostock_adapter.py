@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import time
 from datetime import date
 
 import baostock as bs
@@ -35,6 +36,21 @@ _BAOSTOCK_MINUTE_FIELDS = "date,time,code,open,high,low,close,volume,amount"
 _BLACKLIST_CODE = "10001011"
 # 服务端会话过期：登录态还缓存在本地，不重置就会让后续每个请求都撞上同一个错误码。
 _SESSION_EXPIRED_CODE = "10001001"
+# 网络/连接类错误：旧 socket 可能已半关，必须作废登录态、重新 connect 后再试。
+_NETWORK_ERROR_CODES = frozenset(
+    {
+        "10002001",  # socket 错误
+        "10002002",  # 连接失败
+        "10002003",  # 连接超时
+        "10002004",  # 连接被关闭
+        "10002005",  # 发送失败
+        "10002006",  # 发送超时
+        "10002007",  # 接收失败（网络接收错误）
+        "10002008",  # 接收超时
+    }
+)
+_LOGIN_ATTEMPTS = 3
+_LOGIN_RETRY_BASE_DELAY = 1.0
 
 
 def _source_error(label: str, code: str, msg: str) -> RuntimeError:
@@ -160,6 +176,7 @@ class BaostockAdapter:
         self._banned: str | None = None
         self._user_id = user_id
         self._password = password
+        self._last_error_code: str | None = None
 
     @property
     def banned(self) -> str | None:
@@ -172,19 +189,43 @@ class BaostockAdapter:
             self._banned = f"{label}: {code} {msg}"
         return _source_error(label, code, msg)
 
+    def _login_once(self) -> None:
+        user_id, password = self._user_id, self._password
+        if user_id is None:
+            settings = get_settings()
+            user_id, password = settings.baostock_user_id, settings.baostock_password
+        # 凭证只从配置读（.env 已 gitignore）；未配置保持匿名共享身份
+        result = bs.login(user_id=user_id, password=password or "") if user_id else bs.login()
+        if result.error_code != "0":
+            self._last_error_code = str(result.error_code)
+            raise self._error("login", result.error_code, result.error_msg)
+        self._last_error_code = None
+        self._logged_in = True
+
     def _ensure_login(self) -> None:
         if self._banned is not None:
             raise SourceBanned(f"baostock login 跳过（本进程已判定封禁：{self._banned}）")
-        if not self._logged_in:
-            user_id, password = self._user_id, self._password
-            if user_id is None:
-                settings = get_settings()
-                user_id, password = settings.baostock_user_id, settings.baostock_password
-            # 凭证只从配置读（.env 已 gitignore）；未配置保持匿名共享身份
-            result = bs.login(user_id=user_id, password=password or "") if user_id else bs.login()
-            if result.error_code != "0":
-                raise self._error("login", result.error_code, result.error_msg)
-            self._logged_in = True
+        if self._logged_in:
+            return
+        last_error: Exception | None = None
+        for attempt in range(_LOGIN_ATTEMPTS):
+            try:
+                self._login_once()
+                return
+            except SourceBanned:
+                raise
+            except RuntimeError as exc:
+                last_error = exc
+                # 账号/参数类错误重试无意义；网络类错误先作废旧 socket 再重连
+                code = self._last_error_code
+                if code not in _NETWORK_ERROR_CODES or attempt == _LOGIN_ATTEMPTS - 1:
+                    raise
+                self._logged_in = False
+                # 不调用 bs.logout：半关 socket 上的 logout 自身可能阻塞；
+                # 下一次 bs.login() 会直接新建并替换 default_socket。
+                time.sleep(_LOGIN_RETRY_BASE_DELAY * (2**attempt))
+        if last_error is not None:
+            raise last_error
 
     def logout(self) -> None:
         """登出并把登录态清干净：socket 半关时 `bs.logout()` 自己也能挂住或抛。
@@ -204,11 +245,19 @@ class BaostockAdapter:
         return call_with_backoff(fn, **kwargs)
 
     def _query_result(self, fn, **kwargs):
-        """查询结果；会话过期时只重置登录态重试一次，其余错误码交给调用方判定。"""
+        """查询结果；会话过期或网络错误时重建连接重试一次。"""
         rs = self._call(fn, **kwargs)
-        if rs.error_code == _SESSION_EXPIRED_CODE:
-            self._logged_in = False
-            rs = self._call(fn, **kwargs)
+        if rs.error_code not in (_SESSION_EXPIRED_CODE, *_NETWORK_ERROR_CODES):
+            return rs
+        network_error = rs.error_code in _NETWORK_ERROR_CODES
+        self._logged_in = False
+        if network_error:
+            # 坏 socket 上的 logout 可能一直等不到响应；下次 login 会直接替换它。
+            time.sleep(_LOGIN_RETRY_BASE_DELAY)
+        else:
+            with contextlib.suppress(Exception):
+                bs.logout()
+        rs = self._call(fn, **kwargs)
         return rs
 
     def fetch_daily(self, symbol: str, start: date, end: date) -> pd.DataFrame:

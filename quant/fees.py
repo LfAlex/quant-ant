@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 
+from quant.backtest.market_rules import RuleBook, market_of
 from quant.matcher import MarketRule, OrderSide
 
 
@@ -35,15 +37,29 @@ class FeeBreakdown:
 class FeeCalculator:
     """费用计算器。"""
 
-    def __init__(self):
+    def __init__(
+        self,
+        rule_book: RuleBook | None = None,
+        *,
+        commission_multiplier: float = 1.0,
+    ):
         self.market_rules: dict[str, MarketRule] = {}
+        self.rule_book = rule_book
+        self.commission_multiplier = commission_multiplier
 
     def register_market_rule(self, rule: MarketRule) -> None:
         """注册市场规则。"""
         self.market_rules[rule.market] = rule
 
-    def get_market_rule(self, symbol: str) -> MarketRule:
-        """获取市场规则。"""
+    def get_market_rule(self, symbol: str, trade_date: date | None = None) -> MarketRule:
+        """获取市场规则；有 RuleBook 时按代码与日期解析。"""
+        if self.rule_book is not None:
+            if trade_date is None:
+                raise ValueError("按制度时间表计费必须提供交易日期")
+            return self.rule_book.resolve_symbol(symbol, trade_date).to_market_rule(
+                market=market_of(symbol),
+                fee_multiplier=self.commission_multiplier,
+            )
         if symbol.endswith(".SH"):
             return self.market_rules.get("SH")
         elif symbol.endswith(".SZ"):
@@ -88,11 +104,8 @@ class FeeCalculator:
     ) -> Decimal:
         """计算过户费。
 
-        过户费 = 成交金额 × 过户费率，仅沪市
+        过户费率由制度参数时间表给出；旧规则里非沪市为 0。
         """
-        if not symbol.endswith(".SH"):
-            return Decimal("0")
-
         return trade_amount * market_rule.transfer_fee_rate
 
     def calculate_fee(
@@ -101,6 +114,7 @@ class FeeCalculator:
         side: OrderSide,
         price: Decimal,
         quantity: int,
+        trade_date: date | None = None,
     ) -> FeeBreakdown:
         """计算总费用。
 
@@ -113,7 +127,7 @@ class FeeCalculator:
         Returns:
             FeeBreakdown
         """
-        market_rule = self.get_market_rule(symbol)
+        market_rule = self.get_market_rule(symbol, trade_date)
         trade_amount = price * quantity
 
         commission = self.calculate_commission(trade_amount, market_rule)
@@ -133,6 +147,7 @@ class FeeCalculator:
         order,
         price: Decimal,
         quantity: int,
+        trade_date: date | None = None,
     ) -> FeeBreakdown:
         """为订单计算费用。
 
@@ -149,6 +164,7 @@ class FeeCalculator:
             side=order.side,
             price=price,
             quantity=quantity,
+            trade_date=trade_date,
         )
 
 

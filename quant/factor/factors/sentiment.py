@@ -63,7 +63,7 @@ def limit_flags(
     `limit_pool` 覆盖的日期以池内记录为准（zt 的高度取 consec_boards，
     zb 记为 -consec_boards）；其余日期用原始收盘价按板块涨跌停比例判定。
     """
-    prices = data.raw_close if not data.raw_close.empty else data.qfq_close
+    prices = data.raw_close if not data.raw_close.empty else data.hfq_close
     if prices is None or prices.empty:
         empty = pd.DataFrame()
         return empty, empty, empty
@@ -133,12 +133,12 @@ def _pool_break_rate(data: FactorData, index: pd.DatetimeIndex) -> pd.Series:
 
 def market_break_rate(data: FactorData) -> pd.Series:
     """炸板率：limit_pool 优先，缺失日用最高价触及涨停但收盘未封测算。"""
-    prices = data.raw_close if not data.raw_close.empty else data.qfq_close
+    prices = data.raw_close if not data.raw_close.empty else data.hfq_close
     if prices is None or prices.empty:
         return pd.Series(dtype=float)
     panel = _normalize(prices)
     pool_rate = _pool_break_rate(data, panel.index)
-    highs = data.raw_high if not data.raw_close.empty else data.qfq_high
+    highs = data.raw_high if not data.raw_close.empty else data.hfq_high
     if highs is None or highs.empty:
         return pool_rate
     highs = _normalize(highs).reindex(index=panel.index, columns=panel.columns)
@@ -232,7 +232,7 @@ def emotion_series(data: FactorData) -> pd.DataFrame:
         "计算：有效连板高度在1及以上时，输出min(height,3)，即首板=1、二板=2、三板及以上=3；"
         "未涨停、炸板和无法判定的位置均为NaN。池记录覆盖日优先采用zt/consec_boards，"
         "历史缺口按昨收和板块涨停比例复现涨停并累计连续高度。"
-        "数据：FactorData.limit_pool，以及raw_close（缺失回退qfq_close）和is_st；"
+        "数据：FactorData.limit_pool，以及raw_close（缺失回退hfq_close）和is_st；"
         "复现比例为主板10%、创业板/科创板20%、北交所30%、ST主板5%。"
         "判断意义：高档状态代表更强的短线连板赚钱效应，可与首板区分，用于刻画个股情绪强度而非连续数值收益。"
     ),
@@ -302,7 +302,7 @@ def break_rate(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "计算：仅处理pool_type=zt的记录，优先直接输出seal_rate；该值缺失且seal_amount、circ_mv有效且后者大于0时，"
         "改算seal_amount/circ_mv；其余为NaN。若全部涨停记录的seal_rate与seal_amount均缺失，则整表返回NaN并标记降级。"
         "数据：FactorData.limit_pool中的trade_date、symbol、pool_type、seal_rate、seal_amount和circ_mv，"
-        "输出矩阵维度由raw_close/qfq_close等价格面板确定。"
+        "输出矩阵维度由raw_close/hfq_close等价格面板确定。"
         "判断意义：同一数据口径下较高值代表封单支撑相对更强，可辅助区分涨停的承接质量与封板脆弱性。"
     ),
     category="alt",
@@ -368,7 +368,7 @@ def seal_quality(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "计算：当前函数内部固定以250日滚动百分位合成heat=0.7*涨停家数分位+0.3*最高连板分位，"
         "并取heat与5日前之差为trend；依次将trend<-0.10记4退潮、heat>=0.80记3高潮、heat>=0.50记2发酵、"
         "trend>0.10记1启动，其余记0冰点；前5日涨停曾>=8且当日<=2也强制退潮，近期未活跃的无涨停日回到冰点。"
-        "数据：FactorData.limit_pool优先提供涨停家数与高度，raw_close/qfq_close和is_st用于历史复现。"
+        "数据：FactorData.limit_pool优先提供涨停家数与高度，raw_close/hfq_close和is_st用于历史复现。"
         "判断意义：状态0至4标识情绪所在阶段而非收益大小，可区分冷启动、热度扩张、亢奋与快速退潮风险。"
     ),
     category="alt",

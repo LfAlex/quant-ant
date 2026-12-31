@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildIntradayOption } from "./intraday.js";
+import { buildIntradayOption, buildIntradayPreviewOption } from "./intraday.js";
 
 const points = [
   { time: "09:30", close: 10.0, volume: 1000, amount: 10000 },
@@ -34,5 +34,30 @@ describe("分时图成本线", () => {
     );
     // 轴范围在最大偏差外再留 15% 余量，避免一字板价格线贴边。
     expect(yAxis.max).toBeCloseTo(9.9 * (1 + maxDeviation * 1.15));
+  });
+});
+
+describe("悬停分时预览", () => {
+  it("只保留价格线并画昨收参考线", () => {
+    const option = buildIntradayPreviewOption(points, 9.9);
+    expect(option.series).toHaveLength(1);
+    expect(option.series[0].data).toEqual([10.0, 10.2, 10.1]);
+    expect(option.series[0].markLine.data[0]).toMatchObject({ yAxis: 9.9 });
+    expect(option.tooltip.show).toBe(false);
+  });
+
+  it("缺少昨收时不画参考线", () => {
+    const option = buildIntradayPreviewOption(points, null);
+    expect(option.series[0].markLine).toBeUndefined();
+  });
+
+  it("横轴只显示整点附近的少量刻度", () => {
+    const long = Array.from({ length: 241 }, (_, index) => ({
+      time: index === 0 ? "09:30" : index === 120 ? "13:01" : `t${index}`,
+      close: 10,
+    }));
+    const formatter = buildIntradayPreviewOption(long, 9.9).xAxis.axisLabel.formatter;
+    const labels = long.map((point) => formatter(point.time)).filter(Boolean);
+    expect(labels).toEqual(["09:30"]);
   });
 });

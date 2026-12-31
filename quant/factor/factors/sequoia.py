@@ -14,7 +14,7 @@ from quant.factor.engine import FactorData, register_factor_decorator
 
 
 def _price(data: FactorData, field: str) -> pd.DataFrame:
-    return getattr(data, f"qfq_{field}")
+    return getattr(data, f"hfq_{field}")
 
 
 def _event(condition: pd.DataFrame, *required: pd.DataFrame) -> pd.DataFrame:
@@ -59,7 +59,7 @@ def circ_mv(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：红杉量价规则中的20日价格突破事件，同时要求成交额与当日K线强度确认。"
         "计算：要求close严格高于不含今日的前20日最高价、amount>1亿元、close>open且close>昨收；"
         "全部满足输出1，否则输出0，前高或其他必要输入不足时保留NaN。"
-        "数据：FactorData.qfq_close、qfq_open、qfq_high前复权日线及amount成交额。"
+        "数据：FactorData.hfq_close、hfq_open、hfq_high后复权日线及amount成交额。"
         "判断意义：输出1代表价格突破得到足够交易规模和当日上涨配合，可筛选有量能支持的趋势启动候选。"
     ),
     category="tech",
@@ -93,7 +93,7 @@ def sequoia_turtle_breakout(data: FactorData, params: dict[str, Any]) -> pd.Data
         "定义：识别红杉规则中短期均线金叉长期均线并伴随显著放量的事件。"
         "计算：要求昨日MA5<昨日MA20且今日MA5>MA20，同时今日volume>20日滚动均量*1.5；"
         "均线和均量均需完整窗口，均量包含当日。条件成立输出1、不成立输出0，必要输入不足为NaN。"
-        "数据：FactorData.qfq_close前复权收盘价与volume成交量。"
+        "数据：FactorData.hfq_close后复权收盘价与volume成交量。"
         "判断意义：输出1表示趋势由空转多的均线信号获得成交量确认，较单独金叉更强调资金参与。"
     ),
     category="tech",
@@ -123,7 +123,7 @@ def sequoia_ma_volume(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：识别40日价格区间跨度较大后，在高位窄幅整理且当日明显缩量的紧旗形事件。"
         "计算：要求40日最高价/最低价>1.6、10日最高价/最低价<1.15、10日最低价>=40日最高价*0.8，"
         "且今日volume<此前20日均量*0.6；均量shift(1)不含今日。满足输出1、否则0，必要输入不足为NaN。"
-        "数据：FactorData.qfq_high、qfq_low前复权最高最低价及volume成交量。"
+        "数据：FactorData.hfq_high、hfq_low后复权最高最低价及volume成交量。"
         "判断意义：输出1代表大区间波动后的高位价格收敛与成交收缩同时出现，可用于观察高位整理和后续突破候选。"
     ),
     category="tech",
@@ -161,7 +161,7 @@ def sequoia_high_tight_flag(data: FactorData, params: dict[str, Any]) -> pd.Data
         "定义：按红杉简化价格规则识别昨日近似涨停后，今日倍量收阴但最低价守住昨收的洗盘候选。"
         "计算：要求昨收>=前两日收盘*1.095、close<open、volume>昨日成交量*2且low>=昨收；"
         "这里涨停仅由9.5%价格阈值近似，倍量相对昨日单日而非均量。满足输出1、否则0，必要输入不足为NaN。"
-        "数据：FactorData.qfq_close、qfq_open、qfq_low与volume，不读取涨停池。"
+        "数据：FactorData.hfq_close、hfq_open、hfq_low与volume，不读取涨停池。"
         "判断意义：输出1表示涨停后的放量分歧尚未跌破昨收支撑，可作为强势整理观察信号而非次日确认结果。"
     ),
     category="tech",
@@ -193,7 +193,7 @@ def sequoia_limit_up_shakeout(data: FactorData, params: dict[str, Any]) -> pd.Da
         "定义：标记红杉规则中均线仍处上升趋势时出现的放量近似跌停事件，并非已经反转的买入确认。"
         "计算：要求昨日MA20>昨日MA60、今日close<=昨收*0.905，且volume>20日滚动均量*2；"
         "均线需完整20/60日窗口，均量包含当日。满足输出1、否则0，必要输入不足为NaN。"
-        "数据：FactorData.qfq_close前复权收盘价与volume成交量，不读取跌停池。"
+        "数据：FactorData.hfq_close后复权收盘价与volume成交量，不读取跌停池。"
         "判断意义：输出1突出原上升趋势中的异常放量下跌，可用于后续反转观察或风险预警，不能单独视为看多信号。"
     ),
     category="tech",
@@ -227,7 +227,7 @@ def sequoia_uptrend_limit_down(data: FactorData, params: dict[str, Any]) -> pd.D
         "定义：按红杉规则筛选120日相对强度居前且收盘价接近120日最高价的动量突破事件。"
         "计算：将120日收盘涨幅做当日截面rank(pct=True)，要求RPS>=0.90，"
         "且close>=120日滚动最高价*0.90；滚动最高价最少允许60个观测。满足输出1、否则0，必要输入不足为NaN。"
-        "数据：FactorData.qfq_close与qfq_high前复权收盘价、最高价面板。"
+        "数据：FactorData.hfq_close与hfq_high后复权收盘价、最高价面板。"
         "判断意义：输出1表示相对强度与接近高点两项动量条件共振，可筛选强势突破候选；其阈值比普通RPS突破更宽松。"
     ),
     category="tech",

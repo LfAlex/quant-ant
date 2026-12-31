@@ -185,6 +185,88 @@ Tracer-bullet 任务票：每张是一个端到端可验证的垂直切片、定
 | 90 | [推送图片、多模型路由与导入补强](90-push-image-multillm-import.md) | 41, 60, 66 |
 | 91 | [策略模板库与免费数据源](91-strategy-templates-free-sources.md) | 83, 60, 65, 04 |
 
+## AI 研究子系统（票 92–125）
+
+需求：`../../../doc/quant/AI策略协作设计/`（设计文档、落地设计、因子请求与解析、风险模型实施）。决策：全量拆票、分阶段实现；Q6 复用现有 ChatClient，不引入 Node/pi-ai；单人审批走降级模式；统计公共模块直接替换旧 DSR 口径；回测/研究禁用前复权。
+
+### 研究 M0：前置修正与地基
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 92 | [研究子系统建表与存量字段迁移](92-ai-research-schema-migration.md) | — |
+| 93 | [制度参数时间表接入撮合与费用](93-market-rule-time-table.md) | 92 |
+| 94 | [回测与研究禁用前复权](94-backtest-adjust-mode-hfq.md) | 93 |
+| 95 | [公司行动在持仓层记账](95-corporate-action-accounting.md) | 94 |
+| 96 | [指数成分与行业分类 as-of](96-asof-universe-industry.md) | 92 |
+| 97 | [统计公共模块（PSR/DSR/PBO/置换）](97-multiple-testing-core.md) | — |
+| 98 | [CPCV、MinBTL、SPA 与退化检测](98-cpcv-minbtl-spa-degenerate.md) | 97 |
+| 99 | [数据指纹台账](99-data-fingerprint-ledger.md) | 92 |
+| 100 | [研究快照](100-research-snapshot.md) | 92, 99 |
+
+### 研究 M1：因子版本与无模型内核
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 101 | [因子版本表与版本化血缘](101-factor-version-lineage.md) | 92 |
+| 102 | [因子值物化与历史回填](102-factor-backfill-jobs.md) | 101 |
+| 103 | [配置解析层](103-factor-resolver.md) | 92, 101 |
+| 104 | [因子 DSL](104-factor-dsl.md) | 101 |
+| 105 | [动作信封与解析](105-action-envelope-parsing.md) | 101 |
+| 106 | [动作编译器与权重归一化](106-config-compiler-weights.md) | 103, 104, 105 |
+| 107 | [研究编排器](107-research-orchestrator.md) | 92, 105 |
+| 108 | [假设登记与证伪闭环](108-hypothesis-lifecycle-dedupe.md) | 105, 107 |
+| 109 | [`ai_research_trial` worker](109-research-trial-worker.md) | 106, 107 |
+
+### 研究 M2：发布与界面
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 110 | [发布事务](110-publish-transaction.md) | 103, 106, 107 |
+| 111 | [研究核心 API](111-lab-api-research.md) | 107 |
+| 112 | [发布/审批/锁箱 API](112-lab-api-publish-lockbox.md) | 110, 111 |
+| 113 | [来源标识](113-origin-badges.md) | 92, 110 |
+| 114 | [研究项目三页](114-web-lab-core-pages.md) | 111, 113 |
+| 115 | [发布中心](115-web-publish-center.md) | 112, 114 |
+| 118 | [闭环集成测试](118-research-integration-tests.md) | 109, 112 |
+
+### 研究 M3：因子级联（延后）
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 116 | [因子升级级联](116-factor-rollout.md) | 103, 110 |
+| 117 | [因子升级/回填前端](117-web-rollout-backfill.md) | 102, 115, 116 |
+
+### 研究 M4：影子、模型与上线（延后）
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 119 | [开关、文档与上线演练](119-research-docs-switches.md) | 116, 118 |
+| 120 | [影子运行与晋级门禁](120-shadow-run-promotion.md) | 110, 112 |
+| 121 | [研究 Agent 循环与模型接入](121-model-agent-loop.md) | 105, 107, 109, 111 |
+
+### 研究 M5–M6：风险模型与自动调参（延后）
+
+| # | 票 | 阻塞于 |
+|---|---|---|
+| 122 | [风险模型估计](122-risk-model-estimation.md) | 92, 96 |
+| 123 | [风险模型三用途](123-risk-model-usage.md) | 122 |
+| 124 | [贝叶斯优化 + bandit](124-autotune-search-bandit.md) | 109 |
+| 125 | [轻量 RL 仓位（仅影子）](125-light-rl-position.md) | 109, 124 |
+
+### 研究里程碑验收
+
+| 里程碑 | 验收票 |
+|---|---|
+| 研究 M0 前置修正 | 92–100 |
+| 研究 M1 快照/DSL/解析/版本 | 101–104 |
+| 研究 M2 无模型闭环 + 试发布 | 105–115, 118 |
+| 研究 M3 级联预演与回填 | 116, 117 |
+| 研究 M4 模型/影子/上线 | 119–121 |
+| 研究 M5 风险模型与自动调参 | 122–124 |
+| 研究 M6 轻量 RL 影子 | 125 |
+
+范围边界：阶段 4（小资金、Kill Switch、合规红线、真实 TCA）不建票，重启条件写在票 119 与需求文档 9；分钟级撮合、集群调度、端到端深度 RL、实时因子服务明确不做。
+
 ## 里程碑验收映射
 
 | 里程碑 | 验收票 |

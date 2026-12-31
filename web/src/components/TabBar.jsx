@@ -70,6 +70,8 @@ function labelForPath(pathname, menus) {
   if (pathname.startsWith("/kline-training/replay/")) return "训练回放";
   if (pathname.startsWith("/kline-training/")) return "K 线训练局";
   if (pathname.startsWith("/backtest/")) return "回测报告";
+  if (pathname.startsWith("/lab/campaigns/")) return "研究项目详情";
+  if (pathname.startsWith("/lab/trials/")) return "研究候选详情";
   const matched =
     menus.find((menu) => menu.path === pathname) ||
     menus
@@ -84,6 +86,7 @@ export function canAccessPath(pathname, menuPaths) {
   const base = [
     "/kline-training",
     "/backtest",
+    "/lab",
   ].find((prefix) => pathname.startsWith(`${prefix}/`));
   if (base) return menuPaths.has(base);
   return false;

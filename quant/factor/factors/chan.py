@@ -51,7 +51,7 @@ DEFAULT_PARAMS: dict[str, Any] = {
 
 
 def _price_panel(data: FactorData, field: str) -> pd.DataFrame:
-    panel = getattr(data, f"qfq_{field}", pd.DataFrame())
+    panel = getattr(data, f"hfq_{field}", pd.DataFrame())
     if isinstance(panel, pd.DataFrame) and not panel.empty:
         return panel
     return getattr(data, f"raw_{field}", pd.DataFrame())
@@ -435,7 +435,7 @@ _SHARED_PARAMS = dict(DEFAULT_PARAMS)
         "定义：缠论K线包含关系处理后的底分型确认事件。"
         "计算：先按方向合并存在包含关系的相邻K线，合并后中间K线低点同时低于左右两根K线低点即形成底分型，"
         "右侧K线出现当日确认并输出1，否则输出0；有效K线不足min_bars时保留NaN。"
-        "数据：FactorData.qfq_high/qfq_low（缺失时回退raw_high/raw_low）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low（缺失时回退raw_high/raw_low）日线面板。"
         "判断意义：底分型确认代表短线下跌结构出现转折信号，是缠论笔与买点判定的基础事件。"
     ),
     category="tech",
@@ -454,7 +454,7 @@ def chan_bottom_fractal(data: FactorData, params: dict[str, Any]) -> pd.DataFram
         "定义：缠论K线包含关系处理后的顶分型确认事件。"
         "计算：先按方向合并存在包含关系的相邻K线，合并后中间K线高点同时高于左右两根K线高点即形成顶分型，"
         "右侧K线出现当日确认并输出1，否则输出0；有效K线不足min_bars时保留NaN。"
-        "数据：FactorData.qfq_high/qfq_low（缺失时回退raw_high/raw_low）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low（缺失时回退raw_high/raw_low）日线面板。"
         "判断意义：顶分型确认代表短线上升结构出现转折信号，是缠论笔与卖点判定的基础事件。"
     ),
     category="tech",
@@ -473,7 +473,7 @@ def chan_top_fractal(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：最近一笔已完成缠论笔的方向编码。"
         "计算：顶分型与底分型交替连接成笔，合并K线间距不足min_span=4时不成立；"
         "输出最近一笔确认后的方向，向上笔为1、向下笔为-1，尚无成笔时为NaN。"
-        "数据：FactorData.qfq_high/qfq_low（缺失时回退raw_high/raw_low）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low（缺失时回退raw_high/raw_low）日线面板。"
         "判断意义：方向为1表示当前处于向上笔，为-1表示向下笔，用于过滤顺/逆笔交易。"
     ),
     category="tech",
@@ -492,7 +492,7 @@ def chan_bi_direction(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：当天确认的缠论一类、二类、三类买点类型编码。"
         "计算：向下笔出现MACD底背驰记为一买=1；一买后下一笔低点不破前低记为二买=2；"
         "中枢向上突破后回踩不回中枢上沿记为三买=3；当天无买点时为0，结构不足为NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close（缺失时回退raw系列）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close（缺失时回退raw系列）日线面板。"
         "判断意义：数值越大并非越好，1/2/3分别对应背驰反转、回踩确认、强势突破后的三类介入位置。"
     ),
     category="tech",
@@ -511,7 +511,7 @@ def chan_buy_point(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：当天确认的缠论一类、二类、三类卖点类型编码。"
         "计算：向上笔出现MACD顶背驰记为一卖=1；一卖后下一笔高点不创新高记为二卖=2；"
         "中枢向下突破后反抽不回中枢下沿记为三卖=3；当天无卖点时为0，结构不足为NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close（缺失时回退raw系列）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close（缺失时回退raw系列）日线面板。"
         "判断意义：1/2/3分别对应背驰见顶、反抽确认、破位反抽三类离场位置，用于风控与持仓处置。"
     ),
     category="tech",
@@ -530,7 +530,7 @@ def chan_sell_point(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：缠论三类买点的独立0/1事件因子，便于直接作为策略入场过滤条件。"
         "计算：最近中枢形成后出现向上笔突破中枢上沿，随后向下笔低点仍高于中枢上沿时，"
         "在该回踩笔确认日输出1，否则输出0；无中枢或无确认结构时为NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close（缺失时回退raw系列）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close（缺失时回退raw系列）日线面板。"
         "判断意义：三买代表突破中枢后回踩不破的强势结构，常用于趋势跟随策略的入场筛选。"
     ),
     category="tech",
@@ -549,7 +549,7 @@ def chan_third_buy(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：收盘价相对最近一个已成立中枢中心的偏离程度。"
         "计算：连续三笔价格区间交集非空即中枢成立，中心取上下沿均值；"
         "输出(收盘价-中枢中心)/中枢中心，中枢成立前为NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close（缺失时回退raw系列）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close（缺失时回退raw系列）日线面板。"
         "判断意义：正值表示价格位于中枢上方偏强、负值位于下方偏弱，绝对值可衡量离开中枢的幅度。"
     ),
     category="tech",
@@ -568,7 +568,7 @@ def chan_zhongshu_position(data: FactorData, params: dict[str, Any]) -> pd.DataF
         "定义：向下笔价格创新低但MACD绿柱面积缩小的底背驰确认事件。"
         "计算：比较相隔一笔的同向两段向下笔，后一笔低点更低且阴向MACD柱面积小于前一笔时，"
         "在后一笔确认日输出1，否则输出0；不足两段同向笔时为NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close（缺失时回退raw系列）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close（缺失时回退raw系列）日线面板。"
         "判断意义：底背驰表明下跌动能衰减，是缠论一类买点的核心前置条件。"
     ),
     category="tech",
@@ -587,7 +587,7 @@ def chan_bottom_divergence(data: FactorData, params: dict[str, Any]) -> pd.DataF
         "定义：向上笔价格创新高但MACD红柱面积缩小的顶背驰确认事件。"
         "计算：比较相隔一笔的同向两段向上笔，后一笔高点更高且红向MACD柱面积小于前一笔时，"
         "在后一笔确认日输出1，否则输出0；不足两段同向笔时为NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close（缺失时回退raw系列）日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close（缺失时回退raw系列）日线面板。"
         "判断意义：顶背驰表明上涨动能衰减，是缠论一类卖点与减仓的核心前置条件。"
     ),
     category="tech",

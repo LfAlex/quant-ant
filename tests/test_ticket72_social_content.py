@@ -392,7 +392,7 @@ def test_social_panels_use_pit_and_exclude_title(pg: psycopg.Connection) -> None
         {"600519.SH": [10.0, 10.5]},
         index=pd.DatetimeIndex(["2026-11-26", "2026-11-27"]),
     )
-    data = FactorData(qfq_close=price, extra=panels)
+    data = FactorData(hfq_close=price, extra=panels)
     heat = social_heat_rank(data, {"window": 5})
     flag = social_author_mention(data, {})
     assert heat.loc[pd.Timestamp("2026-11-27"), "600519.SH"] == pytest.approx(1.0)

@@ -51,7 +51,7 @@ def test_weekly_bars_short_week_and_month_boundary():
 
 def test_weekly_ma30_visible_only_after_week_close():
     closes = [100.0] * (35 * 5) + [150.0] * (2 * 5)
-    data = FactorData(qfq_close=_close_frame(closes))
+    data = FactorData(hfq_close=_close_frame(closes))
 
     result = weekly_ma30_above(data, {})
 
@@ -62,7 +62,7 @@ def test_weekly_ma30_visible_only_after_week_close():
 
 def test_weekly_hist_positive_on_accelerating_uptrend():
     closes = [100.0 + week**2 for week in range(40) for _ in range(5)]
-    data = FactorData(qfq_close=_close_frame(closes))
+    data = FactorData(hfq_close=_close_frame(closes))
 
     result = weekly_hist_pos(data, {})
 
@@ -72,7 +72,7 @@ def test_weekly_hist_positive_on_accelerating_uptrend():
 
 def test_ema13_dev_pct_golden_value():
     closes = [100.0] * 20 + [130.0]
-    data = FactorData(qfq_close=_close_frame(closes))
+    data = FactorData(hfq_close=_close_frame(closes))
 
     result = ema13_dev_pct(data, {})
 
@@ -84,8 +84,8 @@ def test_ema13_dev_pct_golden_value():
 
 
 def test_day_rsi_below_50_flags_weak_trend():
-    down = FactorData(qfq_close=_close_frame([100.0 - i for i in range(30)]))
-    up = FactorData(qfq_close=_close_frame([100.0 + i for i in range(30)]))
+    down = FactorData(hfq_close=_close_frame([100.0 - i for i in range(30)]))
+    up = FactorData(hfq_close=_close_frame([100.0 + i for i in range(30)]))
 
     down_result = day_rsi_below_50(down, {})
     up_result = day_rsi_below_50(up, {})

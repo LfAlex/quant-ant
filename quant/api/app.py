@@ -139,6 +139,7 @@ from quant.api.schemas import (
 from quant.data.boards import STEPS as BOARD_STEPS
 from quant.data.calendar import latest_trade_date as calendar_latest_trade_date
 from quant.data.ingestion.base import install_network_timeouts
+from quant.factor.backfill import execute_factor_backfill
 from quant.factor.indicators import parse_ma_windows
 from quant.intraday.confirm import RealtimeSource, build_realtime_source
 from quant.intraday.stream import RealtimeHub
@@ -268,6 +269,21 @@ def create_app(
                 owner_id=owner,
             )
 
+        from quant.core.config import get_settings
+        from quant.research_ai.worker import execute_research_trial, reap_stale_tasks
+
+        research_trial_timeout = get_settings().research_trial_timeout_seconds
+
+        def run_research_trial_task(task: dict[str, Any]) -> None:
+            execute_research_trial(
+                task_service=task_service,
+                task_id=int(task["task_id"]),
+                connect_fn=connect_fn,
+                data_dir=Path(_repository_data_dir(repository) or data_dir or "data"),
+                params=task["params"],
+                timeout_seconds=research_trial_timeout,
+            )
+
         def run_pipeline_task(task: dict[str, Any]) -> None:
             request = PipelineRunStartRequest.model_validate(task["params"])
             task_id = int(task["task_id"])
@@ -336,8 +352,23 @@ def create_app(
                     data_dir=Path(_repository_data_dir(repository) or data_dir or "data"),
                     params=task["params"],
                 ),
+                "ai_research_trial": run_research_trial_task,
+                "factor_backfill": lambda task: execute_factor_backfill(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    data_dir=Path(_repository_data_dir(repository) or data_dir or "data"),
+                    params=task["params"],
+                ),
             },
             definition_service=definition_service,
+            concurrency={
+                "ai_research_trial": get_settings().research_trial_concurrency,
+            },
+            stale_reaper=lambda: reap_stale_tasks(
+                connect_fn=connect_fn,
+                timeout_seconds=research_trial_timeout,
+            ),
         )
 
     @asynccontextmanager
@@ -401,6 +432,7 @@ def create_app(
     )
     from quant.api.routers.admin import router as admin_router
     from quant.api.routers.auth import router as auth_router
+    from quant.api.routers.lab import router as lab_router
     from quant.api.routers.llm_review import router as llm_review_router
     from quant.api.routers.research import router as research_router
     from quant.api.routers.social import router as social_router
@@ -409,6 +441,7 @@ def create_app(
     app.include_router(admin_router)
     app.include_router(social_router)
     app.include_router(research_router)
+    app.include_router(lab_router)
     app.include_router(llm_review_router)
     _register_auth_middleware(app, auth_store, bool(auth_required))
     _mount_frontend(app, static_dir)
@@ -633,9 +666,14 @@ def _register_routes(
     def get_factors(
         category: Annotated[str | None, Query()] = None,
         q: Annotated[str | None, Query()] = None,
+        origin: Annotated[Literal["manual", "system", "ai"] | None, Query()] = None,
     ) -> list[FactorSummary]:
         search = q.strip() if q is not None else None
-        return [FactorSummary(**item) for item in repo.factors(category=category, q=search or None)]
+        if origin is None:
+            items = repo.factors(category=category, q=search or None)
+        else:
+            items = repo.factors(category=category, q=search or None, origin=origin)
+        return [FactorSummary(**item) for item in items]
 
     @app.post("/api/factors", response_model=FactorSummary, status_code=201)
     def create_factor(request: FactorCreateRequest) -> FactorSummary:
@@ -731,11 +769,25 @@ def _register_routes(
     def get_strategies(
         request: Request,
         status: Annotated[str | None, Query()] = None,
+        origin: Annotated[Literal["factory", "manual", "ai"] | None, Query()] = None,
+        last_editor: Annotated[Literal["manual", "ai", "system"] | None, Query()] = None,
+        has_ai_factor: Annotated[bool | None, Query()] = None,
     ) -> list[StrategySummary]:
         _check_status(status)
+        filters: dict[str, Any] = {}
+        if origin is not None:
+            filters["origin"] = origin
+        if last_editor is not None:
+            filters["last_editor"] = last_editor
+        if has_ai_factor is not None:
+            filters["has_ai_factor"] = has_ai_factor
         return [
             StrategySummary(**item)
-            for item in repo.list_strategies(status, owner_id=_owner(request))
+            for item in repo.list_strategies(
+                status,
+                owner_id=_owner(request),
+                **filters,
+            )
         ]
 
     @app.get("/api/strategy-library", response_model=StrategyLibraryResponse)
@@ -1745,8 +1797,8 @@ def _register_routes(
         )
 
     @app.get("/api/stocks/{symbol}/intraday")
-    def stock_intraday(symbol: str) -> dict[str, Any]:
-        return repo.stock_intraday(symbol)
+    def stock_intraday(symbol: str, date: date | None = None) -> dict[str, Any]:
+        return repo.stock_intraday(symbol, date)
 
     @app.get("/api/stocks/{symbol}/chip-distribution")
     def stock_chips(
@@ -2265,6 +2317,35 @@ class _SPAStaticFiles(StaticFiles):
     启发式缓存 index.html，导致前端改了代码、服务也重启了，页面却还是旧的。
     """
 
+    # 个股详情路由带交易所后缀（/stocks/000001.SZ），不能按「有点即静态文件」
+    # 判定——只有真正的静态资源扩展名缺失时才返回 404。
+    _STATIC_SUFFIXES = frozenset(
+        {
+            ".js",
+            ".mjs",
+            ".css",
+            ".map",
+            ".html",
+            ".txt",
+            ".json",
+            ".wasm",
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".gif",
+            ".svg",
+            ".ico",
+            ".webp",
+            ".woff",
+            ".woff2",
+            ".ttf",
+            ".otf",
+            ".eot",
+            ".mp4",
+            ".webm",
+        }
+    )
+
     async def get_response(self, path: str, scope: Any) -> Response:
         try:
             response = await super().get_response(path, scope)
@@ -2280,10 +2361,12 @@ class _SPAStaticFiles(StaticFiles):
             )
         return _with_cache_headers(response, path)
 
-    @staticmethod
-    def _is_spa_path(path: str) -> bool:
+    @classmethod
+    def _is_spa_path(cls, path: str) -> bool:
         normalized = path.lstrip("/")
-        return not normalized.startswith("api/") and "." not in Path(normalized).name
+        if normalized.startswith("api/"):
+            return False
+        return Path(normalized).suffix.lower() not in cls._STATIC_SUFFIXES
 
 
 def _with_cache_headers(response: Response, resolved_path: str) -> Response:

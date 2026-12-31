@@ -23,7 +23,8 @@ from quant.data.ingestion.cross_validation import (
     VOLUME_THRESHOLD,
     cross_validate_symbol,
 )
-from quant.data.ingestion.orchestrator import SourceOrchestrator
+from quant.data.ingestion.orchestrator import NoDailyDataError, SourceOrchestrator
+from quant.data.ingestion.tencent_adapter import normalize_tencent_daily
 
 
 def _daily_frame(
@@ -259,6 +260,97 @@ def test_orchestrator_fallback_on_primary_failure(tmp_path):
     assert "network error" in entries[0]["reason"]
 
 
+def test_tencent_normalize_daily_units_and_previous_close():
+    rows = [
+        ["2026-12-25", "34.65", "35.43", "35.75", "34.37", "12173430.00", {}, "2.17", "42730.28"],
+        ["2026-12-28", "35.78", "34.30", "36.32", "34.16", "10389756.00", {}, "1.85", "36196.82"],
+    ]
+
+    df = normalize_tencent_daily(
+        rows, "689009.SH", start=date(2026, 12, 28), end=date(2026, 12, 28)
+    )
+
+    assert df["date"].tolist() == [date(2026, 12, 28)]
+    assert df["volume"].tolist() == [103898]
+    assert df["turnover_rate"].tolist() == pytest.approx([0.0185])
+    assert df["amount"].tolist() == pytest.approx([361968200.0])
+    assert df.loc[0, "pct_change"] == pytest.approx(-3.1894)
+    assert df.loc[0, "amplitude"] == 6.10
+    assert df.loc[0, "change"] == -1.13
+    assert df["tradestatus"].isna().all()
+
+
+def test_akshare_normalize_empty_daily_returns_empty_frame():
+    """停牌日新浪返回空表时不能抛 IndexError，应交给编排判定空数据。"""
+    from quant.data.ingestion.akshare_adapter import _normalize_daily
+
+    empty = pd.DataFrame(
+        columns=["date", "open", "high", "low", "close", "volume", "amount", "turnover"]
+    )
+
+    out = _normalize_daily(empty, "605300.SH")
+
+    assert out.empty
+    assert "pct_change" in out.columns
+
+
+def test_orchestrator_raises_no_data_when_all_reachable_sources_empty(tmp_path):
+    """停牌或复牌当日 K 线未发布时，应按无数据归类而不是三源失败。"""
+    primary = MagicMock(spec=AkShareAdapter)
+    primary.fetch_daily.return_value = pd.DataFrame(columns=["date"])
+    fallback = MagicMock(spec=BaostockAdapter)
+    fallback.fetch_daily.side_effect = SourceBanned("10001011 黑名单用户")
+    tencent = MagicMock()
+    tencent.fetch_daily.return_value = pd.DataFrame(columns=["date"])
+
+    orch = SourceOrchestrator(primary, fallback, log_dir=tmp_path, tencent=tencent)
+
+    with pytest.raises(NoDailyDataError) as excinfo:
+        orch.fetch_daily("605300.SH", date(2026, 12, 30), date(2026, 12, 30))
+
+    assert "停牌" in str(excinfo.value)
+
+
+def test_orchestrator_keeps_runtime_error_when_sources_actually_fail(tmp_path):
+    primary = MagicMock(spec=AkShareAdapter)
+    primary.fetch_daily.side_effect = ConnectionError("reset by peer")
+    fallback = MagicMock(spec=BaostockAdapter)
+    fallback.fetch_daily.side_effect = SourceBanned("10001011 黑名单用户")
+    tencent = MagicMock()
+    tencent.fetch_daily.side_effect = ConnectionError("timed out")
+
+    orch = SourceOrchestrator(primary, fallback, log_dir=tmp_path, tencent=tencent)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        orch.fetch_daily("605300.SH", date(2026, 12, 30), date(2026, 12, 30))
+
+    assert not isinstance(excinfo.value, NoDailyDataError)
+    assert "三源均失败" in str(excinfo.value)
+
+
+def test_orchestrator_tencent_last_resort_after_baostock_ban(tmp_path):
+    """CDR 主源解析失败且 baostock 被封时，腾讯仍应完成兜底。"""
+    primary = MagicMock(spec=AkShareAdapter)
+    primary.fetch_daily.side_effect = RuntimeError("确定性失败，不再重试")
+    fallback = MagicMock(spec=BaostockAdapter)
+    fallback.fetch_daily.side_effect = SourceBanned("10001011 黑名单用户")
+    tencent = MagicMock()
+    tencent.fetch_daily.return_value = _daily_frame()
+
+    orch = SourceOrchestrator(primary, fallback, log_dir=tmp_path, tencent=tencent)
+    df, source = orch.fetch_daily("689009.SH", date(2024, 10, 8), date(2024, 10, 8))
+
+    assert source == "tencent"
+    assert len(df) == 1
+    tencent.fetch_daily.assert_called_once_with("689009.SH", date(2024, 10, 8), date(2024, 10, 8))
+    entries = [
+        json.loads(line)
+        for line in (tmp_path / "source_switches.jsonl").read_text().strip().splitlines()
+    ]
+    assert entries[-1]["from"] == "baostock"
+    assert entries[-1]["to"] == "tencent"
+
+
 def test_orchestrator_both_fail(tmp_path):
     """双源均失败时抛出异常。"""
     mock_primary = MagicMock(spec=AkShareAdapter)
@@ -424,10 +516,79 @@ def test_baostock_plain_login_error_is_not_source_banned():
     """其他登录错误仍是普通 RuntimeError，不能被当成封禁。"""
     adapter = BaostockAdapter(min_interval=0.0)
     with patch("quant.data.ingestion.baostock_adapter.bs.login") as login:
-        login.return_value = MagicMock(error_code="10002007", error_msg="用户密码错误")
+        login.return_value = MagicMock(error_code="10001002", error_msg="用户密码错误")
         with pytest.raises(RuntimeError) as excinfo:
             adapter.fetch_daily("600001.SH", date(2015, 1, 1), date(2015, 2, 1))
     assert not isinstance(excinfo.value, SourceBanned)
+
+
+def test_baostock_login_retries_network_receive_error(monkeypatch):
+    """10002007 多为旧 socket 半关：作废会话并重连，不能直接判双源失败。"""
+    adapter = BaostockAdapter(min_interval=0.0)
+    results = [
+        MagicMock(error_code="10002007", error_msg="网络接收错误。"),
+        MagicMock(error_code="0", error_msg="success"),
+    ]
+    monkeypatch.setattr("quant.data.ingestion.baostock_adapter.time.sleep", lambda _: None)
+    with patch("quant.data.ingestion.baostock_adapter.bs.login", side_effect=results) as login:
+        adapter._ensure_login()
+
+    assert login.call_count == 2
+    assert adapter._logged_in is True
+
+
+def test_baostock_query_reconnects_after_network_error(monkeypatch):
+    adapter = BaostockAdapter(min_interval=0.0)
+    adapter._logged_in = True
+    failed = MagicMock(error_code="10002007", error_msg="网络接收错误。")
+    ok = MagicMock(error_code="0", error_msg="success")
+    monkeypatch.setattr("quant.data.ingestion.baostock_adapter.time.sleep", lambda _: None)
+    with (
+        patch.object(adapter, "_call", side_effect=[failed, ok]) as call,
+        patch("quant.data.ingestion.baostock_adapter.bs.logout") as logout,
+    ):
+        result = adapter._query_result(object)
+
+    assert result is ok
+    assert call.call_count == 2
+    # 网络错误后的 logout 可能阻塞；下次 login 会直接替换坏 socket。
+    assert logout.call_count == 0
+    assert adapter._logged_in is False  # 由下一次 _call 重新登录
+
+
+def test_baostock_query_logs_out_after_session_expiry(monkeypatch):
+    adapter = BaostockAdapter(min_interval=0.0)
+    adapter._logged_in = True
+    expired = MagicMock(error_code="10001001", error_msg="用户未登录")
+    ok = MagicMock(error_code="0", error_msg="success")
+    with (
+        patch.object(adapter, "_call", side_effect=[expired, ok]) as call,
+        patch("quant.data.ingestion.baostock_adapter.bs.logout") as logout,
+    ):
+        result = adapter._query_result(object)
+
+    assert result is ok
+    assert call.call_count == 2
+    assert logout.call_count == 1
+    assert adapter._logged_in is False
+
+
+def test_call_with_backoff_does_not_retry_deterministic_errors():
+    calls: list[int] = []
+
+    def broken() -> str:
+        calls.append(1)
+        raise ValueError("JSONDecodeError: No value to decode")
+
+    with pytest.raises(RuntimeError, match="确定性失败"):
+        call_with_backoff(
+            broken,
+            attempts=4,
+            base_delay=0.0,
+            max_delay=0.0,
+            retry_if=lambda exc: "JSONDecodeError" not in repr(exc),
+        )
+    assert len(calls) == 1
 
 
 def test_call_with_backoff_does_not_retry_source_banned():
@@ -507,7 +668,7 @@ def test_baostock_non_ban_error_does_not_latch():
     """瞬时/账号密码类错误不能封死整个进程余下的补源机会。"""
     adapter = BaostockAdapter(min_interval=0.0)
     with patch("quant.data.ingestion.baostock_adapter.bs.login") as login:
-        login.return_value = MagicMock(error_code="10002007", error_msg="用户密码错误")
+        login.return_value = MagicMock(error_code="10001002", error_msg="用户密码错误")
         with pytest.raises(RuntimeError):
             adapter.fetch_daily("600001.SH", date(2015, 1, 1), date(2015, 2, 1))
         assert adapter.banned is None

@@ -15,9 +15,15 @@ from quant.strategy.engine import Signal
 from quant.strategy.feasibility import FeasibilityGate, require_feasible
 
 VALID_STATUSES = ("draft", "active", "retired")
+VALID_SOURCES = ("manual", "ai", "system")
 
 # 读取时表示「不按归属过滤」（超管、系统任务、脚本）；普通用户传自己的 user_id。
 ANY_OWNER: Any = object()
+
+_COLUMNS = (
+    "strategy_id, name, version, config, lineage, status, owner_id, created_at, "
+    "origin, last_editor, ai_campaign_id, ai_trial_id"
+)
 
 
 @dataclass
@@ -32,6 +38,10 @@ class StoredStrategy:
     status: str
     owner_id: int | None = None
     created_at: datetime | None = None
+    origin: str = "manual"
+    last_editor: str = "manual"
+    ai_campaign_id: int | None = None
+    ai_trial_id: int | None = None
 
 
 def _owner_condition(owner: Any, *, conjunction: str = "WHERE") -> tuple[str, tuple[Any, ...]]:
@@ -53,12 +63,18 @@ def save_strategy_config(
     status: str = "active",
     extra_lineage: Mapping[str, Any] | None = None,
     owner_id: int | None = None,
+    source: str = "manual",
 ) -> SavedStrategy:
     """保存配置；同配置幂等返回，变更则版本自增。
 
     血缘记录：{数据快照日、因子版本、权重/组合参数、种子、配置哈希}。
+    `origin`/`last_editor` 由本函数按版本链与 `source` 决定，调用方（含 AI）
+    不能直接写入；已有版本链的 `origin` 始终继承最新版本。`source='system'`
+    表示级联（只改因子版本），`origin` 与 `ai_*` 继承旧版本、`last_editor='system'`。
     """
     _check_status(status)
+    if source not in VALID_SOURCES:
+        raise ValueError(f"source 必须是 {'/'.join(VALID_SOURCES)}：{source}")
     snapshot = data_snapshot_date or date.today()
     config_dict = config.to_dict()
 
@@ -79,7 +95,8 @@ def save_strategy_config(
 
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT strategy_id, version, config FROM strategy_config "
+            "SELECT strategy_id, version, config, origin, ai_campaign_id, ai_trial_id "
+            "FROM strategy_config "
             "WHERE name = %s AND owner_id IS NOT DISTINCT FROM %s "
             "ORDER BY version DESC LIMIT 1",
             (config.name, owner_id),
@@ -101,8 +118,16 @@ def save_strategy_config(
                     created=False,
                 )
             version = existing_version + 1
+            origin = str(row[3] or "manual")
+            inherited_ai = source == "system"
+            ai_campaign_id = row[4] if inherited_ai else None
+            ai_trial_id = row[5] if inherited_ai else None
         else:
             version = 1
+            origin = "ai" if source == "ai" else "manual"
+            ai_campaign_id = None
+            ai_trial_id = None
+        last_editor = source if source in {"ai", "system"} else "manual"
 
         # 同名只能有一个 active：先退休旧版本再插入，避免唯一部分索引冲突，
         # 也避免「新版本已生效、旧版本还 active」导致下游各取不同版本。
@@ -115,8 +140,10 @@ def save_strategy_config(
 
         cur.execute(
             """
-            INSERT INTO strategy_config (name, version, config, lineage, status, owner_id)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO strategy_config
+              (name, version, config, lineage, status, owner_id,
+               origin, last_editor, source, ai_campaign_id, ai_trial_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING strategy_id
             """,
             (
@@ -126,6 +153,11 @@ def save_strategy_config(
                 lineage_json,
                 status,
                 owner_id,
+                origin,
+                last_editor,
+                source,
+                ai_campaign_id,
+                ai_trial_id,
             ),
         )
         inserted = cur.fetchone()
@@ -144,8 +176,7 @@ def get_strategy(conn: Connection, strategy_id: int) -> StoredStrategy | None:
     """按 id 读取策略（含配置与血缘）。"""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
-            "FROM strategy_config WHERE strategy_id = %s",
+            f"SELECT {_COLUMNS} FROM strategy_config WHERE strategy_id = %s",
             (strategy_id,),
         )
         row = cur.fetchone()
@@ -164,14 +195,14 @@ def get_strategy_by_name(
     with conn.cursor() as cur:
         if version is None:
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
-                f"FROM strategy_config WHERE name = %s{owner_sql} ORDER BY version DESC LIMIT 1",
+                f"SELECT {_COLUMNS} FROM strategy_config "
+                f"WHERE name = %s{owner_sql} ORDER BY version DESC LIMIT 1",
                 (name, *owner_params),
             )
         else:
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
-                f"FROM strategy_config WHERE name = %s AND version = %s{owner_sql}",
+                f"SELECT {_COLUMNS} FROM strategy_config "
+                f"WHERE name = %s AND version = %s{owner_sql}",
                 (name, version, *owner_params),
             )
         row = cur.fetchone()
@@ -191,15 +222,14 @@ def list_strategies(
     with conn.cursor() as cur:
         if status is None:
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
-                f"FROM strategy_config{owner_sql} ORDER BY name, version DESC",
+                f"SELECT {_COLUMNS} FROM strategy_config{owner_sql} ORDER BY name, version DESC",
                 owner_params,
             )
         else:
             extra_sql, extra_params = _owner_condition(owner, conjunction="AND")
             cur.execute(
-                "SELECT strategy_id, name, version, config, lineage, status, owner_id, created_at "
-                f"FROM strategy_config WHERE status = %s{extra_sql} ORDER BY name, version DESC",
+                f"SELECT {_COLUMNS} FROM strategy_config "
+                f"WHERE status = %s{extra_sql} ORDER BY name, version DESC",
                 (status, *extra_params),
             )
         rows = cur.fetchall()
@@ -446,6 +476,10 @@ def _row_to_stored(row: Sequence[Any]) -> StoredStrategy:
         status=row[5],
         owner_id=row[6] if len(row) > 6 else None,
         created_at=row[7] if len(row) > 7 else None,
+        origin=str(row[8] or "manual") if len(row) > 8 else "manual",
+        last_editor=str(row[9] or "manual") if len(row) > 9 else "manual",
+        ai_campaign_id=row[10] if len(row) > 10 else None,
+        ai_trial_id=row[11] if len(row) > 11 else None,
     )
 
 

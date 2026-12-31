@@ -24,7 +24,7 @@ def _make_close_data(prices: list[list[float]]) -> FactorData:
     dates = pd.date_range("2024-01-01", periods=len(prices), freq="B")
     symbols = [f"S{i}" for i in range(len(prices[0]))]
     close = pd.DataFrame([list(row) for row in prices], index=dates, columns=pd.Index(symbols))
-    return FactorData(qfq_close=close)
+    return FactorData(hfq_close=close)
 
 
 def _make_volume_data(volumes: list[list[float]]) -> FactorData:
@@ -145,7 +145,7 @@ def test_rsi_14_all_down():
 def test_rsi_factor_matches_shared_chart_indicator():
     data = _make_close_data([[100.0 + i * 0.3 - (i % 4)] for i in range(40)])
     factor = rsi_14(data, {"window": 14})
-    chart = wilder_rsi(data.qfq_close["S0"], window=14)
+    chart = wilder_rsi(data.hfq_close["S0"], window=14)
 
     pd.testing.assert_series_equal(factor["S0"], (chart - 50) / 50, check_names=False)
 

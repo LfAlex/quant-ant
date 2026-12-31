@@ -23,6 +23,8 @@ DEFAULT_CONCURRENCY = {
     "social_ingest": 1,
     "social_watch": 1,
     "walk_forward": 1,
+    "ai_research_trial": 1,
+    "factor_backfill": 1,
 }
 
 
@@ -35,9 +37,11 @@ class TaskDispatcher:
         concurrency: Mapping[str, int] | None = None,
         poll_interval: float = 0.5,
         definition_service: TaskDefinitionService | None = None,
+        stale_reaper: Callable[[], Any] | None = None,
     ) -> None:
         self.task_service = task_service
         self.definition_service = definition_service
+        self.stale_reaper = stale_reaper
         self.handlers = dict(handlers)
         self.concurrency = {**DEFAULT_CONCURRENCY, **dict(concurrency or {})}
         self.poll_interval = poll_interval
@@ -89,6 +93,11 @@ class TaskDispatcher:
         if self.definition_service is not None:
             self.definition_service.materialize_due()
         self.task_service.materialize_due_retries()
+        if self.stale_reaper is not None:
+            try:
+                self.stale_reaper()
+            except Exception:  # noqa: BLE001 - 回收失败不阻塞正常派发
+                logger.exception("僵尸任务回收失败")
         with self._lock:
             self._workers = {
                 task_id: worker for task_id, worker in self._workers.items() if worker.is_alive()

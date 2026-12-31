@@ -222,6 +222,18 @@ def classify(code: str) -> tuple[str, str]:
 
 def _normalize_daily(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
     """标准化日线数据：列重命名、volume 转手、计算衍生字段。"""
+    if df.empty:
+        # 停牌或复牌当日数据未发布时新浪会返回空表，保持空表让编排按空数据判定。
+        return pd.DataFrame(
+            columns=pd.Index(
+                [
+                    *_DAILY_COLUMNS.values(),
+                    "amplitude",
+                    "pct_change",
+                    "change",
+                ]
+            )
+        )
     out = df.rename(columns=_DAILY_COLUMNS)
     missing = set(_DAILY_COLUMNS) - set(df.columns)
     if missing:
@@ -272,8 +284,19 @@ class AkShareAdapter:
 
     def fetch_daily(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         ak_symbol = _to_akshare_symbol(symbol)
-        df = self._call(
+
+        def _retryable(exc: Exception) -> bool:
+            # 新浪对 CDR（如 689009 九号公司）的股本接口返回 null，akshare 解析必失败；
+            # 这类确定性错误重试只会白等 ~15s，立即交给 baostock。
+            if "JSONDecodeError" in repr(exc):
+                logger.warning("{} 新浪日线解析失败（可能为 CDR 股本缺失），不再重试", symbol)
+                return False
+            return True
+
+        df = self._call_with(
             ak.stock_zh_a_daily,
+            attempts=4,
+            retry_if=_retryable,
             symbol=ak_symbol,
             start_date=start.strftime("%Y%m%d"),
             end_date=end.strftime("%Y%m%d"),

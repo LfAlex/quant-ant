@@ -68,16 +68,16 @@ def compute_one(conn, backend: DefaultBackend, data_dir, name: str, max_symbols:
         values = values[symbols]
 
     long = backend._load_long_prices(symbols, start, end)
-    qfq_close = _pivot(long, "qfq_close")
-    if qfq_close.empty:
-        return "跳过：没有复权行情"
+    hfq_close = _pivot(long, "hfq_close")
+    if hfq_close.empty:
+        return "跳过：没有后复权行情"
     raw_close = _pivot(long, "close")
-    forward_returns = qfq_close.pct_change(1, fill_method=None).shift(-1)
+    forward_returns = hfq_close.pct_change(1, fill_method=None).shift(-1)
 
     ic_series = compute_ic(values, forward_returns, method="spearman")
     ic_stats = compute_ic_stats(ic_series)
-    decile = compute_decile_returns(values, qfq_close)
-    decay = compute_decay_curve(values, qfq_close)
+    decile = compute_decile_returns(values, hfq_close)
+    decay = compute_decay_curve(values, hfq_close)
     rolling = compute_rolling_diagnostics(values, forward_returns)
 
     plateau = None
@@ -90,7 +90,7 @@ def compute_one(conn, backend: DefaultBackend, data_dir, name: str, max_symbols:
     if spec is not None and numeric_params:
         func = _load_factor_func(spec.func_name)
         if func is not None:
-            data = FactorData(qfq_close=qfq_close, raw_close=raw_close)
+            data = FactorData(hfq_close=hfq_close, raw_close=raw_close)
             param_name = next(iter(numeric_params))
             try:
                 plateau = compute_parameter_plateau(

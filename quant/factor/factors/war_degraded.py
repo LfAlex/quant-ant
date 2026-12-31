@@ -32,7 +32,7 @@ _DEGRADED_DAILY = {
         "回调期缩量（k_v<0.8）、再起日收盘突破首板最高。"
         "计算：复用 N 字结构，将回调期 k_v 均值阈值收紧为 0.8；不还原「第一波涨幅>50%、"
         "回调30%—50%、DIF 回零轴」等需更完整结构确认的条件。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close/volume/raw_close 与涨停状态。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close/volume/raw_close 与涨停状态。"
         "判断意义：1代表二波再起日；降级标记 daily_only_approximation，实盘需人工复核。"
     ),
     category="tech",
@@ -60,7 +60,7 @@ def s10_second_wave(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     description=(
         "定义：B 层 S15 N 字的日线近似，直接复用票 74 的 n_pattern。"
         "计算：首板涨停 → 回调不破首板最低 → 回调期 k_v<1.0 → 再起日收盘收复首板最高。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close/volume/raw_close 与涨停状态。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close/volume/raw_close 与涨停状态。"
         "判断意义：1代表N字再起日；降级标记 daily_only_approximation，目标位 TP1/TP2 不在此因子内。"
     ),
     category="tech",
@@ -87,7 +87,7 @@ def _event_values(extreme: pd.DataFrame, flags: pd.DataFrame, k: int) -> pd.Data
         "计算：用 k=2 已确认摆动点检查最近两个相邻摆动高点、两个相邻摆动低点是否同时抬高，"
         "且当日收盘 > 最近确认摆动高点 + 0.5×ATR14、量能 k_v>1.5 时输出1。"
         "摆动点不足两个或数据不足输出NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close/volume 前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close/volume 后复权日线面板。"
         "判断意义：1代表道氏高低点递进后的放量突破；降级标记 daily_only_approximation，"
         "摆动点由日线分型近似，未做人工结构标注。"
     ),
@@ -101,7 +101,7 @@ def s35_dow_confirm(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     atr_window = int(params.get("atr_window", 14))
     atr_mult = float(params.get("atr_mult", 0.5))
     kv_min = float(params.get("kv_min", 1.5))
-    high, low, close = data.qfq_high, data.qfq_low, data.qfq_close
+    high, low, close = data.hfq_high, data.hfq_low, data.hfq_close
     if high.empty or low.empty or close.empty:
         return pd.DataFrame()
     swing_h = structure_factors.swing_high(data, {"k": k})
@@ -158,7 +158,7 @@ def s35_dow_confirm(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     },
 )
 def s37_chip_concentration(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
-    close = data.qfq_close
+    close = data.hfq_close
     if close.empty:
         return pd.DataFrame()
     return pd.DataFrame(float("nan"), index=close.index, columns=close.columns)

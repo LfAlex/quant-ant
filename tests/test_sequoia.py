@@ -46,10 +46,10 @@ def data_for(
     market_cap: pd.DataFrame | None = None,
 ) -> FactorData:
     return FactorData(
-        qfq_close=close,
-        qfq_open=close.copy() if open_ is None else open_,
-        qfq_high=close.copy() if high is None else high,
-        qfq_low=close.copy() if low is None else low,
+        hfq_close=close,
+        hfq_open=close.copy() if open_ is None else open_,
+        hfq_high=close.copy() if high is None else high,
+        hfq_low=close.copy() if low is None else low,
         volume=close.copy() if volume is None else volume,
         amount=close.copy() if amount is None else amount,
         circ_mv=close.copy() if market_cap is None else market_cap,

@@ -421,8 +421,18 @@ class BacktestParams(BaseModel):
     end: date = date(2025, 12, 31)
     benchmark: str = "000300.SH"
     deal: Literal["T1_open", "current_bar"] = "T1_open"
-    fee: float = Field(default=0.0003, ge=0, le=0.01)
-    stamp: float = Field(default=0.0005, ge=0, le=0.01)
+    fee: float = Field(
+        default=1.0,
+        ge=1.0,
+        le=10.0,
+        description="佣金乘子，基准费率来自制度参数时间表",
+    )
+    stamp: float = Field(
+        default=0.0005,
+        ge=0,
+        le=0.01,
+        description="已弃用，印花税按制度参数时间表",
+    )
     slippage: float = Field(default=0.001, ge=0, le=0.1)
     participation_cap: float = Field(default=0.1, gt=0, le=1)
     initial_cash: float = Field(default=1_000_000, gt=0)

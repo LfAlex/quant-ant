@@ -40,7 +40,7 @@ def test_limit_premium_y1_close_basis():
             "600002.SH": [10.0, 10.5, 10.92, 10.92],
         }
     )
-    data = FactorData(qfq_close=close, raw_close=close)
+    data = FactorData(hfq_close=close, raw_close=close)
 
     result = limit_premium_y1(data, {})
 
@@ -58,7 +58,7 @@ def test_limit_premium_y2_uses_consecutive_boards_only():
             "600001.SH": [20.0, 22.0, 23.00, 22.540],
         }
     )
-    data = FactorData(qfq_close=close, raw_close=close)
+    data = FactorData(hfq_close=close, raw_close=close)
 
     result = limit_premium_y2(data, {})
 
@@ -90,7 +90,7 @@ def test_first_board_success_factor_broadcasts():
             "600001.SH": [10.0, 11.0, 10.89, 10.89],
         }
     )
-    data = FactorData(qfq_close=close, raw_close=close)
+    data = FactorData(hfq_close=close, raw_close=close)
 
     result = first_board_success(data, {})
 
@@ -101,7 +101,7 @@ def test_first_board_success_factor_broadcasts():
 
 def test_emotion_score_nan_until_twenty_observations():
     close = _panel({"600000.SH": [10.0] * 10})
-    data = FactorData(qfq_close=close, raw_close=close)
+    data = FactorData(hfq_close=close, raw_close=close)
 
     result = emotion_score(data, {})
 
@@ -132,7 +132,7 @@ def test_emotion_score_pool_series_in_range():
                 }
             )
     pool = pd.DataFrame(rows)
-    data = FactorData(qfq_close=close, raw_close=close, limit_pool=pool)
+    data = FactorData(hfq_close=close, raw_close=close, limit_pool=pool)
 
     result = emotion_score(data, {})
 

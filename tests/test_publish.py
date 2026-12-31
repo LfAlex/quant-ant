@@ -1,0 +1,366 @@
+"""票 110：发布事务 —— 乐观并发、重基、回滚、幂等与生效时点。"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
+from quant.core.config import get_settings
+from quant.research_ai.publish import (
+    PublishError,
+    canonical_config_hash,
+    publish,
+    resolve_effective_config,
+    rollback,
+)
+from quant.strategy.config import StrategyConfig
+
+SCHEMA = "publish_test"
+TABLES = (
+    "strategy_config",
+    "research_snapshot",
+    "research_trial",
+    "research_artifact",
+    "publish_record",
+    "factor_version",
+    "factor_registry",
+)
+BASE = StrategyConfig.from_dict(
+    {"name": "研究发布", "factors": [{"name": "momentum_20", "weight": 1.0, "pre": []}]}
+)
+CANDIDATE = StrategyConfig.from_dict(
+    {
+        "name": "研究发布",
+        "factors": [{"name": "momentum_20", "weight": 1.0, "pre": []}],
+        "selection": {"top_n": 20},
+    }
+)
+BASE_DICT = BASE.to_dict()
+BASE_HASH = BASE.config_hash
+CANDIDATE_HASH = CANDIDATE.config_hash
+#: 16:00 已过管线启动时间，发布 T+1 生效
+NOW = datetime(2026, 12, 12, 16, 0)
+
+
+def _connect_factory(url: str):
+    def factory() -> psycopg.Connection:
+        conn = psycopg.connect(url, autocommit=True, connect_timeout=5)
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {SCHEMA}")
+        return conn
+
+    return factory
+
+
+@pytest.fixture(scope="module")
+def pg() -> Iterator[psycopg.Connection]:
+    conn: psycopg.Connection | None = None
+    try:
+        admin = psycopg.connect(get_settings().database_url, autocommit=True, connect_timeout=5)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"PostgreSQL 不可用：{exc}")
+    try:
+        with admin.cursor() as cur:
+            for table in TABLES:
+                cur.execute("SELECT to_regclass(%s)", (f"public.{table}",))
+                if cur.fetchone()[0] is None:
+                    pytest.skip(f"public.{table} 不存在，先跑迁移脚本")
+            cur.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
+            cur.execute(f"CREATE SCHEMA {SCHEMA}")
+            for table in TABLES:
+                cur.execute(f"CREATE TABLE {SCHEMA}.{table} (LIKE public.{table} INCLUDING ALL)")
+        conn = _connect_factory(get_settings().database_url)()
+        yield conn
+    finally:
+        with contextlib.suppress(Exception), admin.cursor() as cur:
+            cur.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
+        admin.close()
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+@pytest.fixture
+def env(pg: psycopg.Connection, tmp_path: Path) -> dict[str, Any]:
+    with pg.cursor() as cur:
+        cur.execute(f"TRUNCATE {', '.join(TABLES)} RESTART IDENTITY CASCADE")
+        cur.execute(
+            "INSERT INTO strategy_config "
+            "(name, version, config, lineage, status, owner_id, origin, last_editor, source) "
+            "VALUES (%s, 1, %s, %s, 'active', NULL, 'manual', 'manual', 'manual') "
+            "RETURNING strategy_id",
+            (
+                BASE.name,
+                Jsonb(BASE_DICT),
+                Jsonb({"config_hash": BASE_HASH, "factor_versions": {"momentum_20": 1}}),
+            ),
+        )
+        strategy_id = int(cur.fetchone()[0])
+        cur.execute(
+            "INSERT INTO factor_registry "
+            "(name, category, func_name, version, status) "
+            "VALUES ('momentum_20', 'tech', 'momentum', 1, 'active')"
+        )
+        cur.execute(
+            "INSERT INTO factor_version "
+            "(factor_name, version, source, spec, dsl_hash, status, created_by) "
+            "VALUES ('momentum_20', 1, 'manual', %s, 'dsl', 'active', 'tester')",
+            (Jsonb({"field": "close"}),),
+        )
+        cur.execute(
+            """
+            INSERT INTO research_snapshot
+              (campaign_id, strategy_id, strategy_version, config_hash, config,
+               factor_versions, data_snapshot_date, data_fingerprint, rule_set_hash,
+               protocol, protocol_hash, content_hash, created_by)
+            VALUES (NULL, %s, 1, %s, %s, %s, '2026-12-01', 'fp', 'rule',
+                    %s, 'proto', 'content', 'tester')
+            RETURNING snapshot_id
+            """,
+            (
+                strategy_id,
+                BASE_HASH,
+                Jsonb(BASE_DICT),
+                Jsonb({"momentum_20": 1}),
+                Jsonb({"seed": 42}),
+            ),
+        )
+        snapshot_id = int(cur.fetchone()[0])
+        cur.execute(
+            """
+            INSERT INTO research_trial
+              (campaign_id, generation_id, snapshot_id, action_type, spec_hash,
+               resolved_config, resolved_config_hash, config_schema_version, status)
+            VALUES (1, 1, %s, 'patch_config', 'spec-1', %s, %s, 1, 'scored')
+            RETURNING trial_id
+            """,
+            (snapshot_id, Jsonb(CANDIDATE.to_dict()), CANDIDATE_HASH),
+        )
+        trial_id = int(cur.fetchone()[0])
+        cur.execute(
+            "INSERT INTO research_artifact "
+            "(trial_id, kind, uri, schema_version, row_count, content_hash, bytes) "
+            "VALUES (%s, 'trial_result', 'research/trials/1/result.json', '1', 2, 'abc', 10)",
+            (trial_id,),
+        )
+    return {
+        "conn": pg,
+        "connect_fn": _connect_factory(get_settings().database_url),
+        "strategy_id": strategy_id,
+        "snapshot_id": snapshot_id,
+        "trial_id": trial_id,
+    }
+
+
+def _publish(env: dict[str, Any], **overrides: Any):
+    kwargs = {
+        "snapshot_id": env["snapshot_id"],
+        "trial_id": env["trial_id"],
+        "approval_by": "bob",
+        "approval_note": "通过 A 集门禁",
+        "actor": "alice",
+        "now": NOW,
+    }
+    kwargs.update(overrides)
+    return publish(env["conn"], **kwargs)
+
+
+def _versions(env: dict[str, Any]) -> list[tuple[int, str, str]]:
+    with env["conn"].cursor() as cur:
+        cur.execute(
+            "SELECT version, status, lineage->>'config_hash' FROM strategy_config "
+            "WHERE name = %s ORDER BY version",
+            (BASE.name,),
+        )
+        return [(int(row[0]), str(row[1]), str(row[2])) for row in cur.fetchall()]
+
+
+def _publish_records(env: dict[str, Any]) -> list[tuple[Any, ...]]:
+    with env["conn"].cursor() as cur:
+        cur.execute(
+            "SELECT mode, from_version, to_version, from_config_hash, to_config_hash, "
+            "approval_mode, effective_from FROM publish_record ORDER BY publish_id"
+        )
+        return cur.fetchall()
+
+
+def test_publish_appends_version_and_record(env: dict[str, Any]) -> None:
+    result = _publish(env)
+    assert result.created is True
+    assert result.version == 2
+    assert result.previous_version == 1
+    assert result.config_hash == CANDIDATE_HASH
+    assert result.effective_from == date(2026, 12, 13)
+    assert result.approval_mode == "dual"
+    versions = _versions(env)
+    assert [(row[0], row[1]) for row in versions] == [(1, "retired"), (2, "active")]
+    assert versions[1][2] == CANDIDATE_HASH
+    records = _publish_records(env)
+    assert len(records) == 1
+    mode, from_version, to_version, from_hash, to_hash, approval_mode, effective = records[0]
+    assert (mode, from_version, to_version) == ("normal", 1, 2)
+    assert from_hash == BASE_HASH and to_hash == CANDIDATE_HASH
+    assert approval_mode == "dual" and effective == date(2026, 12, 13)
+    assert canonical_config_hash(BASE_DICT) == BASE_HASH
+
+
+def test_publish_is_idempotent(env: dict[str, Any]) -> None:
+    first = _publish(env)
+    second = _publish(env)
+    assert second.created is False
+    assert second.publish_id == first.publish_id
+    assert second.version == first.version == 2
+    assert len(_versions(env)) == 2
+    assert len(_publish_records(env)) == 1
+
+
+def test_baseline_changed_rejected(env: dict[str, Any]) -> None:
+    changed = dict(BASE_DICT)
+    changed["selection"] = {**BASE_DICT["selection"], "max_weight": 0.5}
+    with env["conn"].cursor() as cur:
+        cur.execute(
+            "UPDATE strategy_config SET config = %s WHERE strategy_id = %s",
+            (Jsonb(changed), env["strategy_id"]),
+        )
+    with pytest.raises(PublishError) as excinfo:
+        _publish(env)
+    assert excinfo.value.code == "BASELINE_CHANGED"
+    assert len(_versions(env)) == 1
+    assert _publish_records(env) == []
+
+
+def test_rebase_applies_diff_and_keeps_version_contiguous(env: dict[str, Any]) -> None:
+    changed = dict(BASE_DICT)
+    changed["selection"] = {**BASE_DICT["selection"], "max_weight": 0.5}
+    with env["conn"].cursor() as cur:
+        cur.execute(
+            "UPDATE strategy_config SET config = %s WHERE strategy_id = %s",
+            (Jsonb(changed), env["strategy_id"]),
+        )
+    result = _publish(env, mode="rebase")
+    assert result.version == 2 and result.mode == "rebase"
+    versions = _versions(env)
+    assert [row[0] for row in versions] == [1, 2]
+    with env["conn"].cursor() as cur:
+        cur.execute(
+            "SELECT config FROM strategy_config WHERE strategy_id = %s", (result.strategy_id,)
+        )
+        config = dict(cur.fetchone()[0])
+    assert config["selection"]["top_n"] == 20
+    assert config["selection"]["max_weight"] == 0.5
+    assert result.config_hash == StrategyConfig.from_dict(config).config_hash
+
+
+def test_concurrent_publish_single_version(env: dict[str, Any]) -> None:
+    factory = env["connect_fn"]
+
+    def run() -> Any:
+        with factory() as conn:
+            return publish(
+                conn,
+                snapshot_id=env["snapshot_id"],
+                trial_id=env["trial_id"],
+                approval_by="bob",
+                approval_note="并发发布",
+                actor="alice",
+                now=NOW,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [future.result() for future in [pool.submit(run), pool.submit(run)]]
+    assert len({item.publish_id for item in results}) == 1
+    assert {item.created for item in results} == {True, False}
+    assert len(_versions(env)) == 2
+    assert len(_publish_records(env)) == 1
+
+
+def test_rollback_appends_new_version_and_replays_idempotently(env: dict[str, Any]) -> None:
+    published = _publish(env)
+    assert published.version == 2
+    rolled = rollback(
+        env["conn"],
+        name=BASE.name,
+        owner_id=None,
+        to_version=1,
+        actor="alice",
+        approval_by="bob",
+        reason="回撤到稳定版本",
+        now=NOW,
+    )
+    assert rolled.created is True
+    assert rolled.version == 3
+    assert rolled.mode == "rollback"
+    with env["conn"].cursor() as cur:
+        cur.execute(
+            "SELECT lineage->>'config_hash' FROM strategy_config WHERE strategy_id = %s",
+            (rolled.strategy_id,),
+        )
+        assert cur.fetchone()[0] == BASE_HASH
+    replay = rollback(
+        env["conn"],
+        name=BASE.name,
+        owner_id=None,
+        to_version=1,
+        actor="alice",
+        approval_by="bob",
+        reason="回撤到稳定版本",
+        now=NOW,
+    )
+    assert replay.created is False
+    assert replay.publish_id == rolled.publish_id
+    assert len(_versions(env)) == 3
+    modes = [row[0] for row in _publish_records(env)]
+    assert modes == ["normal", "rollback"]
+
+
+def test_effective_from_keeps_old_config(env: dict[str, Any]) -> None:
+    published = _publish(env)
+    old = resolve_effective_config(
+        env["conn"], name=BASE.name, owner_id=None, as_of=date(2026, 12, 12)
+    )
+    new = resolve_effective_config(
+        env["conn"], name=BASE.name, owner_id=None, as_of=date(2026, 12, 13)
+    )
+    assert old.version == 1 and old.config.config_hash == BASE_HASH
+    assert new.version == 2 and new.config.config_hash == published.config_hash
+
+
+def test_single_person_requires_confirm_and_marks_degraded(env: dict[str, Any]) -> None:
+    with pytest.raises(PublishError) as excinfo:
+        _publish(env, actor="alice", approval_by="alice")
+    assert excinfo.value.code == "APPROVAL_REQUIRED"
+    result = _publish(env, actor="alice", approval_by="alice", confirm=True)
+    assert result.approval_mode == "degraded_single"
+
+
+def test_missing_approval_note_rejected(env: dict[str, Any]) -> None:
+    with pytest.raises(PublishError) as excinfo:
+        _publish(env, approval_note="  ")
+    assert excinfo.value.code == "APPROVAL_REQUIRED"
+
+
+def test_retired_factor_rejected(env: dict[str, Any]) -> None:
+    with env["conn"].cursor() as cur:
+        cur.execute(
+            "UPDATE factor_version SET status = 'retired' WHERE factor_name = %s", ("momentum_20",)
+        )
+    with pytest.raises(PublishError) as excinfo:
+        _publish(env)
+    assert excinfo.value.code == "FACTOR_STATE_CHANGED"
+    assert _versions(env) == [(1, "active", BASE_HASH)]
+
+
+def test_missing_artifact_rejected(env: dict[str, Any]) -> None:
+    with env["conn"].cursor() as cur:
+        cur.execute("DELETE FROM research_artifact WHERE trial_id = %s", (env["trial_id"],))
+    with pytest.raises(PublishError) as excinfo:
+        _publish(env)
+    assert excinfo.value.code == "ARTIFACT_MISSING"

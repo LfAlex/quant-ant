@@ -25,7 +25,7 @@ from quant.core.logger import logger
 from quant.data.adjust import AdjustmentEngine
 from quant.data.calendar import open_days
 from quant.data.events import load_events
-from quant.data.index_members import load_index_daily
+from quant.data.index_members import load_index_daily, load_members_asof
 from quant.data.ingestion.alt_refresh import (
     AltRefreshCancelled,
     AltRefreshSettings,
@@ -444,8 +444,8 @@ class DefaultBackend:
         *,
         ctx: PipelineContext | None = None,
     ) -> pd.DataFrame:
-        """复权日线（open/close 等使用 qfq 口径），供模拟组合等下游复用。"""
-        bars = to_qfq_bars(self._load_long_prices(symbols, start, end, ctx=ctx))
+        """后复权日线（open/close 等使用 hfq 口径），供模拟组合等下游复用。"""
+        bars = to_hfq_bars(self._load_long_prices(symbols, start, end, ctx=ctx))
         if not bars.empty and "trade_date" not in bars.columns and "date" in bars.columns:
             bars = bars.rename(columns={"date": "trade_date"})
         return bars
@@ -456,9 +456,34 @@ class DefaultBackend:
         start: date,
         end: date,
         symbols: Sequence[str] | None = None,
+        universe_index: str | None = None,
     ) -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-        """准备一次策略回测所需的因子面板、截面元数据、行情与基准。"""
+        """准备一次策略回测所需的因子面板、截面元数据、行情与基准。
+
+        股票池来源分三种：显式 symbols、指数 as-of 成分、全市场（上市/退市过滤）。
+        指数池固定在回测起始日之前最近一期快照，缺快照直接拒绝，不回退当前成分。
+        """
+        if symbols is not None and universe_index is not None:
+            raise ValueError("symbols 与 universe_index 不能同时指定")
         requested_symbols = list(symbols) if symbols is not None else None
+        universe_source = "all"
+        member_snap_date: date | None = None
+        index_code: str | None = None
+        if requested_symbols is not None:
+            universe_source = "explicit"
+        elif universe_index is not None:
+            index_code = universe_index.strip().upper()
+            resolved = load_members_asof(self.data_dir, start, index_code)
+            if resolved is None:
+                raise ValueError(
+                    f"缺少 {index_code} 在 {start.isoformat()} 前的成分快照，拒绝回测；"
+                    "不回退为当前成分或全市场"
+                )
+            member_snap_date, members = resolved
+            requested_symbols = sorted({str(symbol) for symbol in members["symbol"]})
+            if not requested_symbols:
+                raise ValueError(f"{index_code} {member_snap_date} 成分快照为空，无法回测")
+            universe_source = "index"
         universe = (
             self._backtest_symbols(start, end)
             if requested_symbols is None
@@ -480,7 +505,29 @@ class DefaultBackend:
             raise ValueError(
                 f"缺少基准 {config.backtest.benchmark} 日线（data/snapshots/index_daily_*.parquet）"
             )
-        return panels, meta, to_qfq_bars(bars), benchmark
+        execution_bars = to_hfq_bars(bars)
+        if universe_source == "index":
+            universe_label = f"{index_code} 成分（as-of {member_snap_date.isoformat()}）"
+        elif universe_source == "explicit":
+            universe_label = "指定股票列表"
+        else:
+            universe_label = "全市场（按上市/退市过滤，非指数成分）"
+        execution_bars.attrs["universe"] = {
+            "source": universe_source,
+            "label": universe_label,
+            "index_code": index_code,
+            "member_snap_date": member_snap_date.isoformat() if member_snap_date else None,
+            "size": len(universe),
+            "industry_version": self._industry_version(end),
+        }
+        if self.conn is not None:
+            universe_set = set(universe)
+            execution_bars.attrs["corporate_events"] = [
+                event
+                for event in load_events(self.conn)
+                if event.symbol in universe_set and start <= event.ex_date <= end
+            ]
+        return panels, meta, execution_bars, benchmark
 
     def _backtest_symbols(
         self,
@@ -963,10 +1010,10 @@ class DefaultBackend:
                         continue
                     raw = cast(pd.DataFrame, raw.sort_values("date").reset_index(drop=True))
                     raw["date"] = pd.to_datetime(raw["date"]).dt.date
-                    qfq = cast(pd.DataFrame, engine.calculate_qfq(symbol, raw))
+                    hfq = cast(pd.DataFrame, engine.calculate_hfq(symbol, raw))
                     window = cast(
                         pd.DataFrame,
-                        qfq[(qfq["date"] >= start) & (qfq["date"] <= end)].copy(),
+                        hfq[(hfq["date"] >= start) & (hfq["date"] <= end)].copy(),
                     )
                     if window.empty:
                         continue
@@ -1066,15 +1113,15 @@ class DefaultBackend:
 
         industry = self._industry_panel(symbols, start, end)
         circ_mv = self._circ_mv_panel(long)
-        close = pivot("qfq_close")
+        close = pivot("hfq_close")
         is_st = pivot("isST") if "isST" in long.columns else pd.DataFrame()
         if not is_st.empty:
             is_st = is_st.fillna(0).astype(bool)
         data = FactorData(
-            qfq_close=close,
-            qfq_open=pivot("qfq_open"),
-            qfq_high=pivot("qfq_high"),
-            qfq_low=pivot("qfq_low"),
+            hfq_close=close,
+            hfq_open=pivot("hfq_open"),
+            hfq_high=pivot("hfq_high"),
+            hfq_low=pivot("hfq_low"),
             raw_close=pivot("close"),
             raw_open=pivot("open"),
             raw_high=pivot("high"),
@@ -1433,9 +1480,24 @@ class DefaultBackend:
         )
         if merged.empty:
             return pd.DataFrame()
+        future = merged["effective_date"] > merged["date"]
+        if bool(future.fillna(False).any()):
+            raise ValueError("行业映射出现未来生效日期，拒绝使用前视数据")
         panel = merged.pivot(index="date", columns="symbol", values="industry")
         panel.index = pd.Index([ts.date() for ts in panel.index])
         return cast(pd.DataFrame, panel)
+
+    def _industry_version(self, end: date) -> str | None:
+        """区间内用到的行业映射版本（最近生效日），用于回测快照留痕。"""
+        if self.conn is None or not hasattr(self.conn, "cursor"):
+            return None
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT max(effective_date) FROM sw_industry_map WHERE effective_date <= %s",
+                (end,),
+            )
+            row = cur.fetchone()
+        return row[0].isoformat() if row and row[0] is not None else None
 
     @staticmethod
     def _circ_mv_panel(long: pd.DataFrame) -> pd.DataFrame:
@@ -1529,17 +1591,24 @@ def _factor_data_hash(data: FactorData) -> str:
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
-def to_qfq_bars(long: pd.DataFrame) -> pd.DataFrame:
-    """把长表行情转为复权 OHLC 口径（open/close 等列使用 qfq_*）。"""
+def to_hfq_bars(long: pd.DataFrame) -> pd.DataFrame:
+    """把长表行情转为后复权 OHLC 口径（open/close 等列使用 hfq_*）。
+
+    后复权以样本首日为锚点，不随加载窗口末端漂移；qfq 禁入回测输入。
+    """
     if long.empty:
         return long
-    required = {"qfq_open", "qfq_high", "qfq_low", "qfq_close"}
+    required = {"hfq_open", "hfq_high", "hfq_low", "hfq_close"}
     missing = required - set(long.columns)
     if missing:
-        raise ValueError(f"行情缺少复权列 {sorted(missing)}")
+        raise ValueError(f"行情缺少后复权列 {sorted(missing)}")
     bars = long.copy()
+    if "raw_open" not in bars.columns:
+        for column in ("open", "high", "low", "close"):
+            if column in bars.columns:
+                bars[f"raw_{column}"] = bars[column]
     for column in ("open", "high", "low", "close"):
-        bars[column] = bars[f"qfq_{column}"]
+        bars[column] = bars[f"hfq_{column}"]
     return bars
 
 
@@ -1561,4 +1630,4 @@ def _pivot_rows(
     )
 
 
-__all__ = ["DefaultBackend", "to_qfq_bars"]
+__all__ = ["DefaultBackend", "to_hfq_bars"]

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -111,6 +112,50 @@ def fetch_minute_bars(symbol: str, period: str = "1") -> pd.DataFrame:
         adjust="",  # 存不复权：复权口径由 AdjustmentEngine 在读取侧统一处理
     )
     return parse_sina_minutes(raw, symbol)
+
+
+# 历史分钟线只能按日从 baostock 取 5 分钟粒度（新浪源只给滚动窗口，1 分钟不可回补）。
+# 适配器保持登录态复用，单条查询 0.3s 限流；结果按 (symbol, day) 做有界缓存，
+# 避免悬停历史日期时反复请求。5 分钟结果不入 MinuteStore——库里不记录周期，
+# 与 1 分钟混写会让聚合（10/15/30/60）算重。
+_HISTORY_LOCK = threading.Lock()
+_HISTORY_ADAPTER: Any | None = None
+_HISTORY_CACHE: OrderedDict[tuple[str, date], pd.DataFrame] = OrderedDict()
+_HISTORY_CACHE_LIMIT = 512
+_HISTORY_EXCHANGES = frozenset({"SH", "SZ"})
+
+
+def fetch_history_minutes(symbol: str, day: date, *, frequency: str = "5") -> pd.DataFrame:
+    """按日补历史分钟线（baostock 5m）；非沪深标的返回空表。"""
+    if frequency != "5":
+        raise ValueError(f"历史分钟线仅支持 5 分钟周期，收到 {frequency!r}")
+    code, _, exchange = symbol.upper().partition(".")
+    if not code or exchange not in _HISTORY_EXCHANGES:
+        return empty_minute_frame()
+    symbol = f"{code}.{exchange}"
+    key = (symbol, day)
+    global _HISTORY_ADAPTER
+    with _HISTORY_LOCK:
+        cached = _HISTORY_CACHE.get(key)
+        if cached is not None:
+            _HISTORY_CACHE.move_to_end(key)
+            return cached.copy()
+        adapter = _HISTORY_ADAPTER
+        if adapter is None:
+            from quant.data.ingestion.baostock_adapter import BaostockAdapter
+
+            adapter = BaostockAdapter(min_interval=0.3)
+            _HISTORY_ADAPTER = adapter
+        try:
+            frame = adapter.fetch_minutes(symbol, day, day, frequency="5")
+        except Exception:
+            # 登录态/会话可能已坏：丢给下次调用重建，别让坏连接拖死后续查询
+            _HISTORY_ADAPTER = None
+            raise
+        _HISTORY_CACHE[key] = frame
+        while len(_HISTORY_CACHE) > _HISTORY_CACHE_LIMIT:
+            _HISTORY_CACHE.popitem(last=False)
+        return frame.copy()
 
 
 @dataclass

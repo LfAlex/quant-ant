@@ -23,7 +23,6 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from itertools import combinations
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -32,6 +31,17 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.backtest.anchor import AnchorResult
+from quant.backtest.multiple_testing import (
+    cpcv,
+    permutation_test,
+    sample_sharpe,
+)
+from quant.backtest.multiple_testing import (
+    dsr as deflated_sharpe_ratio,
+)
+from quant.backtest.multiple_testing import (
+    pbo as probability_of_backtest_overfitting,
+)
 from quant.backtest.performance import PerformanceCalculator
 from quant.backtest.rqalpha_parity import ParityReport
 from quant.backtest.store import record_backtest_run
@@ -60,7 +70,6 @@ VALIDATION_KEYS = (
     "capacity",
     "stress",
 )
-_CSCV_ANNUALIZATION = 252.0
 _STATUSES = ("pass", "warn", "fail")
 
 
@@ -182,7 +191,7 @@ class ValidationSettings:
     oos_start: date | None = None
     initial_cash: float = 1_000_000.0
     lot_size: int = 100
-    fee: float = 0.0003
+    fee: float = 1.0
     stamp: float = 0.0005
     slippage: float = 0.001
     participation_cap: float = 0.1
@@ -498,46 +507,12 @@ def _sharpe(returns: pd.Series, risk_free_rate: float = 0.03) -> float:
     return PerformanceCalculator(risk_free_rate=risk_free_rate).calculate_sharpe_ratio(returns)
 
 
-def _sharpe_matrix(returns: pd.DataFrame) -> np.ndarray:
-    mean = cast(pd.Series, returns.mean(axis=0)).to_numpy(dtype=float)
-    std = cast(pd.Series, returns.std(axis=0, ddof=1)).to_numpy(dtype=float)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        values = np.where(std > 0, mean / std * math.sqrt(_CSCV_ANNUALIZATION), 0.0)
-    return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
-
-
 def _pbo_cscv(returns: pd.DataFrame, n_blocks: int) -> tuple[float, int] | None:
-    """简化 CSCV：IS 最优策略在 OOS 落到中位数以下的组合占比。"""
-    usable = returns.dropna(how="all").fillna(0.0)
-    n_rows = len(usable)
-    if usable.shape[1] < 2 or n_rows < n_blocks * 2:
+    """兼容旧调用：委托公共 PBO 实现。"""
+    result = probability_of_backtest_overfitting(returns, n_blocks=n_blocks)
+    if result.status != "ok" or result.value is None:
         return None
-    blocks = min(n_blocks, n_rows // 2)
-    blocks -= blocks % 2
-    if blocks < 2:
-        return None
-    usable = usable.iloc[: (n_rows // blocks) * blocks]
-    chunks = np.array_split(np.arange(len(usable)), blocks)
-    splits = list(combinations(range(blocks), blocks // 2))
-    if not splits:
-        return None
-    overfit = 0
-    for chosen in splits:
-        is_index = np.concatenate([chunks[i] for i in chosen])
-        oos_index = np.concatenate([chunks[i] for i in range(blocks) if i not in chosen])
-        is_scores = _sharpe_matrix(usable.iloc[is_index])
-        oos_scores = _sharpe_matrix(usable.iloc[oos_index])
-        best = int(np.argmax(is_scores))
-        neighbors = len(oos_scores) - 1
-        if neighbors <= 0:
-            continue
-        percentile = (
-            float((oos_scores < oos_scores[best]).sum())
-            + 0.5 * float((oos_scores == oos_scores[best]).sum())
-        ) / neighbors
-        if percentile <= 0.5:
-            overfit += 1
-    return overfit / len(splits), len(splits)
+    return result.value, int(result.details["combinations"])
 
 
 # ---- 九条 ----
@@ -929,72 +904,65 @@ def _monthly_signal_dates(
     return sorted(_as_date(value) for value in grouped.to_list())
 
 
-def _random_label_returns(
+def _label_permutation_returns(
     config: StrategyConfig,
     data: ValidationData,
     settings: ValidationSettings,
+    base: StrategyBacktestResult,
 ) -> list[pd.Series]:
-    """随机标签对照：每期随机等权抽取与策略相同数量的股票。"""
+    """标签置换对照：保持持仓、成本与股票池，只打乱逐日前瞻收益标签。"""
     if settings.random_labels <= 0:
         return []
     close = _close_pivot(data.bars, settings.start, settings.end)
     if close.empty:
         return []
     returns = close.pct_change(fill_method=None)
-    return_matrix = returns.to_numpy(dtype=float)
-    symbols = list(close.columns)
-    column_index = {symbol: i for i, symbol in enumerate(symbols)}
-    trading_days = close.index
-
     strategy = _build_strategy(config, data)
     signal_days = _monthly_signal_dates(strategy, settings)
+    trading_days = close.index
     positions = {ts: i for i, ts in enumerate(trading_days)}
-    fill_map: dict[pd.Timestamp, pd.Timestamp] = {}
-    for signal_day in signal_days:
-        signal_ts = cast(pd.Timestamp, pd.Timestamp(signal_day))
-        if signal_ts not in positions or signal_ts not in close.index:
-            continue
-        if settings.deal == "current_bar":
-            fill_ts = signal_ts
-        else:
-            idx = positions[signal_ts] + 1
-            if idx >= len(trading_days):
-                continue
-            fill_ts = cast(pd.Timestamp, trading_days[idx])
-        fill_map[fill_ts] = signal_ts
 
+    weights = pd.DataFrame(0.0, index=trading_days, columns=close.columns)
     previous: dict[str, float] = {}
-    counts: list[int] = []
     for signal_day in signal_days:
         try:
             signals = strategy.generate_signals(signal_day, previous_weights=previous)
         except ValueError:
             continue
         previous = {signal.symbol: signal.weight for signal in signals}
-        if signals:
-            counts.append(len(signals))
-    selected = int(np.median(counts)) if counts else min(config.selection.top_n, len(symbols))
-    selected = max(1, min(selected, len(symbols)))
-    weight = min(1.0 / selected, config.selection.max_weight)
+        signal_ts = cast(pd.Timestamp, pd.Timestamp(signal_day))
+        if signal_ts not in positions:
+            continue
+        if settings.deal == "current_bar":
+            fill_ts = signal_ts
+        else:
+            next_index = positions[signal_ts] + 1
+            if next_index >= len(trading_days):
+                continue
+            fill_ts = cast(pd.Timestamp, trading_days[next_index])
+        weights.loc[fill_ts] = 0.0
+        for signal in signals:
+            if signal.symbol in weights.columns:
+                weights.at[fill_ts, signal.symbol] = signal.weight
+    weights = weights.ffill().fillna(0.0)
 
-    results: list[pd.Series] = []
-    for seed in range(settings.random_labels):
-        rng = np.random.default_rng(settings.seed + seed)
-        basket: list[int] = []
-        values = np.zeros(len(trading_days), dtype=float)
-        for i, ts in enumerate(trading_days):
-            if ts in fill_map:
-                eligible = [
-                    column_index[symbol] for symbol in symbols if pd.notna(close.at[ts, symbol])
-                ]
-                if eligible:
-                    pick = min(selected, len(eligible))
-                    basket = list(rng.choice(eligible, size=pick, replace=False))
-            if basket:
-                row = return_matrix[i, basket]
-                values[i] = float(np.nansum(row)) * weight
-        results.append(pd.Series(values, index=trading_days, name=f"random_{seed}"))
-    return results
+    result = permutation_test(
+        base.daily_returns,
+        weights,
+        returns,
+        n_permutations=settings.random_labels,
+        seed=settings.seed,
+        mode="labels",
+        risk_free_rate=settings.risk_free_rate,
+    )
+    null_returns = result.details.get("null_returns")
+    if null_returns is None:
+        return []
+    index = pd.Series(base.daily_returns, dtype=float).dropna().index
+    return [
+        pd.Series(null_returns[:, column], index=index, name=f"label_{column}")
+        for column in range(null_returns.shape[1])
+    ]
 
 
 def _check_multiple_testing(
@@ -1004,60 +972,106 @@ def _check_multiple_testing(
     base: StrategyBacktestResult,
     plateau_runs: list[_PlateauRun],
 ) -> ValidationCheck:
-    random_returns = _random_label_returns(config, data, settings)
-    random_sharpes = [_sharpe(series, settings.risk_free_rate) for series in random_returns]
+    permutation_returns = _label_permutation_returns(config, data, settings, base)
+    permutation_sharpes = [
+        _sharpe(series, settings.risk_free_rate) for series in permutation_returns
+    ]
     actual_sharpe = float(base.metrics.sharpe_ratio)
-    if random_sharpes:
-        p_value = (1 + sum(value >= actual_sharpe for value in random_sharpes)) / (
-            len(random_sharpes) + 1
+    if permutation_sharpes:
+        p_value = (1 + sum(value >= actual_sharpe for value in permutation_sharpes)) / (
+            len(permutation_sharpes) + 1
         )
-        random_mean = float(np.mean(random_sharpes))
-        random_p95 = float(np.percentile(random_sharpes, 95))
+        random_mean = float(np.mean(permutation_sharpes))
+        random_p95 = float(np.percentile(permutation_sharpes, 95))
     else:
         p_value = None
         random_mean = None
         random_p95 = None
 
-    n_trials = 1 + max(0, len(plateau_runs) - 1) + len(random_returns)
-    calculator = PerformanceCalculator(risk_free_rate=settings.risk_free_rate)
-    dsr = calculator.calculate_dsr(actual_sharpe, n_trials)
-
     candidate_columns: dict[str, pd.Series] = {"base": base.daily_returns}
     for index, run in enumerate(plateau_runs[1:], start=1):
         candidate_columns[f"plateau_{index}"] = run.result.daily_returns
-    for index, series in enumerate(random_returns[:50]):
-        candidate_columns[f"random_{index}"] = series
+    for index, series in enumerate(permutation_returns):
+        candidate_columns[f"permutation_{index}"] = series
     matrix = pd.concat(candidate_columns, axis=1)
-    pbo_result = _pbo_cscv(matrix, settings.cscv_blocks)
-    pbo, combinations_count = pbo_result if pbo_result is not None else (None, 0)
+    trial_sharpes: list[float] = []
+    for series in candidate_columns.values():
+        value = sample_sharpe(series, risk_free_rate=settings.risk_free_rate)
+        if value is not None:
+            trial_sharpes.append(value)
+    candidate_trials = len(trial_sharpes)
 
-    dsr_pass = dsr >= 0.95
+    cpcv_result = cpcv(base.daily_returns, n_blocks=6, max_paths=20, seed=settings.seed)
+    if cpcv_result.status == "ok":
+        cpcv_trials = list(cpcv_result.details["path_sharpes_daily"])
+        path_returns = pd.DataFrame(
+            {
+                f"cpcv_{index}": pd.Series(path)
+                for index, path in enumerate(cpcv_result.details["path_returns"])
+            }
+        )
+        dsr_result = deflated_sharpe_ratio(
+            base.daily_returns,
+            cpcv_trials,
+            trial_returns=path_returns,
+            risk_free_rate=settings.risk_free_rate,
+        )
+    else:
+        dsr_result = deflated_sharpe_ratio(
+            base.daily_returns,
+            trial_sharpes,
+            trial_returns=matrix,
+            risk_free_rate=settings.risk_free_rate,
+        )
+    dsr = dsr_result.value
+    n_eff = dsr_result.details.get("n_eff")
+    dsr_n_eff = dsr_result.details.get("dsr_n_eff")
+    dsr_n_trials = dsr_result.details.get("n_trials")
+
+    pbo_result = probability_of_backtest_overfitting(matrix, n_blocks=settings.cscv_blocks)
+    pbo = pbo_result.value
+    combinations_count = int(pbo_result.details.get("combinations") or 0)
+
+    dsr_pass = dsr is not None and dsr >= 0.95
     label_pass = p_value is not None and p_value <= 0.05
     status = "pass" if dsr_pass and label_pass else "warn"
+    dsr_text = f"DSR {dsr:.3f}" if dsr is not None else "DSR 不可判定"
     return ValidationCheck(
         key="multiple_testing",
-        title="多重检验（DSR + 随机标签 + CSCV）",
+        title="多重检验（DSR + 标签置换 + CSCV）",
         status=status,
         summary=(
-            f"DSR {dsr:.3f}，随机标签 p={p_value:.3f}"
+            f"{dsr_text}，标签置换 p={p_value:.3f}"
             if p_value is not None
-            else f"DSR {dsr:.3f}，未执行随机标签"
+            else f"{dsr_text}，未执行标签置换"
         )
         + (f"，CSCV PBO {pbo:.3f}" if pbo is not None else ""),
         metrics={
             "actual_sharpe": actual_sharpe,
-            "n_trials": n_trials,
-            "n_random_labels": len(random_returns),
+            "n_trials": candidate_trials,
+            "candidate_trials": candidate_trials,
+            "dsr_n_trials": dsr_n_trials,
+            "n_eff": n_eff,
+            "n_random_labels": len(permutation_returns),
             "dsr": dsr,
+            "dsr_n_eff": dsr_n_eff,
             "p_value": p_value,
             "random_mean_sharpe": random_mean,
             "random_p95_sharpe": random_p95,
+            "cpcv_paths": cpcv_result.details.get("n_paths", 0),
+            "cpcv_median_sharpe": cpcv_result.details.get("median"),
+            "cpcv_p05_sharpe": cpcv_result.details.get("p05"),
+            "cpcv_p95_sharpe": cpcv_result.details.get("p95"),
+            "cpcv_positive_ratio": cpcv_result.details.get("positive_ratio"),
+            "cpcv_sampled_paths": cpcv_result.details.get("sampled_paths"),
             "cscv_pbo": pbo,
             "cscv_combinations": combinations_count,
         },
         details={
-            "method": "DSR + random labels permuted by rebalance period; simplified CSCV",
-            "status_rule": "DSR≥0.95 且随机标签 p≤0.05 为 pass，否则 warn",
+            "method": (
+                "CPCV 路径分布 + PSR/DSR（N_trial 与 N_eff 双口径）+ 逐日前瞻标签置换 + CSCV"
+            ),
+            "status_rule": "DSR≥0.95（CPCV 分布口径）且标签置换 p≤0.05 为 pass，否则 warn",
         },
     )
 

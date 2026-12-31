@@ -68,7 +68,7 @@ class ReplayService:
             raise ValueError(f"Factor {factor_name} not registered")
 
         # 重算因子
-        factor_data = FactorData(qfq_close=input_data)
+        factor_data = FactorData(hfq_close=input_data)
         output = self.engine.compute(factor_name, factor_data)
 
         # 验证输出哈希

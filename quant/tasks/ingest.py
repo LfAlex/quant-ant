@@ -12,6 +12,7 @@ from psycopg.connection import Connection
 
 from quant.core.params import bounded_int
 from quant.data.calendar import open_days
+from quant.data.fingerprint import record_daily_fingerprints
 from quant.data.index_members import (
     INDEX_REFRESH_CODES,
     append_index_daily,
@@ -237,10 +238,24 @@ def execute_daily_ingest(
             if normalized["all_market"]
             else {"skipped": True}
         )
+        fingerprint_detail = (
+            _record_fingerprints(
+                task_service=task_service,
+                task_id=task_id,
+                connect_fn=connect_fn,
+                data_dir=data_dir,
+                start=start,
+                end=end,
+            )
+            if normalized["all_market"]
+            else {"skipped": True}
+        )
         payload = {
             **_summary_payload(summary, skipped),
             "window": {"start": start.isoformat(), "end": end.isoformat()},
             "index_daily": index_detail,
+            "fingerprint": fingerprint_detail,
+            "data_revised": fingerprint_detail.get("revisions", []),
         }
         task_service.log(
             task_id,
@@ -286,6 +301,42 @@ def _refresh_index_daily(
             continue
         detail["codes"][code] = {"rows": rows}
         task_service.log(task_id, "info", f"指数 {code} 日线已刷新（累计 {rows} 行）")
+    return detail
+
+
+def _record_fingerprints(
+    *,
+    task_service: TaskService,
+    task_id: int,
+    connect_fn: Callable[[], Connection],
+    data_dir: Path,
+    start: date,
+    end: date,
+) -> dict[str, Any]:
+    """写盘后记录各数据域指纹；失败只降级并告警，不改变日终同步结论。"""
+    task_service.log(task_id, "info", f"开始计算数据指纹（{start} ~ {end}）")
+    try:
+        conn = connect_fn()
+        try:
+            detail = record_daily_fingerprints(conn, data_dir, start, end)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 - 指纹失败不能阻断日终主任务
+        message = f"{type(exc).__name__}: {exc}"
+        task_service.log(task_id, "warning", f"数据指纹计算失败，已降级：{message}")
+        return {"status": "degraded", "error": message}
+    revisions = detail.get("revisions") or []
+    if revisions:
+        task_service.log(
+            task_id,
+            "warning",
+            f"数据指纹发现 {len(revisions)} 处修订，日报标记 data_revised",
+        )
+    task_service.log(
+        task_id,
+        "info",
+        f"数据指纹完成：{detail.get('written', 0)} 条，修订 {len(revisions)} 处",
+    )
     return detail
 
 

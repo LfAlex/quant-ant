@@ -169,7 +169,7 @@ def zscore_rows(frame: pd.DataFrame) -> pd.DataFrame:
 
 def limit_up_flags(data) -> pd.DataFrame:
     """各交易日各股是否涨停（1/0），用于板块涨停家数。"""
-    close = data.qfq_close
+    close = data.hfq_close
     pool = data.limit_pool
     if close is None or close.empty or pool is None or pool.empty:
         return pd.DataFrame()

@@ -92,7 +92,7 @@ def _segment_divergence(
         "定义：最近两个负DIF下跌段出现价格新低、DIF抬高且绿柱面积缩小。"
         "计算：以DIF零轴穿越划分下跌段，分别累计max(-HIST,0)面积；"
         "当前段价格低点更低、DIF低点更高、面积<前段0.7倍时，在零轴收复日输出1，否则0。"
-        "数据：FactorData.qfq_close/qfq_low前复权日线面板，MACD使用12/26/9且SMA初值。"
+        "数据：FactorData.hfq_close/hfq_low后复权日线面板，MACD使用12/26/9且SMA初值。"
         "判断意义：1代表下跌动能衰竭的底背离确认日，用于反转类战法，不把极值日当信号日。"
         "口径：与缠论背驰不同，不做K线包含合并，仅按MACD零轴划分走势段。"
     ),
@@ -103,7 +103,7 @@ def _segment_divergence(
 )
 def macd_bottom_divergence(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     area_ratio = float(params.get("area_ratio", 0.7))
-    close, low = data.qfq_close, data.qfq_low
+    close, low = data.hfq_close, data.hfq_low
     if close.empty or low.empty:
         return pd.DataFrame()
     dif, hist = macd_panels(close)
@@ -118,7 +118,7 @@ def macd_bottom_divergence(data: FactorData, params: dict[str, Any]) -> pd.DataF
         "定义：最近两个正DIF上涨段出现价格新高、DIF走低且红柱面积缩小。"
         "计算：以DIF零轴穿越划分上涨段，分别累计max(HIST,0)面积；"
         "当前段价格高点更高、DIF高点更低、面积<前段0.8倍时，在零轴失守日输出1，否则0。"
-        "数据：FactorData.qfq_close/qfq_high前复权日线面板，MACD使用12/26/9且SMA初值。"
+        "数据：FactorData.hfq_close/hfq_high后复权日线面板，MACD使用12/26/9且SMA初值。"
         "判断意义：1代表上涨动能衰竭的顶背离确认日，用于减仓或离场，不把极值日当信号日。"
         "口径：与缠论背驰不同，不做K线包含合并，仅按MACD零轴划分走势段。"
     ),
@@ -129,7 +129,7 @@ def macd_bottom_divergence(data: FactorData, params: dict[str, Any]) -> pd.DataF
 )
 def macd_top_divergence(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     area_ratio = float(params.get("area_ratio", 0.8))
-    close, high = data.qfq_close, data.qfq_high
+    close, high = data.hfq_close, data.hfq_high
     if close.empty or high.empty:
         return pd.DataFrame()
     dif, hist = macd_panels(close)
@@ -144,7 +144,7 @@ def macd_top_divergence(data: FactorData, params: dict[str, Any]) -> pd.DataFram
         "定义：收盘创60日新低，且近5日均量较此前60日最高5日均量缩小超过40%。"
         "计算：C_t≤min(C_{t-60..t})、MA5(V_t)<0.6×max(MA5(V)_{t-60..t-1}) 时输出1，否则0；"
         "窗口不足输出NaN。"
-        "数据：FactorData.qfq_close与volume日线面板。"
+        "数据：FactorData.hfq_close与volume日线面板。"
         "判断意义：1代表价格创新低但抛压明显衰减，是底部量价背离的候选信号。"
     ),
     category="tech",
@@ -157,7 +157,7 @@ def price_low_volume_shrink(data: FactorData, params: dict[str, Any]) -> pd.Data
     volume_window = int(params.get("volume_window", 5))
     shrink = float(params.get("shrink", 0.4))
     min_history = int(params.get("min_history", 20))
-    close, volume = data.qfq_close, data.volume
+    close, volume = data.hfq_close, data.volume
     if close.empty or volume.empty:
         return pd.DataFrame()
     low_floor = close.rolling(window, min_periods=window).min()

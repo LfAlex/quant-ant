@@ -36,7 +36,7 @@ from quant.data.index_members import (
     load_members,
 )
 from quant.factor.storage import load_factor_values
-from quant.pipeline.backend import DefaultBackend, to_qfq_bars
+from quant.pipeline.backend import DefaultBackend, to_hfq_bars
 from quant.strategy.config import StrategyConfig
 from quant.strategy.factory import factory_configs
 from quant.strategy.store import list_strategies
@@ -257,7 +257,7 @@ def run_m2_cli(
     long = backend._load_long_prices(symbols, start, end)  # noqa: SLF001
     if long.empty:
         raise RuntimeError(f"{start}~{end} 无行情数据，就绪检查与实际读取不一致")
-    bars = to_qfq_bars(long)
+    bars = to_hfq_bars(long)
     meta = backend._build_meta(symbols, start, end, long=long)  # noqa: SLF001
     benchmark_frame = load_index_daily(root, resolved[0].backtest.benchmark)
     assert benchmark_frame is not None

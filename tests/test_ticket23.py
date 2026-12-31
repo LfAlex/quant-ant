@@ -700,8 +700,8 @@ def _multi_year_frame() -> pd.DataFrame:
     )
 
 
-def test_year_pruning_keeps_window_qfq_identical(tmp_path, monkeypatch):
-    """按年分区裁剪读取不得改变窗口复权值（全市场重算此前逐票读 20 个分区而卡死）。"""
+def test_year_pruning_keeps_window_returns_identical(tmp_path, monkeypatch):
+    """按年分区裁剪读取不得改变窗口收益（hfq 绝对价随锚点缩放，收益不变）。"""
     from decimal import Decimal
 
     from quant.data.adjust import CorporateEvent
@@ -739,9 +739,13 @@ def test_year_pruning_keeps_window_qfq_identical(tmp_path, monkeypatch):
 
     monkeypatch.setattr(DefaultBackend, "_window_paths", lambda self, paths, start: list(paths))
     full = backend._load_long_prices([symbol], start, end)
-    pd.testing.assert_frame_equal(pruned, full)
 
-    # 锚定 2024-06-03：1/3 收 9.2 扣 1 元 → 8.2；1/2 收 9.0 再叠加 1/3 的除权（×8/9）
     assert pruned["date"].tolist() == [start, end]
-    assert pruned["qfq_close"].tolist()[1] == pytest.approx(8.2)
-    assert pruned["qfq_close"].tolist()[0] == pytest.approx(8.0 * 8.2 / 9.2)
+    pd.testing.assert_series_equal(
+        pruned["hfq_close"].pct_change(fill_method=None),
+        full["hfq_close"].pct_change(fill_method=None),
+        check_names=False,
+    )
+    # 裁剪窗口的 hfq 锚在窗口首日：1/2 收 9.0，1/3 收 9.2 且当日除权 1 元
+    assert pruned["hfq_close"].tolist()[0] == pytest.approx(9.0)
+    assert pruned["hfq_close"].tolist()[1] == pytest.approx(9.2 / (8.0 / 9.0))

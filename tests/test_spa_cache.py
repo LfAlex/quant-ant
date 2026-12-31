@@ -48,3 +48,11 @@ def test_missing_asset_does_not_fall_back_to_index(client: TestClient) -> None:
     """带扩展名的路径不是前端路由，缺文件就该 404，不能返回 index.html。"""
     response = client.get("/assets/missing-xyz.js")
     assert response.status_code == 404
+
+
+def test_dotted_stock_deep_link_falls_back_to_index(client: TestClient) -> None:
+    """个股路由带交易所后缀（/stocks/000001.SZ），刷新页面不能 404。"""
+    response = client.get("/stocks/000001.SZ")
+    assert response.status_code == 200
+    assert "spa-entry" in response.text
+    assert "no-cache" in response.headers["cache-control"]

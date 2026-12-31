@@ -447,8 +447,11 @@ class TaskDefinitionService:
         error: str | None = None
         params = dict(definition["params"] or {})
         periodic = schedule_type in PERIODIC_SCHEDULES
-        if target_override is not None and definition["kind"] == "strategy_backtest":
-            raise ValueError("策略回测使用固定区间，不支持指定目标交易日")
+        if target_override is not None and definition["kind"] in (
+            "strategy_backtest",
+            "ai_research_trial",
+        ):
+            raise ValueError("回测/研究试验使用固定区间，不支持指定目标交易日")
         if periodic or target_override is not None:
             anchor = _local_date(planned)
             try:
@@ -651,8 +654,11 @@ def _validate_schedule(
 ) -> dict[str, Any]:
     if schedule_type not in SCHEDULE_TYPES:
         raise ValueError(f"未知执行方式 {schedule_type!r}")
-    if kind == "strategy_backtest" and schedule_type not in ("now", "once"):
-        raise ValueError("策略回测使用固定区间，仅支持立即或一次性定时执行")
+    if kind in ("strategy_backtest", "ai_research_trial") and schedule_type not in (
+        "now",
+        "once",
+    ):
+        raise ValueError("回测/研究试验使用固定区间，仅支持立即或一次性定时执行")
     if not -30 <= int(date_offset) <= 30:
         raise ValueError("日期偏移须在 -30 到 30 之间")
     if date_rule not in DATE_RULES:
@@ -720,12 +726,35 @@ def _normalized_params(kind: str, params: Mapping[str, Any]) -> dict[str, Any]:
             params.get("fund_flow_backfill_days", 0)
         )
         return normalized
+    if kind == "ai_research_trial":
+        try:
+            campaign_id = int(params["campaign_id"])
+            generation_id = int(params["generation_id"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("研究试验必须提供 campaign_id 与 generation_id") from exc
+        raw_ids = params.get("trial_ids")
+        if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
+            raise ValueError("研究试验必须提供非空 trial_ids")
+        try:
+            trial_ids = sorted({int(value) for value in raw_ids})
+        except (TypeError, ValueError) as exc:
+            raise ValueError("trial_ids 必须是整数列表") from exc
+        if campaign_id <= 0 or generation_id <= 0 or any(value <= 0 for value in trial_ids):
+            raise ValueError("campaign_id/generation_id/trial_ids 必须为正整数")
+        return {
+            "campaign_id": campaign_id,
+            "generation_id": generation_id,
+            "trial_ids": trial_ids,
+            "rebalance": str(params.get("rebalance") or "monthly"),
+        }
     return dict(params)
 
 
 def _progress_total(kind: str, params: Mapping[str, Any]) -> int | None:
     if kind == "strategy_backtest":
         return 1
+    if kind == "ai_research_trial":
+        return len(params.get("trial_ids") or []) or None
     if kind == "daily_ingest" and not params.get("all_market"):
         return len(params.get("symbols") or [])
     return None

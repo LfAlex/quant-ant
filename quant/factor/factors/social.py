@@ -35,7 +35,7 @@ def _panel(data: FactorData, key: str) -> pd.DataFrame:
 
 def _price_index(data: FactorData) -> pd.DatetimeIndex | None:
     """面板可多带 15 日预热；输出裁到价格面板日期，避免把预热行写进因子。"""
-    frame = data.qfq_close
+    frame = data.hfq_close
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         return None
     return pd.DatetimeIndex(pd.to_datetime(frame.index)).normalize()

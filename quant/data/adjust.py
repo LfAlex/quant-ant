@@ -22,6 +22,26 @@ from decimal import Decimal
 import pandas as pd
 
 
+class AdjustModeForbidden(ValueError):
+    """回测/研究链路请求前复权：qfq 以窗口末根为锚点，结果随窗口漂移。"""
+
+    code = "ADJUST_MODE_FORBIDDEN"
+
+
+ADJUST_MODES = ("raw", "hfq", "qfq")
+
+
+def ensure_adjust_mode(mode: str, *, allow_qfq: bool = False) -> str:
+    """校验复权模式；qfq 仅展示层显式放行，回测与研究默认拒绝。"""
+    if mode not in ADJUST_MODES:
+        raise ValueError(f"adjust 参数必须为 raw/hfq/qfq，收到: {mode}")
+    if mode == "qfq" and not allow_qfq:
+        raise AdjustModeForbidden(
+            "ADJUST_MODE_FORBIDDEN: 回测与因子研究禁用前复权(qfq)，请使用 hfq 或 raw"
+        )
+    return mode
+
+
 @dataclass
 class CorporateEvent:
     """除权除息事件。"""
@@ -73,11 +93,21 @@ def calculate_adjustment_factor(
 class AdjustmentEngine:
     """复权引擎：给定原始价+事件表，计算 qfq/hfq 全序列。"""
 
-    def __init__(self, events: list[CorporateEvent]) -> None:
+    def __init__(self, events: list[CorporateEvent], *, allow_qfq: bool = False) -> None:
         self.events = sorted(events, key=lambda e: (e.symbol, e.ex_date))
+        self.allow_qfq = allow_qfq
         self._events_by_symbol: dict[str, list[CorporateEvent]] = {}
         for event in self.events:
             self._events_by_symbol.setdefault(event.symbol, []).append(event)
+
+    def adjust(self, symbol: str, raw_prices: pd.DataFrame, mode: str) -> pd.DataFrame:
+        """按模式返回复权序列；qfq 需构造时显式 allow_qfq。"""
+        ensure_adjust_mode(mode, allow_qfq=self.allow_qfq)
+        if mode == "raw":
+            return raw_prices.copy()
+        if mode == "qfq":
+            return self.calculate_qfq(symbol, raw_prices)
+        return self.calculate_hfq(symbol, raw_prices)
 
     def _factor_by_date(
         self, prices: pd.DataFrame, events: list[CorporateEvent]
@@ -109,11 +139,12 @@ class AdjustmentEngine:
         return factors
 
     def calculate_qfq(self, symbol: str, raw_prices: pd.DataFrame) -> pd.DataFrame:
-        """计算前复权价格序列（最新价不变，历史价按其后事件系数下调）。
+        """计算前复权价格序列（仅展示层可用）。
 
         raw_prices: DataFrame with columns [date, open, high, low, close, volume, amount]
         返回：增加 qfq_open, qfq_high, qfq_low, qfq_close 列
         """
+        ensure_adjust_mode("qfq", allow_qfq=self.allow_qfq)
         result = raw_prices.copy()
         for col in ("open", "high", "low", "close"):
             result[f"qfq_{col}"] = result[col]
@@ -194,7 +225,8 @@ class AdjustmentEngine:
             return True
 
         df = adjusted_prices.sort_values("date").reset_index(drop=True)
-        returns = df["qfq_close"].pct_change().dropna()
+        close_col = "hfq_close" if "hfq_close" in df.columns else "qfq_close"
+        returns = df[close_col].pct_change().dropna()
 
         # 检查是否有超过 50% 的单日收益率（异常跳变）
         return not (returns.abs() > 0.5).any()

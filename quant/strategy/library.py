@@ -15,8 +15,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-_DEFAULT_FIELDS = ["qfq_close", "qfq_high", "qfq_low", "volume"]
-_DAILY_DEP = "日线 OHLCV（前复权）"
+_DEFAULT_FIELDS = ["hfq_close", "hfq_high", "hfq_low", "volume"]
+_DAILY_DEP = "日线 OHLCV（后复权）"
 
 
 @dataclass(frozen=True)

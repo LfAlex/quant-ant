@@ -654,6 +654,7 @@ def _apply_weight_changes(
             conn,
             updated,
             data_snapshot_date=as_of,
+            source="system",
             extra_lineage={
                 "auto_lifecycle": {
                     "as_of": as_of.isoformat(),

@@ -21,10 +21,10 @@ from quant.factor.registry import CATEGORY_TECH, FactorSpec, get_factor_by_name,
 def bar_reference(data: FactorData) -> pd.DataFrame | None:
     """判定「当日有没有 bar」用哪个面板：不复权收盘价即原始 bar 行本身。
 
-    raw_close 与 qfq_close 都是同一批日线行 pivot 出来的，存在性口径一致，
+    raw_close 与 hfq_close 都是同一批日线行 pivot 出来的，存在性口径一致，
     前者缺失（只喂了复权价的调用方）时退回后者。
     """
-    for name in ("raw_close", "qfq_close"):
+    for name in ("raw_close", "hfq_close"):
         panel = getattr(data, name, None)
         if isinstance(panel, pd.DataFrame) and not panel.empty:
             return panel
@@ -50,10 +50,10 @@ class FactorData:
     由引擎根据 QueryAdapter 拉取并组装。
     """
 
-    qfq_close: pd.DataFrame = field(default_factory=pd.DataFrame)  # date × symbol
-    qfq_open: pd.DataFrame = field(default_factory=pd.DataFrame)
-    qfq_high: pd.DataFrame = field(default_factory=pd.DataFrame)
-    qfq_low: pd.DataFrame = field(default_factory=pd.DataFrame)
+    hfq_close: pd.DataFrame = field(default_factory=pd.DataFrame)  # date × symbol
+    hfq_open: pd.DataFrame = field(default_factory=pd.DataFrame)
+    hfq_high: pd.DataFrame = field(default_factory=pd.DataFrame)
+    hfq_low: pd.DataFrame = field(default_factory=pd.DataFrame)
     raw_close: pd.DataFrame = field(default_factory=pd.DataFrame)
     raw_open: pd.DataFrame = field(default_factory=pd.DataFrame)
     raw_high: pd.DataFrame = field(default_factory=pd.DataFrame)

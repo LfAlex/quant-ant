@@ -92,7 +92,7 @@ def test_same_day_share_and_transfer_sum_ratios():
             (date(2025, 7, 29), 40.0, 40.0, 40.0, 40.0),
         ]
     )
-    result = AdjustmentEngine(events).calculate_qfq("002594.SZ", raw)
+    result = AdjustmentEngine(events, allow_qfq=True).calculate_qfq("002594.SZ", raw)
     assert result["qfq_close"].iloc[0] == pytest.approx(40.0)
     assert result["qfq_close"].iloc[1] == pytest.approx(40.0)
 
@@ -104,7 +104,7 @@ def test_qfq_calculates_all_columns():
             (date(2024, 10, 8), 100.0, 105.0, 99.0, 103.0),
         ]
     )
-    engine = AdjustmentEngine([])
+    engine = AdjustmentEngine([], allow_qfq=True)
     result = engine.calculate_qfq("000001.SZ", raw)
 
     assert "qfq_close" in result.columns
@@ -121,7 +121,7 @@ def test_qfq_no_events():
             (date(2024, 10, 9), 103.0, 108.0, 102.0, 106.0),
         ]
     )
-    engine = AdjustmentEngine([])
+    engine = AdjustmentEngine([], allow_qfq=True)
     result = engine.calculate_qfq("000001.SZ", raw)
 
     assert len(result) == 2
@@ -145,7 +145,7 @@ def test_qfq_with_cash_div():
             cash_per_share=Decimal("10.0"),
         ),
     ]
-    engine = AdjustmentEngine(events)
+    engine = AdjustmentEngine(events, allow_qfq=True)
     result = engine.calculate_qfq("600519.SH", raw)
 
     # 除权日前：factor=1-10/100=0.9，qfq=100*0.9=90（与除权日连续）
@@ -171,7 +171,7 @@ def test_qfq_latest_equals_raw():
             cash_per_share=Decimal("10.0"),
         ),
     ]
-    result = AdjustmentEngine(events).calculate_qfq("600519.SH", raw)
+    result = AdjustmentEngine(events, allow_qfq=True).calculate_qfq("600519.SH", raw)
     assert result.loc[2, "qfq_close"] == 91.0
     assert abs(result.loc[0, "qfq_close"] - 90.0) < 0.01
 
@@ -192,7 +192,7 @@ def test_hfq_with_cash_div():
             cash_per_share=Decimal("10.0"),
         ),
     ]
-    result = AdjustmentEngine(events).calculate_hfq("600519.SH", raw)
+    result = AdjustmentEngine(events, allow_qfq=True).calculate_hfq("600519.SH", raw)
     assert result.loc[0, "hfq_close"] == 100.0
     assert abs(result.loc[1, "hfq_close"] - 100.0) < 0.01
 
@@ -204,7 +204,7 @@ def test_hfq_basic():
             (date(2024, 10, 8), 100.0, 105.0, 99.0, 103.0),
         ]
     )
-    engine = AdjustmentEngine([])
+    engine = AdjustmentEngine([], allow_qfq=True)
     result = engine.calculate_hfq("000001.SZ", raw)
 
     assert "hfq_close" in result.columns
@@ -219,7 +219,7 @@ def test_validate_continuity_pass():
             (date(2024, 10, 9), 103.0, 108.0, 102.0, 106.0),
         ]
     )
-    engine = AdjustmentEngine([])
+    engine = AdjustmentEngine([], allow_qfq=True)
     qfq = engine.calculate_qfq("000001.SZ", raw)
 
     assert engine.validate_continuity("000001.SZ", qfq)
@@ -233,7 +233,7 @@ def test_validate_continuity_fail():
             (date(2024, 10, 9), 50.0, 55.0, 49.0, 50.0),  # 暴跌 ~51%
         ]
     )
-    engine = AdjustmentEngine([])
+    engine = AdjustmentEngine([], allow_qfq=True)
     qfq = engine.calculate_qfq("000001.SZ", raw)
 
     assert not engine.validate_continuity("000001.SZ", qfq)
@@ -387,7 +387,7 @@ def test_local_qfq_series_reads_parquet_store(tmp_path):
         date(2024, 6, 1),
         date(2024, 6, 3),
         data_dir=tmp_path,
-        engine=AdjustmentEngine([]),
+        engine=AdjustmentEngine([], allow_qfq=True),
     )
     assert list(series.values) == [10.0, 11.0, 9.5]
 
@@ -398,6 +398,6 @@ def test_local_qfq_series_missing_symbol_is_empty(tmp_path):
         date(2024, 6, 1),
         date(2024, 6, 3),
         data_dir=tmp_path,
-        engine=AdjustmentEngine([]),
+        engine=AdjustmentEngine([], allow_qfq=True),
     )
     assert series.empty

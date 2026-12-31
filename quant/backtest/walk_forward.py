@@ -151,6 +151,7 @@ def _run_range(
         impact_coef=base.impact_coef,
         max_impact=base.max_impact,
         risk_free_rate=base.risk_free_rate,
+        dividend_tax_rate=base.dividend_tax_rate,
     )
     return run_strategy_backtest(strategy, bars, benchmark, settings, rebalance=rebalance)
 

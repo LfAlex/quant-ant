@@ -12,6 +12,7 @@ import pytest
 import quant.api.repository as repository_module
 import quant.pipeline.backend as backend_module
 from quant.api.repository import PgRepository, _backtest_row, _normalize_backtest_scope
+from quant.backtest.market_rules import default_rule_book
 from quant.backtest.strategy_runner import StrategyRunSettings
 from quant.pipeline.backend import DefaultBackend
 from quant.strategy.config import BacktestParams
@@ -127,10 +128,10 @@ def test_backtest_inputs_loads_only_requested_bars_and_meta(
             "high": [11.0],
             "low": [8.0],
             "close": [10.0],
-            "qfq_open": [18.0],
-            "qfq_high": [22.0],
-            "qfq_low": [16.0],
-            "qfq_close": [20.0],
+            "hfq_open": [18.0],
+            "hfq_high": [22.0],
+            "hfq_low": [16.0],
+            "hfq_close": [20.0],
         }
     )
     meta = pd.DataFrame(
@@ -202,6 +203,7 @@ def test_submit_backtest_persists_scope_and_passes_it_to_worker(
     repo = PgRepository(tmp_path, connect_fn=lambda: _Conn(cursor))  # type: ignore[arg-type]
     repo.task_service = SimpleNamespace(available=lambda conn: False)  # type: ignore[assignment]
     monkeypatch.setattr(repository_module, "get_strategy", lambda conn, strategy_id: _stored())
+    monkeypatch.setattr(repository_module, "load_rule_book", lambda conn: default_rule_book())
     threads: list[SimpleNamespace] = []
 
     class _Thread:
@@ -261,6 +263,7 @@ def test_execute_backtest_forwards_scope_to_backend(
     repo = PgRepository(tmp_path, connect_fn=lambda: conn)  # type: ignore[arg-type]
     monkeypatch.setattr(repository_module, "DefaultBackend", _Backend)
     monkeypatch.setattr(repository_module, "get_strategy", lambda conn, strategy_id: _stored())
+    monkeypatch.setattr(repository_module, "load_rule_book", lambda conn: default_rule_book())
     monkeypatch.setattr(repository_module.logger, "exception", lambda *args: None)
     monkeypatch.setattr(repo, "_finish_run", lambda *args, **kwargs: None)
 
@@ -289,6 +292,7 @@ def test_execute_backtest_persists_error_summary_on_failure(
     repo = PgRepository(tmp_path, connect_fn=lambda: conn)  # type: ignore[arg-type]
     monkeypatch.setattr(repository_module, "DefaultBackend", _Backend)
     monkeypatch.setattr(repository_module, "get_strategy", lambda conn, strategy_id: _stored())
+    monkeypatch.setattr(repository_module, "load_rule_book", lambda conn: default_rule_book())
     monkeypatch.setattr(repository_module.logger, "exception", lambda *args: None)
     captured: dict[str, Any] = {}
 
@@ -328,3 +332,30 @@ def test_backtest_report_returns_failed_reason(tmp_path: Path) -> None:
 
     assert report["run"]["status"] == "failed"
     assert report["run"]["error"] == "RuntimeError: boom"
+
+
+def test_submit_backtest_rejects_qfq_and_records_hfq(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quant.data.adjust import AdjustModeForbidden
+
+    cursor = _Cursor([(12,), (13,)])
+    repo = PgRepository(tmp_path, connect_fn=lambda: _Conn(cursor))  # type: ignore[arg-type]
+    repo.task_service = SimpleNamespace(available=lambda conn: False)  # type: ignore[assignment]
+    monkeypatch.setattr(repository_module, "get_strategy", lambda conn, strategy_id: _stored())
+    monkeypatch.setattr(repository_module, "load_rule_book", lambda conn: default_rule_book())
+
+    class _Thread:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def start(self) -> None:
+            return None
+
+    monkeypatch.setattr(repository_module.threading, "Thread", _Thread)
+
+    with pytest.raises(AdjustModeForbidden, match="ADJUST_MODE_FORBIDDEN"):
+        repo.submit_backtest(7, {"adjust": "qfq"})
+    repo.submit_backtest(7, {"adjust": "hfq"})
+    recorded = json.loads(cursor.calls[0][1][1])
+    assert recorded["adjust"] == "hfq"

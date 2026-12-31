@@ -93,9 +93,9 @@ def _n_fixture(volume_shrink: float) -> FactorData:
 
     raw = _frame(closes)
     return FactorData(
-        qfq_close=raw,
-        qfq_high=_frame(highs),
-        qfq_low=_frame(lows),
+        hfq_close=raw,
+        hfq_high=_frame(highs),
+        hfq_low=_frame(lows),
         volume=_frame(volumes),
         raw_close=raw,
     )
@@ -141,9 +141,9 @@ def _dow_fixture(
     volumes[25] = breakout_volume
 
     return FactorData(
-        qfq_close=_frame(closes),
-        qfq_high=_frame(highs),
-        qfq_low=_frame(lows),
+        hfq_close=_frame(closes),
+        hfq_high=_frame(highs),
+        hfq_low=_frame(lows),
         volume=_frame(volumes),
     )
 
@@ -179,7 +179,7 @@ def test_s35_rejects_breakout_without_volume_confirmation():
 
 
 def test_s37_chip_concentration_is_all_nan_without_chip_data():
-    data = FactorData(qfq_close=_frame([10.0] * 20))
+    data = FactorData(hfq_close=_frame([10.0] * 20))
 
     result = s37_chip_concentration(data, {})
 

@@ -103,7 +103,7 @@ class _SlippageMatcher(Matcher):
         self.slippage = slippage
         self._rules = dict(rules)
 
-    def get_market_rule(self, symbol: str) -> MarketRule:
+    def get_market_rule(self, symbol: str, trade_date: date | None = None) -> MarketRule:
         code, _, suffix = symbol.partition(".")
         if code.startswith(_GROWTH_PREFIXES):
             return self._rules["SH_GROWTH" if suffix == "SH" else "SZ_GROWTH"]

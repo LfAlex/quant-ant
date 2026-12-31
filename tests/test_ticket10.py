@@ -46,7 +46,7 @@ def test_register_factor_writes_to_pg():
         category="tech",
         func_name="quant.factor.factors.momentum.momentum_20",
         display_name="20日动量",
-        description=("定义：20 日动量。计算：20 日收益。数据：前复权收盘价。判断意义：识别趋势。"),
+        description=("定义：20 日动量。计算：20 日收益。数据：后复权收盘价。判断意义：识别趋势。"),
         params={"window": 20},
         preprocess=["winsorize", "zscore", "neutralize_industry"],
     )
@@ -68,7 +68,7 @@ def test_register_same_spec_returns_existing_id():
         1,
         "tech",
         "20日动量",
-        "定义：20 日动量。计算：20 日收益。数据：前复权收盘价。判断意义：识别趋势。",
+        "定义：20 日动量。计算：20 日收益。数据：后复权收盘价。判断意义：识别趋势。",
         {},
     )
 
@@ -77,7 +77,7 @@ def test_register_same_spec_returns_existing_id():
         category="tech",
         func_name="quant.factor.factors.momentum.momentum_20",
         display_name="20日动量",
-        description=("定义：20 日动量。计算：20 日收益。数据：前复权收盘价。判断意义：识别趋势。"),
+        description=("定义：20 日动量。计算：20 日收益。数据：后复权收盘价。判断意义：识别趋势。"),
         params={"window": 20},
         preprocess=["winsorize", "zscore"],
     )
@@ -99,7 +99,7 @@ def test_version_auto_increment_on_change():
             1,
             "tech",
             "20日动量",
-            "定义：20 日动量。计算：20 日收益。数据：前复权收盘价。判断意义：识别趋势。",
+            "定义：20 日动量。计算：20 日收益。数据：后复权收盘价。判断意义：识别趋势。",
             {},
         ),
         (2,),
@@ -110,7 +110,7 @@ def test_version_auto_increment_on_change():
         category="tech",
         func_name="quant.factor.factors.momentum.momentum_20",
         display_name="20日动量",
-        description=("定义：20 日动量。计算：20 日收益。数据：前复权收盘价。判断意义：识别趋势。"),
+        description=("定义：20 日动量。计算：20 日收益。数据：后复权收盘价。判断意义：识别趋势。"),
         params={"window": 30},
         preprocess=["winsorize", "zscore"],
     )
@@ -182,7 +182,7 @@ def test_compute_outputs_date_x_symbol():
         columns=pd.Index(symbols),
     )
 
-    data = FactorData(qfq_close=close_data)
+    data = FactorData(hfq_close=close_data)
     result = engine.compute("momentum_20", data)
 
     assert isinstance(result, pd.DataFrame)
@@ -220,7 +220,7 @@ def test_deterministic_compute():
         columns=pd.Index(symbols),
     )
 
-    data = FactorData(qfq_close=close_data)
+    data = FactorData(hfq_close=close_data)
     result1 = engine.compute("momentum_20", data)
     result2 = engine.compute("momentum_20", data)
 
@@ -245,7 +245,7 @@ def test_protocol_swap():
             spec = self._specs.get(factor_name)
             if spec is None:
                 raise ValueError(f"因子 {factor_name!r} 未注册")
-            close = data.qfq_close
+            close = data.hfq_close
             window = spec.params.get("window", 20)
             return close.pct_change(window)  # type: ignore[return-value]
 
@@ -277,7 +277,7 @@ def test_protocol_swap():
         index=dates,
         columns=pd.Index(["A", "B", "C"]),
     )
-    data = FactorData(qfq_close=close)
+    data = FactorData(hfq_close=close)
     result = mock_engine.compute("test_momentum", data)
     assert result.shape == (10, 3)
 

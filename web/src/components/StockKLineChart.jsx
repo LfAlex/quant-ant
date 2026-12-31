@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Tag, Typography } from "antd";
 import KLineChartView from "./KLineChartView.jsx";
+import HoverIntradayCard from "./HoverIntradayCard.jsx";
 import MaSettingsButton from "./MaSettingsButton.jsx";
 import useStockKline, { isMinutePeriod } from "./useStockKline.js";
+import useHoverIntraday from "./useHoverIntraday.js";
 import useMaWindows from "../hooks/useMaWindows.js";
 import { maWindowsParam } from "../maWindows.js";
 import { api } from "../api.js";
@@ -74,6 +76,7 @@ export default function StockKLineChart({
   onCrosshairChange, chipDistribution = null, chipLoading = false,
   tradeMarkers = [], showTradeCost = false, positionCost = null,
   enableDrawing = false, drawingScope = null, baseHeight, fillHeight = false,
+  hoverIntraday = false,
 }) {
   const [collapsed, setCollapsed] = useState({});
   const [maWindows, setMaWindows] = useMaWindows();
@@ -132,6 +135,26 @@ export default function StockKLineChart({
     () => (increment?.bar ? toChartData(increment.bar) : null), [increment],
   );
   const [statusText, statusColor] = STATUS[realtimeStatus] || STATUS.disabled;
+
+  // 悬停预览只针对日 K：周/月与分钟周期没有对应的单日分时。
+  const hoverIntradayActive = hoverIntraday && period === "day";
+  const intradayHover = useHoverIntraday(symbol, hoverIntradayActive);
+  const handleCrosshair = useCallback((crosshair) => {
+    onCrosshairChange?.(crosshair);
+    intradayHover.handleCrosshair(crosshair);
+  }, [onCrosshairChange, intradayHover.handleCrosshair]);
+  // 未启用悬停分时时保持原来的回调引用，避免改变受控视图的既有契约。
+  const crosshairHandler = hoverIntradayActive ? handleCrosshair : onCrosshairChange;
+
+  const hoverCard = hoverIntradayActive && intradayHover.hover ? (
+    <HoverIntradayCard
+      date={intradayHover.hover.date}
+      anchorX={intradayHover.hover.x}
+      payload={intradayHover.value}
+      loading={intradayHover.loading}
+      error={intradayHover.error}
+    />
+  ) : null;
 
   // 向左拖到底时按日期往前翻页：初始只取最近 PAGE_SIZE 根，历史靠这里补齐。
   // 加载失败只返回空页，图表保留已有数据，不会把画面清空。
@@ -199,7 +222,8 @@ export default function StockKLineChart({
         loadData={loadOlder}
         toolbar={toolbar}
         latestClose={bars.length ? bars[bars.length - 1].close : null}
-        onCrosshairChange={onCrosshairChange}
+        onCrosshairChange={crosshairHandler}
+        overlay={hoverCard}
         chipDistribution={chipDistribution}
         maWindows={maWindows}
         markers={markers}

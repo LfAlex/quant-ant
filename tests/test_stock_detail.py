@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
@@ -486,8 +486,20 @@ def _service_minutes(days: list[str], bars_per_day: int = 240) -> pd.DataFrame:
 
 
 class _MinuteService(StockDetailService):
-    def __init__(self, raw: pd.DataFrame, store: _MemoryMinuteStore) -> None:
-        super().__init__(cast(Any, None), ".", minute_store=store)
+    def __init__(
+        self,
+        raw: pd.DataFrame,
+        store: _MemoryMinuteStore,
+        *,
+        history_minutes: Callable[[str, date], pd.DataFrame] | None = None,
+    ) -> None:
+        super().__init__(
+            cast(Any, None),
+            ".",
+            minute_store=store,
+            # 默认不触网：只有显式传入才走「历史分时回退」分支。
+            history_minutes=history_minutes or (lambda *_: empty_minute_frame()),
+        )
         self.raw = raw
 
     def _profile(self, symbol: str) -> dict[str, Any]:
@@ -663,6 +675,158 @@ def test_intraday_empty_cache_keeps_empty_response() -> None:
 
     assert payload["trade_date"] is None
     assert payload["points"] == []
+    assert payload["period"] is None
+
+
+def test_intraday_by_date_returns_requested_day_and_prior_close() -> None:
+    days = ["2026-11-18", "2026-11-19", "2026-11-20"]
+    service, _ = _minute_service(days, days)
+    expected_prior_close = _daily(len(days)).iloc[1]["close"]
+
+    payload = service.intraday("600000.SH", date(2026, 11, 20))
+
+    assert payload["trade_date"] == "2026-11-20"
+    assert payload["period"] == "1"
+    assert payload["previous_close"] == pytest.approx(expected_prior_close)
+    assert payload["points"][0]["time"] == "09:30"
+    assert payload["points"][-1]["datetime"] == "2026-11-20T15:00:00"
+
+
+def test_intraday_by_date_without_that_day_returns_empty() -> None:
+    service, _ = _minute_service(["2026-11-20"], ["2026-11-20"])
+
+    payload = service.intraday("600000.SH", date(2026, 11, 17))
+
+    assert payload["trade_date"] is None
+    assert payload["points"] == []
+    assert payload["period"] is None
+
+
+def test_intraday_reports_five_minute_granularity_without_fake_opening() -> None:
+    day = "2026-11-20"
+    stamps = pd.date_range(f"{day} 09:35", periods=24, freq="5min").append(
+        pd.date_range(f"{day} 13:05", periods=24, freq="5min")
+    )
+    raw = pd.DataFrame(
+        {
+            "datetime": stamps,
+            "symbol": "600000.SH",
+            "open": 10.0,
+            "high": 10.2,
+            "low": 9.8,
+            "close": 10.1,
+            "volume": 1000.0,
+            "amount": 10100.0,
+        }
+    )
+    daily = _daily(1).assign(date=[pd.Timestamp(day).date()])
+    service = _MinuteService(daily, _MemoryMinuteStore(raw))
+
+    payload = service.intraday("600000.SH", pd.Timestamp(day).date())
+
+    assert payload["period"] == "5"
+    assert len(payload["points"]) == 48
+    assert payload["points"][0]["time"] == "09:35"
+
+
+def _five_minute_history(day: str, symbol: str = "600000.SH") -> pd.DataFrame:
+    stamps = pd.date_range(f"{day} 09:35", periods=24, freq="5min").append(
+        pd.date_range(f"{day} 13:05", periods=24, freq="5min")
+    )
+    return pd.DataFrame(
+        {
+            "datetime": stamps,
+            "symbol": symbol,
+            "open": 10.0,
+            "high": 10.2,
+            "low": 9.8,
+            "close": 10.1,
+            "volume": 1000.0,
+            "amount": 10100.0,
+        }
+    )
+
+
+def test_intraday_by_date_falls_back_to_history_source() -> None:
+    days = ["2026-11-13", "2026-11-16", "2026-11-17", "2026-11-20"]
+    service, _ = _minute_service(days, ["2026-11-20"])
+    calls: list[tuple[str, date]] = []
+    expected_prior_close = _daily(len(days)).iloc[1]["close"]
+
+    def fake_history(symbol: str, day: date) -> pd.DataFrame:
+        calls.append((symbol, day))
+        return _five_minute_history(day.isoformat())
+
+    service.history_minutes = fake_history
+
+    payload = service.intraday("600000.SH", date(2026, 11, 17))
+
+    assert calls == [("600000.SH", date(2026, 11, 17))]
+    assert payload["trade_date"] == "2026-11-17"
+    assert payload["source"] == "baostock"
+    assert payload["period"] == "5"
+    assert payload["previous_close"] == pytest.approx(expected_prior_close)
+    assert len(payload["points"]) == 48
+    assert payload["points"][0]["time"] == "09:35"
+
+
+def test_intraday_history_fallback_failure_returns_empty_day() -> None:
+    service, _ = _minute_service(["2026-11-16", "2026-11-20"], ["2026-11-20"])
+
+    def broken_history(_symbol: str, _day: date) -> pd.DataFrame:
+        raise ConnectionError("historical source down")
+
+    service.history_minutes = broken_history
+
+    payload = service.intraday("600000.SH", date(2026, 11, 17))
+
+    assert payload["trade_date"] is None
+    assert payload["points"] == []
+    assert payload["period"] is None
+    assert payload["source"] == "memory"
+
+
+def test_intraday_local_day_skips_history_fallback() -> None:
+    days = ["2026-11-19", "2026-11-20"]
+    service, _ = _minute_service(days, days)
+
+    def unexpected_history(*_args: Any) -> pd.DataFrame:
+        raise AssertionError("本地已有当日分钟线，不应回退历史源")
+
+    service.history_minutes = unexpected_history
+
+    payload = service.intraday("600000.SH", date(2026, 11, 20))
+
+    assert payload["source"] == "memory"
+    assert payload["period"] == "1"
+
+
+def test_intraday_cold_cache_runtime_error_falls_back_to_history() -> None:
+    service, _ = _minute_service(["2026-11-16", "2026-11-17"], [])
+
+    def broken_read(_symbol: str) -> tuple[pd.DataFrame, str]:
+        raise RuntimeError("分钟补数失败")
+
+    service._read_minutes = broken_read  # type: ignore[method-assign]
+    service.history_minutes = lambda symbol, day: _five_minute_history(day.isoformat())
+
+    payload = service.intraday("600000.SH", date(2026, 11, 17))
+
+    assert payload["trade_date"] == "2026-11-17"
+    assert payload["source"] == "baostock"
+    assert payload["period"] == "5"
+
+
+def test_intraday_cold_cache_without_day_still_raises() -> None:
+    service, _ = _minute_service(["2026-11-17"], [])
+
+    def broken_read(_symbol: str) -> tuple[pd.DataFrame, str]:
+        raise RuntimeError("分钟补数失败")
+
+    service._read_minutes = broken_read  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="分钟补数失败"):
+        service.intraday("600000.SH")
 
 
 def _minute(minute: int = 0, close: float = 10.0) -> IntradaySnapshot:

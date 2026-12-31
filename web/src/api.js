@@ -43,9 +43,14 @@ async function request(path, { method = "GET", body, params, signal } = {}) {
       window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
     }
     const detail = payload && payload.detail;
-    const message = Array.isArray(detail)
-      ? detail.join("\n")
-      : detail || `HTTP ${response.status}`;
+    let message = `HTTP ${response.status}`;
+    if (Array.isArray(detail)) {
+      message = detail.join("\n");
+    } else if (detail && typeof detail === "object") {
+      message = detail.message || detail.code || JSON.stringify(detail);
+    } else if (detail) {
+      message = detail;
+    }
     throw new ApiError(message, response.status, payload);
   }
   return payload;
@@ -171,6 +176,44 @@ export const walkForwardRuns = (params) => api.get("/api/strategy/walk-forward",
 export const walkForwardRun = (wfId) => api.get(`/api/strategy/walk-forward/${wfId}`);
 export const walkForwardStart = (strategyId) =>
   api.post(`/api/strategies/${strategyId}/walk-forward`);
+
+// AI 研究（票 114）：研究项目、候选、报告、诊断与产物
+export const labCampaigns = (params) => api.get("/api/lab/campaigns", params);
+export const labCampaign = (campaignId) => api.get(`/api/lab/campaigns/${campaignId}`);
+export const labCampaignStart = (campaignId) =>
+  api.post(`/api/lab/campaigns/${campaignId}/start`);
+export const labCampaignPause = (campaignId) =>
+  api.post(`/api/lab/campaigns/${campaignId}/pause`);
+export const labCampaignStop = (campaignId) =>
+  api.post(`/api/lab/campaigns/${campaignId}/stop`);
+export const labCampaignReport = (campaignId, params) =>
+  api.get(`/api/lab/campaigns/${campaignId}/report`, params);
+export const labCampaignDiagnostics = (campaignId, params) =>
+  api.get(`/api/lab/campaigns/${campaignId}/diagnostics`, params);
+export const labTrials = (params) => api.get("/api/lab/trials", params);
+export const labTrial = (trialId) => api.get(`/api/lab/trials/${trialId}`);
+export const labTrialDiagnostics = (trialId) =>
+  api.get(`/api/lab/trials/${trialId}/diagnostics`);
+export const labUsage = (params) => api.get("/api/lab/usage", params);
+export const labPublishes = (params) => api.get("/api/lab/publish", params);
+export const labPublishPreview = (payload) => api.post("/api/lab/publish/preview", payload);
+export const labPublishApproval = (payload) => api.post("/api/lab/publish/approvals", payload);
+export const labPublish = (payload) => api.post("/api/lab/publish", payload);
+export const labRollback = (payload) => api.post("/api/lab/rollback", payload);
+export const labArtifactPath = (trialId, artifactId) =>
+  `/api/lab/trials/${trialId}/artifacts/${artifactId}`;
+
+export function downloadJson(filename, payload) {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
 
 export async function downloadPdf(path, { params, filename } = {}) {
   const response = await fetch(buildUrl(path, params), { credentials: "same-origin" });

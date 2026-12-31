@@ -22,7 +22,7 @@ _BACKTEST = {
     "end": "2025-12-31",
     "benchmark": "000300.SH",
     "deal": "T1_open",
-    "fee": 0.0003,
+    "fee": 1.0,
     "stamp": 0.0005,
     "slippage": 0.001,
     "participation_cap": 0.1,
@@ -634,6 +634,13 @@ FACTORY_CONFIGS: dict[str, dict[str, Any]] = {
 def factory_config_dicts() -> list[dict[str, Any]]:
     """全部出厂配置的原始字典（深拷贝，供前端/测试使用）。"""
     return [copy.deepcopy(data) for data in FACTORY_CONFIGS.values()]
+
+
+def factory_template_dict(name: str) -> dict[str, Any]:
+    """单个出厂模板的原始字典（深拷贝）；研究编译用，不触发安装。"""
+    if name not in FACTORY_CONFIGS:
+        raise KeyError(f"未知出厂配置 {name!r}，可选：{list(FACTORY_CONFIGS)}")
+    return copy.deepcopy(FACTORY_CONFIGS[name])
 
 
 def factory_configs() -> list[StrategyConfig]:

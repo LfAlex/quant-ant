@@ -146,7 +146,7 @@ def compute_decile_returns(
     """十分组分层回测。
 
     factor_values: date × symbol
-    prices: date × symbol (qfq close)
+    prices: date × symbol (hfq close)
     holding_periods: [1, 5, 20] days
     """
     if holding_periods is None:

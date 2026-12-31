@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, cast
@@ -20,8 +20,14 @@ from typing import Any, Literal, cast
 import numpy as np
 import pandas as pd
 
-from quant.account import Account
+from quant.account import Account, CorporateActionError
+from quant.backtest.market_rules import (
+    RuleBook,
+    default_rule_book,
+    market_of,
+)
 from quant.backtest.performance import PerformanceCalculator, PerformanceMetrics
+from quant.data.adjust import CorporateEvent
 from quant.fees import FeeCalculator
 from quant.matcher import (
     BarData,
@@ -65,7 +71,55 @@ _DEAL_TIMINGS = {
     "T1_open": DealTiming.T1_OPEN,
     "current_bar": DealTiming.CURRENT_BAR,
 }
-_GROWTH_PREFIXES = ("300", "301", "688", "689")
+_CORPORATE_ACTION_ORDER = {
+    "cash_div": 0,
+    "share_div": 1,
+    "transfer": 2,
+    "allotment": 3,
+}
+
+
+def _combine_corporate_events(events: list[CorporateEvent]) -> list[CorporateEvent]:
+    """把同日同股的事件合并：现金求和、送转比例求和，避免比例连乘。"""
+    unknown = [event for event in events if event.event_type not in _CORPORATE_ACTION_ORDER]
+    if unknown:
+        raise CorporateActionError(
+            f"{events[0].symbol} {events[0].ex_date} 未知公司行动类型：{unknown[0].event_type}"
+        )
+    cash_events = [event for event in events if event.event_type == "cash_div"]
+    share_events = [event for event in events if event.event_type in ("share_div", "transfer")]
+    allotments = [event for event in events if event.event_type == "allotment"]
+    if len(allotments) > 1:
+        raise CorporateActionError(
+            f"{events[0].symbol} {events[0].ex_date} 同日存在多笔配股，无法合并"
+        )
+    result: list[CorporateEvent] = []
+    if cash_events:
+        result.append(
+            CorporateEvent(
+                symbol=cash_events[0].symbol,
+                ex_date=cash_events[0].ex_date,
+                event_type="cash_div",
+                cash_per_share=sum((event.cash_per_share for event in cash_events), Decimal("0")),
+                source="+".join(dict.fromkeys(event.source or "event" for event in cash_events)),
+            )
+        )
+    if share_events:
+        result.append(
+            CorporateEvent(
+                symbol=share_events[0].symbol,
+                ex_date=share_events[0].ex_date,
+                event_type=(
+                    "transfer"
+                    if all(event.event_type == "transfer" for event in share_events)
+                    else "share_div"
+                ),
+                share_ratio=sum((event.share_ratio for event in share_events), Decimal("0")),
+                source="+".join(dict.fromkeys(event.source or "event" for event in share_events)),
+            )
+        )
+    result.extend(allotments)
+    return result
 
 
 def _to_date(value: date | pd.Timestamp | str) -> date:
@@ -122,14 +176,16 @@ class StrategyRunSettings:
     end: date
     initial_cash: float = 1_000_000.0
     lot_size: int = 100
-    fee: float = 0.0003
+    fee: float = 1.0
     stamp: float = 0.0005
     slippage: float = 0.001
     participation_cap: float = 0.1
     deal: Literal["T1_open", "current_bar"] = "T1_open"
-    impact_coef: float = 0.05
-    max_impact: float = 0.02
+    impact_coef: float | None = None
+    max_impact: float | None = None
     risk_free_rate: float = 0.03
+    rule_book: RuleBook | None = None
+    dividend_tax_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if self.start > self.end:
@@ -138,9 +194,17 @@ class StrategyRunSettings:
             raise ValueError("initial_cash 必须为正")
         if self.lot_size <= 0:
             raise ValueError("lot_size 必须为正")
-        for name in ("fee", "stamp", "slippage", "impact_coef", "max_impact"):
+        if self.fee <= 0:
+            raise ValueError("fee 是佣金乘子，必须为正")
+        for name in ("stamp", "slippage"):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} 不能为负")
+        for name in ("impact_coef", "max_impact"):
+            value = getattr(self, name)
+            if value is not None and value < 0:
+                raise ValueError(f"{name} 不能为负")
+        if not 0 <= self.dividend_tax_rate < 1:
+            raise ValueError("dividend_tax_rate 必须在 [0, 1) 内")
         if not 0 < self.participation_cap <= 1:
             raise ValueError("participation_cap 必须在 (0, 1] 内")
         if self.deal not in _DEAL_TIMINGS:
@@ -172,38 +236,39 @@ class StrategyRunSettings:
 
 
 class ChinaMarketMatcher(Matcher):
-    """按代码识别板块涨跌停比例，并叠加滑点/冲击成本。"""
+    """按制度参数时间表解析板块涨跌停、参与率与冲击成本。"""
 
     def __init__(
         self,
         *,
         deal_timing: DealTiming,
         participation_rate_cap: Decimal,
-        fee: float,
-        stamp: float,
+        rule_book: RuleBook,
+        fee_multiplier: float,
         slippage: float,
-        impact_coef: float,
-        max_impact: float,
+        impact_coef: float | None = None,
+        max_impact: float | None = None,
     ) -> None:
         super().__init__(deal_timing=deal_timing, participation_rate_cap=participation_rate_cap)
+        self.rule_book = rule_book
+        self.fee_multiplier = fee_multiplier
         self.slippage = slippage
         self.impact_coef = impact_coef
         self.max_impact = max_impact
-        self._rules = {
-            "SH": _market_rule("SH", fee, stamp, limit="0.10", transfer="0.00002"),
-            "SZ": _market_rule("SZ", fee, stamp, limit="0.10", transfer="0"),
-            "SH_GROWTH": _market_rule("SH", fee, stamp, limit="0.20", transfer="0.00002"),
-            "SZ_GROWTH": _market_rule("SZ", fee, stamp, limit="0.20", transfer="0"),
-            "BJ": _market_rule("BJ", fee, stamp, limit="0.30", transfer="0"),
-        }
 
-    def get_market_rule(self, symbol: str) -> MarketRule:
-        code, _, suffix = symbol.partition(".")
-        if suffix == "BJ":
-            return self._rules["BJ"]
-        if code.startswith(_GROWTH_PREFIXES):
-            return self._rules["SH_GROWTH" if suffix == "SH" else "SZ_GROWTH"]
-        return self._rules.get(suffix, self._rules["SH"])
+    def get_market_rule(self, symbol: str, trade_date: date | None = None) -> MarketRule:
+        if trade_date is None:
+            raise ValueError("按制度时间表撮合必须提供交易日期")
+        return self.rule_book.resolve_symbol(symbol, trade_date).to_market_rule(
+            market=market_of(symbol),
+            fee_multiplier=self.fee_multiplier,
+        )
+
+    def calculate_fill_quantity(self, order: Order, bar: BarData) -> int:
+        rule = self.rule_book.resolve_symbol(order.symbol, bar.trade_date)
+        max_fill = int(bar.volume * rule.participation_cap)
+        remaining = order.quantity - order.filled_quantity
+        return min(remaining, max_fill)
 
     def calculate_fill_price(
         self,
@@ -212,33 +277,20 @@ class ChinaMarketMatcher(Matcher):
         fill_base: Decimal | None = None,
     ) -> Decimal:
         base = super().calculate_fill_price(order, bar, fill_base)
+        rule = self.rule_book.resolve_symbol(order.symbol, bar.trade_date)
         participation = order.quantity / max(bar.volume, 1)
-        impact = min(self.slippage + self.impact_coef * participation, self.max_impact)
+        impact_coef = self.impact_coef if self.impact_coef is not None else float(rule.impact_coef)
+        max_impact = self.max_impact if self.max_impact is not None else float(rule.max_impact)
+        impact = min(
+            self.slippage + impact_coef * participation,
+            max_impact,
+        )
         multiplier = (
             Decimal(str(1.0 + impact))
             if order.side == OrderSide.BUY
             else Decimal(str(1.0 - impact))
         )
         return (base * multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
-def _market_rule(
-    market: str,
-    fee: float,
-    stamp: float,
-    *,
-    limit: str,
-    transfer: str,
-) -> MarketRule:
-    return MarketRule(
-        market=market,
-        limit_ratio=Decimal(limit),
-        commission_rate=Decimal(str(fee)),
-        min_commission=Decimal("5"),
-        stamp_tax_rate=Decimal(str(stamp)),
-        transfer_fee_rate=Decimal(transfer),
-        first_day_no_limit=True,
-    )
 
 
 def prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
@@ -293,6 +345,70 @@ def prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
         pd.DataFrame,
         df.drop_duplicates(subset=["trade_date", "symbol"], keep="last"),
     )
+
+
+_RAW_PRICE_COLUMNS = ("open", "high", "low", "close")
+
+
+def _prepare_execution_frame(
+    bars: pd.DataFrame,
+) -> tuple[pd.DataFrame, list[CorporateEvent], bool]:
+    """区分执行价与信号价：有 raw_* 时用原始价记账，hfq 只留给收益面板。
+
+    无 raw_* 的调用（测试/旧数据）保持原有 hfq 执行语义，并禁止套用公司行动，
+    避免在已含分红的后复权序列上重复计入现金。
+    """
+    events = list(bars.attrs.get("corporate_events") or [])
+    frame = prepare_bars(bars)
+    has_raw = all(f"raw_{column}" in frame.columns for column in _RAW_PRICE_COLUMNS)
+    frame["_hfq_close"] = frame["close"]
+    if not has_raw:
+        return frame, events, False
+
+    for column in _RAW_PRICE_COLUMNS:
+        frame[column] = pd.to_numeric(frame[f"raw_{column}"], errors="coerce")
+    frame["pre_close"] = frame.groupby("symbol", sort=False)["close"].shift(1)
+    frame["pre_close"] = frame["pre_close"].fillna(frame["close"])
+    _adjust_ex_rights_preclose(frame, events)
+    return frame, events, True
+
+
+def _adjust_ex_rights_preclose(frame: pd.DataFrame, events: list[CorporateEvent]) -> None:
+    """除权日的涨跌停/一字板基准用交易所除权参考价，而不是昨收原始价。"""
+    if not events:
+        return
+    by_key: dict[tuple[str, pd.Timestamp], list[CorporateEvent]] = {}
+    for event in events:
+        by_key.setdefault((event.symbol, pd.Timestamp(event.ex_date)), []).append(event)
+    keyed = frame.set_index(["symbol", "trade_date"]).index
+    matched = keyed.isin(list(by_key))
+    for index, row in frame.loc[matched].iterrows():
+        events = by_key[(str(row["symbol"]), pd.Timestamp(row["trade_date"]))]
+        cash = sum(
+            (float(event.cash_per_share) for event in events if event.event_type == "cash_div"),
+            0.0,
+        )
+        share_ratio = sum(
+            (
+                float(event.share_ratio)
+                for event in events
+                if event.event_type in ("share_div", "transfer")
+            ),
+            0.0,
+        )
+        price = (float(row["pre_close"]) - cash) / (1 + share_ratio)
+        for event in events:
+            if (
+                event.event_type == "allotment"
+                and event.alloc_price is not None
+                and event.alloc_ratio is not None
+                and event.alloc_ratio > 0
+                and price > 0
+            ):
+                price = (price + float(event.alloc_ratio) * float(event.alloc_price)) / (
+                    1 + float(event.alloc_ratio)
+                )
+        frame.at[index, "pre_close"] = max(price, 0.01)
 
 
 def _normalize_index(values: Any) -> pd.DatetimeIndex:
@@ -362,6 +478,7 @@ class StrategyBacktestResult:
     degraded: bool = False
     degraded_reasons: list[str] = field(default_factory=list)
     degraded_factors: dict[str, str] = field(default_factory=dict)
+    corporate_actions: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def start(self) -> date:
@@ -404,6 +521,7 @@ class StrategyBacktestResult:
                 "participation_cap": self.settings.participation_cap,
                 "deal": self.settings.deal,
                 "lot_size": self.settings.lot_size,
+                "dividend_tax_rate": self.settings.dividend_tax_rate,
             },
             "metrics": self.metrics_dict(),
             "nav_points": int(len(self.nav)),
@@ -420,6 +538,7 @@ class StrategyBacktestResult:
             "degraded": self.degraded,
             "degraded_reasons": list(self.degraded_reasons),
             "degraded_factors": dict(self.degraded_factors),
+            "corporate_actions": list(self.corporate_actions),
         }
 
 
@@ -445,7 +564,7 @@ class _Runner:
         self.rebalance = rebalance
         self.should_cancel = should_cancel
         self.on_progress = on_progress
-        self.frame = prepare_bars(bars)
+        self.frame, self._corporate_events, self._has_raw_execution = _prepare_execution_frame(bars)
         start_ts = pd.Timestamp(settings.start)
         end_ts = pd.Timestamp(settings.end)
         self.frame = cast(
@@ -459,6 +578,7 @@ class _Runner:
         self.trading_days: pd.DatetimeIndex = _normalize_index(
             sorted(self.frame["trade_date"].unique())
         )
+        self.hfq_close_tbl = self._pivot("_hfq_close")
         self.open_tbl = self._pivot("open")
         self.close_tbl = self._pivot("close")
         self.high_tbl = self._pivot("high")
@@ -473,20 +593,18 @@ class _Runner:
         aligned = self.benchmark.reindex(self.trading_days).ffill()
         self.benchmark_returns = cast(pd.Series, aligned.pct_change(fill_method=None).fillna(0.0))
         self.strategy.set_return_panel(
-            cast(pd.DataFrame, self.close_tbl.pct_change(fill_method=None))
+            cast(pd.DataFrame, self.hfq_close_tbl.pct_change(fill_method=None))
         )
 
         self.account = Account(account_id="validation", cash=Decimal(str(settings.initial_cash)))
-        self.fee_calculator = FeeCalculator()
-        for market in ("SH", "SZ", "BJ"):
-            self.fee_calculator.register_market_rule(
-                _market_rule(market, settings.fee, settings.stamp, limit="0.10", transfer="0")
-            )
+        self.rule_book = settings.rule_book or default_rule_book()
+        self.rule_set_hash = self.rule_book.hash
+        self.fee_calculator = FeeCalculator(self.rule_book, commission_multiplier=settings.fee)
         self.matcher = ChinaMarketMatcher(
             deal_timing=_DEAL_TIMINGS[settings.deal],
             participation_rate_cap=Decimal(str(settings.participation_cap)),
-            fee=settings.fee,
-            stamp=settings.stamp,
+            rule_book=self.rule_book,
+            fee_multiplier=settings.fee,
             slippage=settings.slippage,
             impact_coef=settings.impact_coef,
             max_impact=settings.max_impact,
@@ -519,6 +637,17 @@ class _Runner:
         self._high_since_entry: dict[str, float] = {}
         self.exit_reasons: dict[str, int] = {}
         self.events: list[dict[str, Any]] = []
+        self._pending_corporate_events = sorted(
+            self._corporate_events,
+            key=lambda item: (item.ex_date, _CORPORATE_ACTION_ORDER.get(item.event_type, 9)),
+        )
+        self._corporate_degraded: list[str] = []
+        self._seen_corporate_keys: set[tuple[str, date, str]] = set()
+        key_counts: dict[tuple[str, date, str], int] = {}
+        for item in self._corporate_events:
+            key = (item.symbol, item.ex_date, item.event_type)
+            key_counts[key] = key_counts.get(key, 0) + 1
+        self._conflicted_corporate_keys = {key for key, count in key_counts.items() if count > 1}
         # 个股持仓期市值峰值与最深回撤（按持仓回合重置），用于收益分布统计。
         self._symbol_peaks: dict[str, float] = {}
         self._symbol_drawdown: dict[str, float] = {}
@@ -622,6 +751,21 @@ class _Runner:
     def _record_block(self, reason: str) -> None:
         self.blocked[reason] = self.blocked.get(reason, 0) + 1
 
+    def _worst_buy_rate(self, symbol: str, trade_date: date) -> float:
+        """买入预检的最坏成本率：佣金乘子、最大冲击、过户费与卖出印花税。"""
+        rule = self.rule_book.resolve_symbol(symbol, trade_date)
+        max_impact = (
+            self.settings.max_impact
+            if self.settings.max_impact is not None
+            else float(rule.max_impact)
+        )
+        return (
+            float(rule.commission_rate) * self.settings.fee
+            + max_impact
+            + float(rule.transfer_fee_rate)
+            + float(rule.stamp_tax_rate)
+        )
+
     def _place(
         self,
         ts: pd.Timestamp,
@@ -663,7 +807,10 @@ class _Runner:
             self._record_block("not_filled")
             return 0
         fee = self.fee_calculator.calculate_fee_for_order(
-            filled, filled.filled_price or bar.close, filled.filled_quantity
+            filled,
+            filled.filled_price or bar.close,
+            filled.filled_quantity,
+            trade_date=ts.date(),
         )
         position_before = self.account.positions.get(symbol)
         avg_cost_before = (
@@ -769,12 +916,7 @@ class _Runner:
             price = reference.get(symbol)
             if price is None:
                 continue
-            worst_rate = (
-                self.settings.fee
-                + self.settings.max_impact
-                + (0.00002 if symbol.endswith(".SH") else 0.0)
-                + 0.0005
-            )
+            worst_rate = self._worst_buy_rate(symbol, ts.date())
             cash = float(self.account.cash)
             affordable = int(cash / (price * (1 + worst_rate)) / self.settings.lot_size)
             affordable *= self.settings.lot_size
@@ -1350,6 +1492,147 @@ class _Runner:
             self._entry_index.pop(symbol, None)
             self._cooldown_until[symbol] = day_index + int(rules.cooldown_days or 0)
 
+    def _mark_corporate_degraded(self, ts: pd.Timestamp, symbol: str, reason: str) -> None:
+        message = f"corporate_action:{symbol}:{ts.date().isoformat()}:{reason}"
+        if message not in self._corporate_degraded:
+            self._corporate_degraded.append(message)
+        self._event(ts, symbol, "corporate_action", "degraded", reason)
+
+    def _record_corporate_skip(
+        self,
+        ts: pd.Timestamp,
+        event: CorporateEvent,
+        reason: str,
+    ) -> None:
+        self.account.corporate_actions.append(
+            {
+                "date": ts.date().isoformat(),
+                "ex_date": event.ex_date.isoformat(),
+                "symbol": event.symbol,
+                "event_type": event.event_type,
+                "status": "skipped",
+                "reason": reason,
+                "source": event.source,
+                "quantity_before": self.account.positions[event.symbol].quantity,
+                "quantity_after": self.account.positions[event.symbol].quantity,
+                "shares_added": 0,
+                "cash_delta": 0.0,
+            }
+        )
+
+    def _apply_corporate_actions(self, ts: pd.Timestamp) -> None:
+        """每个交易日撮合前按除权除息日处理公司行动。"""
+        due: list[CorporateEvent] = []
+        while (
+            self._pending_corporate_events
+            and self._pending_corporate_events[0].ex_date <= ts.date()
+        ):
+            due.append(self._pending_corporate_events.pop(0))
+        groups: dict[tuple[str, date], list[CorporateEvent]] = {}
+        for event in due:
+            groups.setdefault((event.symbol, event.ex_date), []).append(event)
+        for group in groups.values():
+            self._apply_corporate_group(ts, group)
+
+    def _apply_corporate_group(
+        self,
+        ts: pd.Timestamp,
+        events: list[CorporateEvent],
+    ) -> None:
+        symbol = events[0].symbol
+        position = self.account.positions.get(symbol)
+        if position is None or position.quantity <= 0:
+            return
+        if any(
+            (event.symbol, event.ex_date, event.event_type) in self._conflicted_corporate_keys
+            for event in events
+        ):
+            self._mark_corporate_degraded(ts, symbol, "conflicting_events")
+            for event in events:
+                self._record_corporate_skip(ts, event, "conflicting_events")
+            return
+        if not self._has_raw_execution:
+            self._mark_corporate_degraded(ts, symbol, "raw_price_unavailable")
+            for event in events:
+                self._record_corporate_skip(ts, event, "raw_price_unavailable")
+            return
+        try:
+            combined = _combine_corporate_events(events)
+        except CorporateActionError as exc:
+            self._mark_corporate_degraded(ts, symbol, str(exc))
+            for event in events:
+                self._record_corporate_skip(ts, event, str(exc))
+            return
+        for event in combined:
+            try:
+                record = self.account.apply_corporate_event(
+                    event,
+                    dividend_tax_rate=Decimal(str(self.settings.dividend_tax_rate)),
+                )
+            except CorporateActionError as exc:
+                self._mark_corporate_degraded(ts, symbol, str(exc))
+                self._record_corporate_skip(ts, event, str(exc))
+                continue
+            if record.get("status") != "applied":
+                if record.get("reason") == "insufficient_cash":
+                    self._event(
+                        ts,
+                        symbol,
+                        "corporate_action",
+                        "allotment_rejected",
+                        "配股资金不足，已拒配并保留原持仓",
+                    )
+                continue
+            self._adjust_after_corporate_action(event)
+            self._event(
+                ts,
+                symbol,
+                "corporate_action",
+                event.event_type,
+                json.dumps(record, ensure_ascii=False, default=str),
+            )
+
+    def _adjust_after_corporate_action(self, event: CorporateEvent) -> None:
+        """把止损/入场等价格层级同步到除权后的原始价。"""
+        cash = Decimal("0")
+        factor = Decimal("1")
+        if event.event_type == "cash_div":
+            cash = event.cash_per_share
+        elif event.event_type in ("share_div", "transfer") and event.share_ratio > 0:
+            factor = Decimal("1") / (Decimal("1") + event.share_ratio)
+        elif event.event_type == "allotment":
+            pre_close = Decimal(str(self.last_close.get(event.symbol, 0.0)))
+            if pre_close > 0 and event.alloc_price is not None and event.alloc_ratio is not None:
+                factor = (pre_close + event.alloc_ratio * event.alloc_price) / (
+                    pre_close * (Decimal("1") + event.alloc_ratio)
+                )
+
+        def adjust(value: Decimal) -> Decimal:
+            return ((value - cash) * factor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        for table in (self._stop_prices, self._initial_stops):
+            if event.symbol in table and table[event.symbol] > 0:
+                table[event.symbol] = adjust(table[event.symbol])
+        for mode, level in list(self._stop_levels.get(event.symbol, {}).items()):
+            if level > 0:
+                self._stop_levels[event.symbol][mode] = adjust(level)
+        if event.symbol in self._entry_prices:
+            self._entry_prices[event.symbol] = float(
+                adjust(Decimal(str(self._entry_prices[event.symbol])))
+            )
+        if event.symbol in self._high_since_entry:
+            self._high_since_entry[event.symbol] = float(
+                adjust(Decimal(str(self._high_since_entry[event.symbol])))
+            )
+        if event.symbol in self._symbol_peaks:
+            self._symbol_peaks[event.symbol] = float(
+                adjust(Decimal(str(self._symbol_peaks[event.symbol])))
+            )
+        if event.symbol in self.last_close:
+            self.last_close[event.symbol] = float(
+                adjust(Decimal(str(self.last_close[event.symbol])))
+            )
+
     def _apply_exits(self, ts: pd.Timestamp, day_index: int) -> None:
         rules = self.exit_rules
         if rules is None:
@@ -1526,12 +1809,7 @@ class _Runner:
                 int(targets[symbol] * total_value / price / self.settings.lot_size)
                 * self.settings.lot_size
             )
-            worst_rate = (
-                self.settings.fee
-                + self.settings.max_impact
-                + (0.00002 if symbol.endswith(".SH") else 0.0)
-                + 0.0005
-            )
+            worst_rate = self._worst_buy_rate(symbol, ts.date())
             cash = float(self.account.cash)
             affordable = int(cash / (price * (1 + worst_rate)) / self.settings.lot_size)
             affordable *= self.settings.lot_size
@@ -1630,6 +1908,7 @@ class _Runner:
             if self.should_cancel is not None and self.should_cancel():
                 raise BacktestCancelled(f"用户在 {ts.date()} 交易边界取消回测")
             self.account.update_date(ts.date())
+            self._apply_corporate_actions(cast(pd.Timestamp, ts))
             if self.exit_rules is not None:
                 self._apply_exits(cast(pd.Timestamp, ts), self._day_positions[ts])
             executions = self._schedule.get(ts)
@@ -1671,6 +1950,7 @@ class _Runner:
         degraded_reasons.extend(
             f"{name}:{reason}" for name, reason in sorted(degraded_factors.items())
         )
+        degraded_reasons.extend(self._corporate_degraded)
         return StrategyBacktestResult(
             config_name=config.name,
             config_hash=config.config_hash,
@@ -1697,6 +1977,7 @@ class _Runner:
             degraded=bool(degraded_reasons),
             degraded_reasons=degraded_reasons,
             degraded_factors=degraded_factors,
+            corporate_actions=list(self.account.corporate_actions),
         )
 
 
@@ -1709,10 +1990,13 @@ def run_strategy_backtest(
     rebalance: str = "monthly",
     should_cancel: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
+    rule_book: RuleBook | None = None,
 ) -> StrategyBacktestResult:
     """运行一次配置化策略回测。"""
     if rebalance not in REBALANCE_FREQUENCIES:
         raise ValueError(f"未知调仓频率 {rebalance!r}，可选 {list(REBALANCE_FREQUENCIES)}")
+    if rule_book is not None:
+        settings = replace(settings, rule_book=rule_book)
     return _Runner(
         strategy,
         bars,

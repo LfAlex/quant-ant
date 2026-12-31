@@ -50,7 +50,7 @@ def test_periodic_backtest_and_invalid_weekly_are_rejected() -> None:
         "auto_retry_limit": 0,
         "auto_retry_interval_seconds": 300,
     }
-    with pytest.raises(ValueError, match="策略回测"):
+    with pytest.raises(ValueError, match="固定区间"):
         _validate_schedule(kind="strategy_backtest", schedule_type="weekly", weekdays=[1], **common)
     with pytest.raises(ValueError, match="至少选择"):
         _validate_schedule(kind="daily_ingest", schedule_type="weekly", weekdays=[], **common)

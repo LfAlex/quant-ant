@@ -27,6 +27,13 @@ describe("canAccessPath", () => {
     expect(canAccessPath("/stocks/600519.SH", MENUS)).toBe(true);
   });
 
+  it("研究项目与候选详情跟随 /lab 菜单权限", () => {
+    const menus = new Set([...MENUS, "/lab"]);
+    expect(canAccessPath("/lab/campaigns/3", menus)).toBe(true);
+    expect(canAccessPath("/lab/trials/9", menus)).toBe(true);
+    expect(canAccessPath("/lab/campaigns/3", MENUS)).toBe(false);
+  });
+
   it("未分配的菜单拒绝", () => {
     expect(canAccessPath("/tasks", MENUS)).toBe(false);
     expect(canAccessPath("/admin/roles", MENUS)).toBe(false);

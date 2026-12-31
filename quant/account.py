@@ -10,10 +10,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import Any
 
+from quant.data.adjust import CorporateEvent
 from quant.matcher import Order, OrderSide, OrderStatus
+
+
+class CorporateActionError(ValueError):
+    """公司行动事件字段缺失或冲突，无法记账。"""
 
 
 @dataclass
@@ -35,6 +40,7 @@ class Account:
     cash: Decimal = Decimal("1000000")  # 初始资金 100 万
     positions: dict[str, Position] = field(default_factory=dict)
     trade_history: list[dict[str, Any]] = field(default_factory=list)
+    corporate_actions: list[dict[str, Any]] = field(default_factory=list)
     current_date: date = None  # type: ignore
 
     def update_date(self, trade_date: date) -> None:
@@ -178,6 +184,142 @@ class Account:
             self.process_buy(order, fee)
         else:
             self.process_sell(order, fee)
+
+    def apply_corporate_event(
+        self,
+        event: CorporateEvent,
+        *,
+        dividend_tax_rate: Decimal = Decimal("0"),
+    ) -> dict[str, Any]:
+        """在除权除息日把公司行动记入持仓与现金。
+
+        送股/转增只增股并摊薄成本；现金分红只入现金、成本不变；配股扣款增股，
+        资金不足时拒配并留痕。事件字段缺失抛 CorporateActionError，由调用方标记 degraded。
+        同一除权日的多笔送转比例需调用方先求和，避免比例连乘。
+        """
+        if not Decimal("0") <= dividend_tax_rate < Decimal("1"):
+            raise CorporateActionError(f"红利税率必须在 [0, 1) 内：{dividend_tax_rate}")
+        position = self.positions.get(event.symbol)
+        if position is None or position.quantity <= 0:
+            return {
+                "status": "not_held",
+                "symbol": event.symbol,
+                "event_type": event.event_type,
+                "ex_date": event.ex_date.isoformat(),
+            }
+
+        quantity_before = position.quantity
+        avg_cost_before = position.avg_cost
+        cash_before = self.cash
+        shares_added = 0
+        cash_delta = Decimal("0")
+
+        if event.event_type == "cash_div":
+            if event.cash_per_share <= 0:
+                raise CorporateActionError(
+                    f"{event.symbol} {event.ex_date} 现金分红缺少 cash_per_share"
+                )
+            cash_delta = (
+                Decimal(quantity_before) * event.cash_per_share * (Decimal("1") - dividend_tax_rate)
+            )
+            self.cash += cash_delta
+        elif event.event_type in ("share_div", "transfer"):
+            if event.share_ratio <= 0:
+                raise CorporateActionError(
+                    f"{event.symbol} {event.ex_date} {event.event_type} 缺少 share_ratio"
+                )
+            shares_added = int(
+                (Decimal(quantity_before) * event.share_ratio).to_integral_value(
+                    rounding=ROUND_FLOOR
+                )
+            )
+            position.quantity += shares_added
+            position.available_quantity += shares_added
+            position.avg_cost = (
+                avg_cost_before * quantity_before / position.quantity
+                if position.quantity > 0
+                else Decimal("0")
+            )
+        elif event.event_type == "allotment":
+            if event.alloc_price is None or event.alloc_ratio is None or event.alloc_ratio <= 0:
+                raise CorporateActionError(
+                    f"{event.symbol} {event.ex_date} 配股缺少 alloc_price/alloc_ratio"
+                )
+            shares_added = int(
+                (Decimal(quantity_before) * event.alloc_ratio).to_integral_value(
+                    rounding=ROUND_FLOOR
+                )
+            )
+            cost = event.alloc_price * shares_added
+            if shares_added > 0 and self.cash < cost:
+                record = self._corporate_record(
+                    event,
+                    status="rejected",
+                    reason="insufficient_cash",
+                    quantity_before=quantity_before,
+                    avg_cost_before=avg_cost_before,
+                    cash_before=cash_before,
+                    shares_added=0,
+                    cash_delta=Decimal("0"),
+                )
+                self.corporate_actions.append(record)
+                return record
+            self.cash -= cost
+            cash_delta = -cost
+            position.quantity += shares_added
+            position.available_quantity += shares_added
+            position.avg_cost = (
+                (avg_cost_before * quantity_before + cost) / position.quantity
+                if position.quantity > 0
+                else Decimal("0")
+            )
+        else:
+            raise CorporateActionError(
+                f"{event.symbol} {event.ex_date} 未知公司行动类型：{event.event_type}"
+            )
+
+        record = self._corporate_record(
+            event,
+            status="applied",
+            quantity_before=quantity_before,
+            avg_cost_before=avg_cost_before,
+            cash_before=cash_before,
+            shares_added=shares_added,
+            cash_delta=cash_delta,
+        )
+        self.corporate_actions.append(record)
+        return record
+
+    def _corporate_record(
+        self,
+        event: CorporateEvent,
+        *,
+        status: str,
+        quantity_before: int,
+        avg_cost_before: Decimal,
+        cash_before: Decimal,
+        shares_added: int,
+        cash_delta: Decimal,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        position = self.positions[event.symbol]
+        return {
+            "date": self.current_date.isoformat() if self.current_date else None,
+            "ex_date": event.ex_date.isoformat(),
+            "symbol": event.symbol,
+            "event_type": event.event_type,
+            "status": status,
+            "reason": reason,
+            "source": event.source,
+            "quantity_before": quantity_before,
+            "quantity_after": position.quantity,
+            "shares_added": shares_added,
+            "avg_cost_before": float(avg_cost_before),
+            "avg_cost_after": float(position.avg_cost),
+            "cash_before": float(cash_before),
+            "cash_delta": float(cash_delta),
+            "cash_after": float(self.cash),
+        }
 
     def get_total_value(self, prices: dict[str, Decimal]) -> Decimal:
         """计算账户总价值。"""

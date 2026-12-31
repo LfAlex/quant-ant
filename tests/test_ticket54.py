@@ -103,7 +103,7 @@ def _scenario() -> dict[str, Any]:
         dtype=float,
     ).where(pd.DataFrame(existence, index=DAYS))
     data = FactorData(
-        qfq_close=close,
+        hfq_close=close,
         raw_close=close,
         turnover_rate=turnover,
         profit_yoy=pit,
@@ -323,7 +323,7 @@ def test_golden_value_strict_window_route_drops_thin_history():
         "NEW": [i >= len(DAYS) - 20 for i in range(len(DAYS))],
     }
     close = _bars(flat, existence)
-    data = FactorData(qfq_close=close, raw_close=close)
+    data = FactorData(hfq_close=close, raw_close=close)
 
     out = ma_cross(data, {"short_window": 5, "long_window": 20})
 
@@ -338,7 +338,7 @@ def test_rps_percentile_is_not_shifted_by_padded_ghost():
     data = _scenario()["data"]
     with_ghost = rps_120(data, {"window": 5})
     clean = FactorData(
-        qfq_close=data.qfq_close.drop(columns=["GHOST"]),
+        hfq_close=data.hfq_close.drop(columns=["GHOST"]),
         raw_close=data.raw_close.drop(columns=["GHOST"]),
     )
     without_ghost = rps_120(clean, {"window": 5})
@@ -349,7 +349,7 @@ def test_rps_percentile_is_not_shifted_by_padded_ghost():
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
-        shifted = data.qfq_close.pct_change(5).rank(axis=1, pct=True)
+        shifted = data.hfq_close.pct_change(5).rank(axis=1, pct=True)
     assert shifted.loc[LAST, "AAA"] != pytest.approx(without_ghost.loc[LAST, "AAA"])
 
 

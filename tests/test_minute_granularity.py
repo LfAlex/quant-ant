@@ -5,11 +5,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+import pytest
 
-from quant.data.minutes import infer_minute_period
+import quant.data.ingestion.baostock_adapter as baostock_adapter_module
+from quant.data import minutes as minutes_module
+from quant.data.minutes import fetch_history_minutes, infer_minute_period
 
 
 def _bars(start: datetime, step_minutes: int, count: int) -> pd.DataFrame:
@@ -25,6 +29,32 @@ def _bars(start: datetime, step_minutes: int, count: int) -> pd.DataFrame:
             "amount": [1.0] * count,
         }
     )
+
+
+class _FakeBaostockAdapter:
+    instances: list[_FakeBaostockAdapter] = []
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.calls: list[tuple[str, date, date, str]] = []
+        _FakeBaostockAdapter.instances.append(self)
+
+    def fetch_minutes(
+        self, symbol: str, start: date, end: date, frequency: str = "5"
+    ) -> pd.DataFrame:
+        self.calls.append((symbol, start, end, frequency))
+        return _bars(datetime(start.year, start.month, start.day, 9, 35), 5, 48).assign(
+            symbol=symbol
+        )
+
+
+@pytest.fixture(autouse=True)
+def _reset_history_state() -> Iterator[None]:
+    minutes_module._HISTORY_ADAPTER = None
+    minutes_module._HISTORY_CACHE.clear()
+    _FakeBaostockAdapter.instances.clear()
+    yield
+    minutes_module._HISTORY_ADAPTER = None
+    minutes_module._HISTORY_CACHE.clear()
 
 
 def test_detects_one_minute_bars() -> None:
@@ -66,3 +96,63 @@ def test_date_type_is_not_confused_with_datetime() -> None:
     frame = pd.DataFrame({"datetime": [], "symbol": []})
     assert infer_minute_period(frame) == "1"
     assert date(2026, 11, 26) < date(2026, 11, 27)
+
+
+def test_history_minutes_caches_by_symbol_and_day(monkeypatch) -> None:
+    monkeypatch.setattr(baostock_adapter_module, "BaostockAdapter", _FakeBaostockAdapter)
+    day = date(2026, 10, 28)
+
+    first = fetch_history_minutes("000001.SZ", day)
+    second = fetch_history_minutes("000001.sz", day)
+
+    adapter = _FakeBaostockAdapter.instances[0]
+    assert adapter.calls == [("000001.SZ", day, day, "5")]
+    assert len(first) == 48
+    assert first.equals(second)
+
+
+def test_history_minutes_returns_copy_of_cached_frame(monkeypatch) -> None:
+    monkeypatch.setattr(baostock_adapter_module, "BaostockAdapter", _FakeBaostockAdapter)
+    day = date(2026, 10, 28)
+
+    first = fetch_history_minutes("000001.SZ", day)
+    first.loc[:, "close"] = -1.0
+    second = fetch_history_minutes("000001.SZ", day)
+
+    assert float(second["close"].iloc[0]) == 1.0
+
+
+def test_history_minutes_skips_non_cn_exchanges(monkeypatch) -> None:
+    monkeypatch.setattr(baostock_adapter_module, "BaostockAdapter", _FakeBaostockAdapter)
+
+    frame = fetch_history_minutes("899050.BJ", date(2026, 10, 28))
+
+    assert frame.empty
+    assert _FakeBaostockAdapter.instances == []
+
+
+def test_history_minutes_rejects_non_five_minute_frequency() -> None:
+    with pytest.raises(ValueError, match="5 分钟"):
+        fetch_history_minutes("000001.SZ", date(2026, 10, 28), frequency="1")
+
+
+def test_history_minutes_resets_adapter_after_failure(monkeypatch) -> None:
+    monkeypatch.setattr(baostock_adapter_module, "BaostockAdapter", _FakeBaostockAdapter)
+    day = date(2026, 10, 28)
+
+    failing = _FakeBaostockAdapter()
+
+    def fail_fetch(*_args, **_kwargs):
+        raise ConnectionError("login lost")
+
+    failing.fetch_minutes = fail_fetch  # type: ignore[method-assign]
+    minutes_module._HISTORY_ADAPTER = failing
+
+    with pytest.raises(ConnectionError):
+        fetch_history_minutes("000001.SZ", day)
+
+    assert minutes_module._HISTORY_ADAPTER is None
+
+    recovered = fetch_history_minutes("000001.SZ", day)
+    assert not recovered.empty
+    assert minutes_module._HISTORY_ADAPTER is not None

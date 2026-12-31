@@ -19,6 +19,17 @@ describe("K 线状态", () => {
     expect(failed).toContain("K 线加载失败：接口不可用");
     expect(failed).not.toContain("当前周期暂无 K 线数据");
   });
+
+  it("overlay 渲染在图表上方且不拦截指针事件", () => {
+    const withOverlay = renderToString(createElement(KLineChartView, {
+      bars: [], loading: true, overlay: createElement("span", { id: "hover-card" }, "分时"),
+    }));
+    expect(withOverlay).toContain('id="hover-card"');
+    expect(withOverlay).toMatch(/pointer-events:\s*none/);
+
+    const without = renderToString(createElement(KLineChartView, { bars: [], loading: true }));
+    expect(without).not.toContain('id="hover-card"');
+  });
 });
 
 describe("成交额展示", () => {

@@ -32,7 +32,7 @@ from quant.factor.engine import FactorData, register_factor_decorator
         "计算：按as-of概念成分分别聚合个股5日、20日涨幅均值并做板块截面zscore，"
         "得分加入0.5*短期z分与0.3*长期z分；有涨停池时再聚合板块涨停占比并加入0.2*z分。"
         "板块分数映射回成分股，同股属于多个概念时取最大值。"
-        "数据：FactorData.qfq_close、concept_member的snap_date/concept_name/symbol时点快照及limit_pool。"
+        "数据：FactorData.hfq_close、concept_member的snap_date/concept_name/symbol时点快照及limit_pool。"
         "判断意义：高值代表所属板块兼具较强价格动量与涨停扩散，可识别市场主线及个股所处板块环境。"
     ),
     category="alt",
@@ -48,7 +48,7 @@ from quant.factor.engine import FactorData, register_factor_decorator
 )
 def sector_strength(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     """板块强度：R5/R20 涨幅截面 z 分 + 涨停家数占比。"""
-    close = data.qfq_close
+    close = data.hfq_close
     members = normalize_members(data.concept_member)
     if close is None or close.empty or members.empty:
         return pd.DataFrame()
@@ -87,7 +87,7 @@ def sector_strength(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：以成交额和20日涨幅的概念内百分位衡量板块龙头特征；实际输出为概念内均值分数，并非个股名次。"
         "计算：各成分股分别计算成交额与20日收益率的当日概念内rank(pct=True)，按0.6和0.4加权，"
         "再对同一概念的成分股加权分取均值；概念分数映射回成员，同股多概念取最大值。"
-        "数据：FactorData.amount、qfq_close及concept_member的snap_date/concept_name/symbol，成分按as-of快照选取。"
+        "数据：FactorData.amount、hfq_close及concept_member的snap_date/concept_name/symbol，成分按as-of快照选取。"
         "判断意义：高值表示所属概念成员整体在成交额与涨幅上更领先，可比较板块活跃度与强势程度，不应解读为单只股票排名。"
     ),
     category="alt",
@@ -103,7 +103,7 @@ def sector_strength(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 )
 def leader_rank(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     """板块内龙头排名：成交额与 20 日涨幅的板块内百分位。"""
-    close = data.qfq_close
+    close = data.hfq_close
     amount = data.amount
     members = normalize_members(data.concept_member)
     if close is None or close.empty or amount is None or amount.empty or members.empty:

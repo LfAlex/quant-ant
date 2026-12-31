@@ -32,9 +32,9 @@ class QueryAdapter(Protocol):
         symbols: list[str],
         start: date,
         end: date,
-        adjust: str = "qfq",
+        adjust: str = "hfq",
     ) -> pd.DataFrame:
-        """获取价格数据（支持 qfq/hfq/raw）。"""
+        """获取价格数据（raw/hfq；qfq 需展示层显式放行）。"""
         ...
 
     def get_financial(
@@ -82,14 +82,15 @@ class LocalQueryAdapter:
         symbols: list[str],
         start: date,
         end: date,
-        adjust: str = "qfq",
+        adjust: str = "hfq",
     ) -> pd.DataFrame:
         """获取价格数据。
 
-        adjust: 'raw'（不复权）/ 'qfq'（前复权）/ 'hfq'（后复权）
+        adjust: 'raw'（不复权）/ 'hfq'（后复权）；'qfq' 在回测/研究链路直接拒绝。
         """
-        if adjust not in ("raw", "qfq", "hfq"):
-            raise ValueError(f"adjust 参数必须为 raw/qfq/hfq，收到: {adjust}")
+        from quant.data.adjust import ensure_adjust_mode
+
+        ensure_adjust_mode(adjust)
 
         frames = []
         for symbol in symbols:
@@ -102,17 +103,9 @@ class LocalQueryAdapter:
             if raw.empty:
                 continue
 
-            if adjust == "raw":
-                raw["symbol"] = symbol
-                frames.append(raw)
-            elif adjust == "qfq":
-                qfq = self.engine.calculate_qfq(symbol, raw)  # type: ignore[arg-type]
-                qfq["symbol"] = symbol
-                frames.append(qfq)
-            elif adjust == "hfq":
-                hfq = self.engine.calculate_hfq(symbol, raw)  # type: ignore[arg-type]
-                hfq["symbol"] = symbol
-                frames.append(hfq)
+            adjusted = self.engine.adjust(symbol, raw, adjust)
+            adjusted["symbol"] = symbol
+            frames.append(adjusted)
 
         if not frames:
             return pd.DataFrame()
@@ -217,12 +210,15 @@ class BatchQueryAdapter:
         self,
         start: date,
         end: date,
-        adjust: str = "qfq",
+        adjust: str = "hfq",
     ) -> pd.DataFrame:
         """全市场批量读取（优化性能）。
 
-        使用 DuckDB 直接查询 Parquet 文件，避免逐文件读取。
+        使用 DuckDB 直接查询 Parquet 文件，避免逐文件读取。qfq 在回测/研究链路被拒绝。
         """
+        from quant.data.adjust import ensure_adjust_mode
+
+        ensure_adjust_mode(adjust)
         try:
             import duckdb
         except ImportError as err:
@@ -254,12 +250,6 @@ class BatchQueryAdapter:
         frames = []
         for symbol, group in df.groupby("symbol"):
             symbol_str = str(symbol)
-            if adjust == "qfq":
-                adjusted = self.engine.calculate_qfq(symbol_str, group)  # type: ignore[arg-type]
-            elif adjust == "hfq":
-                adjusted = self.engine.calculate_hfq(symbol_str, group)  # type: ignore[arg-type]
-            else:
-                raise ValueError(f"adjust 参数必须为 raw/qfq/hfq，收到: {adjust}")
-            frames.append(adjusted)
+            frames.append(self.engine.adjust(symbol_str, group, adjust))
 
         return pd.concat(frames, ignore_index=True)

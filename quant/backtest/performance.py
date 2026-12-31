@@ -231,30 +231,16 @@ class PerformanceCalculator:
         skewness: float = 0.0,
         kurtosis: float = 3.0,
     ) -> float:
-        """计算 DSR（Deflated Sharpe Ratio）。
+        """兼容旧签名的 DSR；实现委托 ``multiple_testing``。"""
+        from quant.backtest.multiple_testing import legacy_deflated_sharpe
 
-        参考：Bailey and López de Prado (2014)
-        """
-        if n_trials <= 1:
-            return 0.0
-
-        # 简化的 DSR 计算
-        # 实际实现需要更复杂的统计计算
-        from scipy import stats
-
-        # 计算期望最大夏普比率
-        euler_mascheroni = 0.5772156649
-        expected_max_sharpe = math.sqrt(2 * math.log(n_trials)) - (
-            euler_mascheroni / (2 * math.sqrt(2 * math.log(n_trials)))
+        return legacy_deflated_sharpe(
+            sharpe_ratio,
+            n_trials,
+            skewness=skewness,
+            kurtosis=kurtosis,
+            annualization=self.trading_days_per_year,
         )
-
-        # 计算 DSR
-        if expected_max_sharpe == 0:
-            return 0.0
-
-        dsr = stats.norm.cdf(sharpe_ratio, loc=expected_max_sharpe, scale=1.0)
-
-        return dsr
 
     def calculate_factor_exposure(
         self,

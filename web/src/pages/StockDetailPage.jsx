@@ -694,6 +694,7 @@ export default function StockDetailPage() {
             symbol={symbol} period={period} adjust={adjust} indicators={indicators}
             start={dateRange[0]} end={dateRange[1]} realtime
             onCrosshairChange={handleChipCrosshair}
+            hoverIntraday
             chipDistribution={chips}
             chipLoading={chipLoading}
             enableDrawing

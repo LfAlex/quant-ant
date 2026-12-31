@@ -41,7 +41,7 @@ def _s26_data(
     opens.iloc[-1, 0] = last_open
     volume = pd.DataFrame(1000.0, index=dates, columns=columns)
     volume.iloc[-1, 0] = last_volume
-    return FactorData(qfq_close=closes, qfq_open=opens, volume=volume)
+    return FactorData(hfq_close=closes, hfq_open=opens, volume=volume)
 
 
 def test_s26_signal_on_oversold_bullish_shrink_bar():
@@ -77,10 +77,10 @@ def _s27_data(
     base_open[20], base_high[20], base_low[20], base_close[20] = 10.2, 11.0, 10.6, 10.9
     base_open[21], base_low[21], base_close[21] = 10.3, 10.3, 10.5
     return FactorData(
-        qfq_close=_frame(closes or base_close),
-        qfq_high=_frame(base_high),
-        qfq_low=_frame(lows or base_low),
-        qfq_open=_frame(opens or base_open),
+        hfq_close=_frame(closes or base_close),
+        hfq_high=_frame(base_high),
+        hfq_low=_frame(lows or base_low),
+        hfq_open=_frame(opens or base_open),
     )
 
 
@@ -127,7 +127,7 @@ def _s30_prices() -> list[float]:
 
 def test_s30_triple_screen_on_pullback_in_weekly_uptrend():
     closes = _s30_prices()
-    data = FactorData(qfq_close=_frame(closes, "S0"))
+    data = FactorData(hfq_close=_frame(closes, "S0"))
 
     result = s30_triple_screen(data, {})
 
@@ -159,9 +159,9 @@ def _s33_data(crash: bool) -> FactorData:
     closes = pd.DataFrame({"A": close_a, "B": close_b, "C": close_c}, index=dates)
     volumes = pd.DataFrame({name: volume for name in ("A", "B", "C")}, index=dates)
     return FactorData(
-        qfq_close=closes,
-        qfq_high=closes + 0.01,
-        qfq_low=closes - 0.01,
+        hfq_close=closes,
+        hfq_high=closes + 0.01,
+        hfq_low=closes - 0.01,
         volume=volumes,
     )
 

@@ -25,6 +25,8 @@ TASK_KINDS = (
     "social_ingest",
     "social_watch",
     "walk_forward",
+    "factor_backfill",
+    "ai_research_trial",
 )
 ACTIVE_STATUSES = ("queued", "running", "cancelling", "paused")
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "abandoned")

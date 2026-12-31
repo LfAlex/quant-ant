@@ -20,7 +20,7 @@ from typing import Any
 import pandas as pd
 
 from quant.core.logger import logger
-from quant.data.ingestion.orchestrator import SourceOrchestrator
+from quant.data.ingestion.orchestrator import NoDailyDataError, SourceOrchestrator
 from quant.data.store import read_daily, read_daily_range, store_daily
 
 OVERLAP_DAYS = 7
@@ -338,6 +338,45 @@ def _missing_day_segments(expected_days: set[date], missing: set[date]) -> list[
     return segments
 
 
+def _fill_head_metrics_from_local(frame: pd.DataFrame, data_dir: Path, symbol: str) -> pd.DataFrame:
+    """用本地前收补算回补区间首日的涨跌额/涨跌幅/振幅。
+
+    停牌复牌日常见：回补请求虽多取了一个交易日，但该股当日停牌没有 K 线，
+    适配器拿到的是区间首行，``close.shift(1)`` 为空而被置 0。此时应以本地
+    停牌行（沿用停牌前收盘价）作为前收。
+    """
+    if frame.empty:
+        return frame
+    frame = frame.sort_values("date").reset_index(drop=True)
+    first = frame.iloc[0]
+    current_change = pd.to_numeric(pd.Series([first.get("change")]), errors="coerce").iloc[0]
+    if pd.notna(current_change) and current_change != 0:
+        return frame
+    try:
+        existing = read_daily(data_dir, symbol)
+    except Exception:  # noqa: BLE001 - 本地读失败时保留适配器原值
+        return frame
+    if existing is None or existing.empty:
+        return frame
+    days = pd.to_datetime(existing["date"], errors="coerce").dt.date
+    prior = existing.loc[days < first["date"]].sort_values("date")
+    if prior.empty:
+        return frame
+    prev_close = pd.to_numeric(pd.Series([prior.iloc[-1]["close"]]), errors="coerce").iloc[0]
+    if pd.isna(prev_close) or prev_close <= 0:
+        return frame
+    close = pd.to_numeric(pd.Series([first.get("close")]), errors="coerce").iloc[0]
+    if pd.isna(close):
+        return frame
+    frame.loc[0, "change"] = round(float(close) - prev_close, 2)
+    frame.loc[0, "pct_change"] = round((float(close) - prev_close) / prev_close * 100, 2)
+    if {"high", "low"} <= set(frame.columns):
+        frame.loc[0, "amplitude"] = round(
+            (float(first["high"]) - float(first["low"])) / prev_close * 100, 2
+        )
+    return frame
+
+
 def _sync_missing_days(
     orchestrator: SourceOrchestrator,
     data_dir: Path,
@@ -352,11 +391,21 @@ def _sync_missing_days(
         missing = expected_days - _read_covered_days(data_dir, symbol, start, end)
     frames: list[pd.DataFrame] = []
     sources: set[str] = set()
+    known_days: set[date] | None = None
     for segment in _missing_day_segments(expected_days, missing):
         segment_start, segment_end = min(segment), max(segment)
         # 多取一个前置交易日，让适配器的 close.shift(1) 能算出首日涨幅/振幅；
+        # 日终任务的 expected_days 可能只有当天，此时要从本地历史找前收。
         # 前置日不在 segment 内，后续 selected 会过滤掉，不会写库。
-        prior_days = [day for day in expected_days if day < segment_start]
+        prior_days = {day for day in expected_days if day < segment_start}
+        if not prior_days and known_days is None:
+            existing = read_daily(data_dir, symbol)
+            known_days = (
+                set(pd.to_datetime(existing["date"], errors="coerce").dt.date)
+                if existing is not None and not existing.empty
+                else set()
+            )
+            prior_days = {day for day in known_days if day < segment_start}
         fetch_start = max(prior_days) if prior_days else segment_start
         frame, source = orchestrator.fetch_daily(
             symbol, fetch_start, segment_end, expected_days=segment
@@ -371,6 +420,7 @@ def _sync_missing_days(
     if not frames:
         return 0
     merged = pd.concat(frames, ignore_index=True)
+    merged = _fill_head_metrics_from_local(merged, data_dir, symbol)
     total = store_daily(data_dir, symbol, merged)
     logger.info(
         "{} 缺口回补 {} 段/{} 个交易日，落库 {} 行，来源 {}",
@@ -424,6 +474,14 @@ def sync_symbol_exact(
                 return symbol, written, "empty"
             return symbol, written, f"error: 回补后仍缺失 {len(remaining)} 个交易日：{days}"
         return symbol, written, "ok" if missing else "up-to-date"
+    except NoDailyDataError as exc:
+        # 停牌或复牌当日 K 线未发布：记空数据，由后续任务按缺口重试。
+        with contextlib.suppress(Exception):
+            remaining = expected_days - _read_covered_days(data_dir, symbol, start, end)
+        if details is not None:
+            details.update(_exact_details(start, end, expected_days, missing, written, remaining))
+        logger.warning("{} 各源暂无日线，按空数据跳过：{}", symbol, exc)
+        return symbol, written, "empty"
     except Exception as exc:  # noqa: BLE001 - 单票失败不能阻断其它工作单元
         with contextlib.suppress(Exception):  # 读不到本地数据时沿用异常前口径
             remaining = expected_days - _read_covered_days(data_dir, symbol, start, end)
@@ -486,6 +544,9 @@ def _exact_fetch_worker(
             orchestrator, Path(data_dir), symbol, start, end, expected_days
         )
         payload = ("ok", written, None)
+    except NoDailyDataError as exc:
+        # 各源确认无当日 K 线（停牌/复牌未发布），按空数据回传而非失败。
+        payload = ("empty", 0, str(exc))
     except Exception as exc:  # noqa: BLE001 - 把单票双源失败回传父进程
         payload = ("error", 0, f"{type(exc).__name__}: {exc}")
     finally:
@@ -598,6 +659,8 @@ def _finish_exact_job(
         return (job.symbol, written, "empty"), details
     if outcome == "error":
         return (job.symbol, written, f"error: {error}"), details
+    if outcome == "empty" and remaining:
+        return (job.symbol, written, "empty"), details
     if remaining:
         days = ", ".join(day.isoformat() for day in sorted(remaining))
         status = f"error: 回补后仍缺失 {len(remaining)} 个交易日：{days}"

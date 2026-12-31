@@ -33,7 +33,7 @@ def _frame(rows: list[list[float]], symbols: list[str] | None = None) -> pd.Data
 
 
 def _close_data(rows: list[list[float]]) -> FactorData:
-    return FactorData(qfq_close=_frame(rows))
+    return FactorData(hfq_close=_frame(rows))
 
 
 def test_war_indicators_registered():
@@ -127,7 +127,7 @@ def test_atr_pct_14_golden_values():
     low = [[99.0] for _ in range(rows)]
     close = [[100.0] for _ in range(rows)]
     high[15] = [104.0]
-    data = FactorData(qfq_high=_frame(high), qfq_low=_frame(low), qfq_close=_frame(close))
+    data = FactorData(hfq_high=_frame(high), hfq_low=_frame(low), hfq_close=_frame(close))
 
     result = atr_pct_14(data, {"window": 14})
     assert result.iloc[13].isna().all()
@@ -154,7 +154,7 @@ def test_donchian_excludes_current_bar():
     high[21] = [11.0]
     close[21] = [10.5]
     close[23] = [8.5]
-    data = FactorData(qfq_high=_frame(high), qfq_low=_frame(low), qfq_close=_frame(close))
+    data = FactorData(hfq_high=_frame(high), hfq_low=_frame(low), hfq_close=_frame(close))
 
     breakout = donchian_breakout_20(data, {"window": 20})
     assert breakout.iloc[19].isna().all()

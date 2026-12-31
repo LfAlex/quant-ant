@@ -287,7 +287,7 @@ def test_rps_120_is_cross_sectional_percentile() -> None:
         },
         index=dates,
     )
-    result = rps_120(FactorData(qfq_close=close), rps_120._factor_spec.params)
+    result = rps_120(FactorData(hfq_close=close), rps_120._factor_spec.params)
 
     assert result.iloc[:120].isna().all().all()
     last = result.iloc[-1]
@@ -328,7 +328,7 @@ def test_limit_down_reversal_detects_uptrend_reclaim() -> None:
     open_ = close.copy()
     open_.iloc[71, 0] = round(down_close * 0.99, 2)
     close.iloc[71, 0] = round(down_close * 1.05, 2)
-    data = FactorData(qfq_close=close, raw_close=close, raw_open=open_)
+    data = FactorData(hfq_close=close, raw_close=close, raw_open=open_)
 
     result = limit_down_reversal(data, limit_down_reversal._factor_spec.params)
 
@@ -346,7 +346,7 @@ def test_rps_breakout_selects_top_decile_near_high() -> None:
         },
         index=dates,
     )
-    data = FactorData(qfq_close=close)
+    data = FactorData(hfq_close=close)
 
     result = rps_breakout(data, rps_breakout._factor_spec.params)
 

@@ -25,4 +25,25 @@ describe("侧边菜单高亮匹配", () => {
       title: "个股详情",
     });
   });
+
+  it("研究详情页高亮 AI 研究菜单并给出子页标题", () => {
+    expect(navigationForPath("/lab/campaigns/3")).toMatchObject({
+      selectedKey: "/lab",
+      groupKey: "strategy",
+      title: "项目详情",
+    });
+    expect(navigationForPath("/lab/trials/9")).toMatchObject({
+      selectedKey: "/lab",
+      title: "候选详情",
+    });
+  });
+
+  it("发布中心独立高亮，不被 AI 研究详情规则吞掉", () => {
+    expect(navigationForPath("/lab/publish")).toMatchObject({
+      selectedKey: "/lab/publish",
+      groupKey: "strategy",
+      groupLabel: "策略研究",
+      title: "发布中心",
+    });
+  });
 });

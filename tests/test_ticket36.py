@@ -134,29 +134,29 @@ def _prices() -> pd.DataFrame:
             {
                 "date": dates[0].date(),
                 "symbol": "600000.SH",
-                "qfq_open": 10.0,
-                "qfq_close": 10.0,
+                "hfq_open": 10.0,
+                "hfq_close": 10.0,
                 "amount": 1_000.0,
             },
             {
                 "date": dates[1].date(),
                 "symbol": "600000.SH",
-                "qfq_open": 10.2,
-                "qfq_close": 10.5,
+                "hfq_open": 10.2,
+                "hfq_close": 10.5,
                 "amount": 1_500.0,
             },
             {
                 "date": dates[2].date(),
                 "symbol": "600000.SH",
-                "qfq_open": 10.6,
-                "qfq_close": 10.1,
+                "hfq_open": 10.6,
+                "hfq_close": 10.1,
                 "amount": 900.0,
             },
             {
                 "date": dates[3].date(),
                 "symbol": "600000.SH",
-                "qfq_open": 10.0,
-                "qfq_close": 9.9,
+                "hfq_open": 10.0,
+                "hfq_close": 9.9,
                 "amount": 800.0,
             },
         ]
@@ -209,8 +209,8 @@ def _synthetic_market(days: int = 52, seed: int = 36) -> tuple[pd.DataFrame, pd.
             {
                 "date": day.date(),
                 "symbol": "600000.SH",
-                "qfq_open": open_price * (1 + gap),
-                "qfq_close": close_price,
+                "hfq_open": open_price * (1 + gap),
+                "hfq_close": close_price,
                 "amount": float(rng.uniform(500, 2500)),
             }
         )

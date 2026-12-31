@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -26,11 +27,14 @@ from quant.data.minute_store import (
     MinuteStore,
     ParquetMinuteStore,
     create_minute_store,
+    empty_minute_frame,
+    normalize_minute_frame,
     normalize_range,
 )
 from quant.data.minutes import (
     AGGREGATE_PERIODS,
     aggregate_minute_bars,
+    fetch_history_minutes,
     fetch_minute_bars,
     infer_minute_period,
 )
@@ -174,7 +178,7 @@ def build_kline_frame(
     if frame.empty:
         return frame
     if adjust != "raw":
-        engine = AdjustmentEngine(events or [])
+        engine = AdjustmentEngine(events or [], allow_qfq=True)
         adjusted = (
             engine.calculate_qfq(symbol, frame)
             if adjust == "qfq"
@@ -373,7 +377,7 @@ def estimate_chip_distribution(
     frame = _normalize_daily(raw)
     if frame.empty:
         return {"as_of": None, "points": [], "average_cost": None, "profit_ratio_pct": None}
-    adjusted = AdjustmentEngine(events or []).calculate_qfq(symbol, frame)
+    adjusted = AdjustmentEngine(events or [], allow_qfq=True).calculate_qfq(symbol, frame)
     for column in ("open", "high", "low", "close"):
         frame[column] = adjusted[f"qfq_{column}"]
     frame = frame.dropna(subset=["high", "low", "close"]).tail(window).reset_index(drop=True)
@@ -432,11 +436,13 @@ class StockDetailService:
         *,
         minute_store: MinuteStore | None = None,
         indicator_store: IndicatorStore | None = None,
+        history_minutes: Callable[[str, date], pd.DataFrame] | None = None,
     ) -> None:
         self.conn = conn
         self.data_dir = Path(data_dir)
         self.minute_store = minute_store
         self.indicator_store = indicator_store
+        self.history_minutes = history_minutes
 
     def _profile(self, symbol: str) -> dict[str, Any]:
         with self.conn.cursor() as cur:
@@ -734,28 +740,67 @@ class StockDetailService:
         )
         return {"bar": bars[-1], **aligned_kline_view(bars, ma_windows)}
 
-    def intraday(self, symbol: str) -> dict[str, Any]:
+    def intraday(self, symbol: str, day: date | None = None) -> dict[str, Any]:
+        """指定交易日（缺省为最近有数据的一天）的分时点；给不出数据时 points 为空。
+
+        本地分钟库只保留滚动窗口，回看更早日期时按日回退 baostock 5 分钟历史；
+        该结果不回写本地库，避免 1 分钟与 5 分钟混存破坏周期聚合。
+        """
         symbol = symbol.upper()
-        if symbol not in _MARKET_INDEX_SYMBOLS:
+        is_index = symbol in _MARKET_INDEX_SYMBOLS
+        if not is_index:
             self._profile(symbol)
-        frame, source = self._read_minutes(symbol)
-        if frame.empty:
+        try:
+            frame, source = self._read_minutes(symbol)
+        except RuntimeError as exc:
+            if day is None:
+                raise
+            logger.warning("股票 {} 分钟缓存不可用，尝试历史分时回退：{}", symbol, exc)
+            frame, source = empty_minute_frame(), "unavailable"
+        if frame.empty and day is None:
             return {
                 "symbol": symbol,
                 "trade_date": None,
                 "previous_close": None,
                 "points": [],
+                "period": None,
                 "data_mode": "historical",
                 "is_realtime": False,
                 "source": source,
                 "volume_unit": "股",
             }
-        frame = frame.sort_values("datetime").reset_index(drop=True)
-        latest_day = frame["datetime"].iloc[-1].date()
-        frame = frame[frame["datetime"].dt.date == latest_day]
+        if not frame.empty:
+            frame = frame.sort_values("datetime").reset_index(drop=True)
+        target_day = day if day is not None else frame["datetime"].iloc[-1].date()
+        if not frame.empty:
+            frame = frame[frame["datetime"].dt.date == target_day]
         daily = self._raw_daily(symbol)
-        earlier = daily[daily["date"] < latest_day] if not daily.empty else daily
+        earlier = daily[daily["date"] < target_day] if not daily.empty else daily
         previous_close = _number(earlier.iloc[-1]["close"]) if not earlier.empty else None
+        if frame.empty and day is not None and not is_index:
+            fetcher = self.history_minutes or fetch_history_minutes
+            try:
+                history = fetcher(symbol, target_day)
+            except Exception as exc:  # noqa: BLE001 - 历史源失败按无数据处理
+                logger.warning("股票 {} {} 历史分时回退失败：{}", symbol, target_day, exc)
+                history = None
+            if history is not None and not history.empty:
+                frame = normalize_minute_frame(history)
+                source = "baostock"
+        if frame.empty:
+            return {
+                "symbol": symbol,
+                "trade_date": None,
+                "previous_close": previous_close,
+                "points": [],
+                "period": None,
+                "data_mode": "historical",
+                "is_realtime": False,
+                "source": source,
+                "volume_unit": "股",
+            }
+        # 分钟库不记录周期，按当天相邻 bar 间隔回推是 1 分钟还是 5 分钟。
+        period = infer_minute_period(frame)
         points = [
             {
                 "datetime": item.datetime.isoformat(),
@@ -789,9 +834,10 @@ class StockDetailService:
             )
         return {
             "symbol": symbol,
-            "trade_date": latest_day.isoformat(),
+            "trade_date": target_day.isoformat(),
             "previous_close": previous_close,
             "points": points,
+            "period": period,
             "data_mode": "historical",
             "is_realtime": False,
             "source": source,

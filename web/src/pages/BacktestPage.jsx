@@ -313,7 +313,7 @@ function StockDetailDrawer({ open, onClose, stat, trades, name, start, end }) {
           <StockKLineChart
             symbol={stat.symbol}
             period="day"
-            adjust="qfq"
+            adjust="raw"
             realtime={false}
             start={start}
             end={end}

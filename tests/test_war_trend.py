@@ -35,10 +35,10 @@ def _trend_panel(
     close = _frame(closes)
     length = len(closes)
     return FactorData(
-        qfq_close=close,
-        qfq_open=close - open_offset,
-        qfq_high=close + 0.05,
-        qfq_low=close - low_offset,
+        hfq_close=close,
+        hfq_open=close - open_offset,
+        hfq_high=close + 0.05,
+        hfq_low=close - low_offset,
         volume=_frame([1000.0] * (length - 1) + [500.0]),
     )
 
@@ -49,8 +49,8 @@ def test_s19_scores_pullback_with_rps():
     down = [10.0 - 0.02 * i for i in range(days)]
     close = _frame(up, "600000.SH").join(_frame(down, "600001.SH"))
     data = FactorData(
-        qfq_close=close,
-        qfq_open=close - 0.02,
+        hfq_close=close,
+        hfq_open=close - 0.02,
         volume=_frame([1000.0] * (days - 1) + [500.0], "600000.SH").join(
             _frame([1000.0] * (days - 1) + [500.0], "600001.SH")
         ),
@@ -78,9 +78,9 @@ def test_s21_retest_after_breakout():
     highs = [10.2] * 60 + [12.5, 11.5]
     volumes = [1000.0] * 61 + [500.0]
     data = FactorData(
-        qfq_close=_frame(closes),
-        qfq_high=_frame(highs),
-        qfq_low=_frame(lows),
+        hfq_close=_frame(closes),
+        hfq_high=_frame(highs),
+        hfq_low=_frame(lows),
         volume=_frame(volumes),
     )
 
@@ -97,9 +97,9 @@ def test_s21_requires_reclaim():
     highs = [10.2] * 60 + [12.5, 10.2]
     volumes = [1000.0] * 61 + [500.0]
     data = FactorData(
-        qfq_close=_frame(closes),
-        qfq_high=_frame(highs),
-        qfq_low=_frame(lows),
+        hfq_close=_frame(closes),
+        hfq_high=_frame(highs),
+        hfq_low=_frame(lows),
         volume=_frame(volumes),
     )
 
@@ -148,7 +148,7 @@ def test_s28_ma_expansion_spike():
     days = 66
     closes = [10.0] * (days - 1) + [18.0]
     data = _trend_panel(closes, low_offset=0.5)
-    data.qfq_open.iloc[-1, 0] = 10.5
+    data.hfq_open.iloc[-1, 0] = 10.5
 
     result = s28_ma_expansion(data, {})
 

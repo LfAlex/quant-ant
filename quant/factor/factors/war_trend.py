@@ -36,7 +36,7 @@ def _kv(data: FactorData) -> pd.DataFrame:
         "定义：多头排列中回踩MA20的均线趋势低吸满足度分（0—1）。"
         "计算：完整多头排列0.25、|C-MA20|/MA20<2%记0.20、kv<0.8记0.20、收阳或十字记0.15、"
         "RPS120>0.80记0.20，加权求和；历史不足输出NaN，配置用factor_min 0.75门控。"
-        "数据：qfq_close/qfq_open、volume；RPS120为面板内截面百分位。"
+        "数据：hfq_close/hfq_open、volume；RPS120为面板内截面百分位。"
         "判断意义：分数越高代表趋势强、缩量回踩且相对强度居前，用于趋势低吸候选。"
     ),
     category="tech",
@@ -48,7 +48,7 @@ def s19_pullback_signal(data: FactorData, params: dict[str, Any]) -> pd.DataFram
     pullback_pct = float(params.get("pullback_pct", 0.02))
     kv_max = float(params.get("kv_max", 0.8))
     rps_min = float(params.get("rps_min", 0.8))
-    close, open_ = data.qfq_close, data.qfq_open
+    close, open_ = data.hfq_close, data.hfq_open
     if close.empty or open_.empty:
         return pd.DataFrame()
     bull, ma20 = _bull_alignment(close)
@@ -74,7 +74,7 @@ def s19_pullback_signal(data: FactorData, params: dict[str, Any]) -> pd.DataFram
         "定义：突破箱体上轨后3日内回踩确认信号。"
         "计算：上轨取前60日最高价P95（不含当日）；此前1—3日收盘曾突破上轨，"
         "当日最低价距上轨≤1.5%、收盘仍不低于上轨且kv<0.8时输出1，否则0；历史不足输出NaN。"
-        "数据：qfq_high/qfq_low/qfq_close与volume。"
+        "数据：hfq_high/hfq_low/hfq_close与volume。"
         "判断意义：1代表突破后缩量回踩不破，是二次上车点；跌破上轨或放量则不确认。"
     ),
     category="tech",
@@ -87,7 +87,7 @@ def s21_retest_confirm(data: FactorData, params: dict[str, Any]) -> pd.DataFrame
     retest_pct = float(params.get("retest_pct", 0.015))
     lookback = int(params.get("lookback", 3))
     kv_max = float(params.get("kv_max", 0.8))
-    close, low, high = data.qfq_close, data.qfq_low, data.qfq_high
+    close, low, high = data.hfq_close, data.hfq_low, data.hfq_high
     if close.empty or low.empty or high.empty:
         return pd.DataFrame()
     upper = high.rolling(rail_window, min_periods=20).quantile(0.95).shift(1)
@@ -107,7 +107,7 @@ def s21_retest_confirm(data: FactorData, params: dict[str, Any]) -> pd.DataFrame
         "定义：站上年线且年线向上、放量回踩不破的突破信号。"
         "计算：C>MA250且MA250>20日前MA250、kv>1.5、当日最低价回踩至年线上方3%内且收盘仍在年线上，"
         "全部满足输出1，否则0；不足250日历史输出NaN。"
-        "数据：qfq_close/qfq_low与volume。"
+        "数据：hfq_close/hfq_low与volume。"
         "判断意义：1代表年线由平转升后的放量确认，用于长周期趋势启动的右侧介入。"
     ),
     category="tech",
@@ -120,7 +120,7 @@ def s24_yearline_break(data: FactorData, params: dict[str, Any]) -> pd.DataFrame
     slope_lag = int(params.get("slope_lag", 20))
     kv_min = float(params.get("kv_min", 1.5))
     touch_pct = float(params.get("touch_pct", 0.03))
-    close, low = data.qfq_close, data.qfq_low
+    close, low = data.hfq_close, data.hfq_low
     if close.empty or low.empty:
         return pd.DataFrame()
     ma = _ma(close, ma_window)
@@ -140,7 +140,7 @@ def s24_yearline_break(data: FactorData, params: dict[str, Any]) -> pd.DataFrame
         "定义：主升趋势中缩量回踩MA10/MA20且不破前低的信号。"
         "计算：MA20较前日上行、C>MA60、kv<0.7、最低价触及MA10或MA20上方2%内、"
         "收盘不破MA20且最低价高于前10日最低价，全部满足输出1，否则0；历史不足输出NaN。"
-        "数据：qfq_close/qfq_low与volume。"
+        "数据：hfq_close/hfq_low与volume。"
         "判断意义：1代表上升趋势内的缩量承接点，用于低吸加仓而非追高。"
     ),
     category="tech",
@@ -152,7 +152,7 @@ def s25_shrink_pullback(data: FactorData, params: dict[str, Any]) -> pd.DataFram
     kv_max = float(params.get("kv_max", 0.7))
     touch_pct = float(params.get("touch_pct", 0.02))
     prior_window = int(params.get("prior_window", 10))
-    close, low = data.qfq_close, data.qfq_low
+    close, low = data.hfq_close, data.hfq_low
     if close.empty or low.empty:
         return pd.DataFrame()
     ma10, ma20, ma60 = (_ma(close, window) for window in (10, 20, 60))
@@ -175,7 +175,7 @@ def s25_shrink_pullback(data: FactorData, params: dict[str, Any]) -> pd.DataFram
         "定义：均线粘合后首次转完整多头排列的张开度突变信号。"
         "计算：张开度ADX_MA=(max(MA5,MA10,MA20)-min)/MA20×100；5日前<3%、当日>8%，"
         "且当日首次满足MA5>MA10>MA20>MA60（前一日不满足）时输出1，否则0；历史不足输出NaN。"
-        "数据：qfq_close。"
+        "数据：hfq_close。"
         "判断意义：1标识趋势由粘合转向发散的启动日，避免在单日跳变假设下产生未来函数。"
     ),
     category="tech",
@@ -187,7 +187,7 @@ def s28_ma_expansion(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     spread_window = int(params.get("spread_window", 5))
     spread_low = float(params.get("spread_low", 3.0))
     spread_high = float(params.get("spread_high", 8.0))
-    close = data.qfq_close
+    close = data.hfq_close
     if close.empty:
         return pd.DataFrame()
     ma5, ma10, ma20, ma60 = (_ma(close, window) for window in (5, 10, 20, 60))

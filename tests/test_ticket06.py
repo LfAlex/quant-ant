@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from quant.data.adjust import AdjustmentEngine, CorporateEvent
+from quant.data.adjust import AdjustmentEngine, AdjustModeForbidden, CorporateEvent
 from quant.data.query import LocalQueryAdapter
 
 
@@ -75,19 +75,15 @@ def test_get_price_raw(tmp_path):
     assert result.loc[result["date"] == date(2024, 10, 8), "close"].iloc[0] == 1723.0
 
 
-def test_get_price_qfq(tmp_path):
-    """get_price qfq 模式返回前复权价。"""
+def test_get_price_qfq_forbidden(tmp_path):
+    """get_price qfq 模式在回测/研究链路被拒绝。"""
     data_dir, events = _create_test_data(tmp_path)
     mock_conn = MagicMock()
     engine = AdjustmentEngine(events)
     adapter = LocalQueryAdapter(mock_conn, data_dir, engine)
 
-    result = adapter.get_price(["600519.SH"], date(2024, 10, 7), date(2024, 10, 9), adjust="qfq")
-
-    assert len(result) == 3
-    assert "qfq_close" in result.columns
-    # qfq 价格应该存在且为数值
-    assert result["qfq_close"].notna().all()  # type: ignore[union-attr]
+    with pytest.raises(AdjustModeForbidden, match="ADJUST_MODE_FORBIDDEN"):
+        adapter.get_price(["600519.SH"], date(2024, 10, 7), date(2024, 10, 9), adjust="qfq")
 
 
 def test_get_price_hfq(tmp_path):
@@ -295,12 +291,12 @@ def test_edge_case_ex_dividend_day(tmp_path):
         ["600519.SH"],
         date(2024, 10, 7),
         date(2024, 10, 9),
-        adjust="qfq",
+        adjust="hfq",
     )
 
-    # 除权日前后 qfq_close 应该连续
-    qfq_values = result.sort_values("date")["qfq_close"].tolist()
-    for i in range(1, len(qfq_values)):
+    # 除权日前后 hfq_close 应该连续
+    hfq_values = result.sort_values("date")["hfq_close"].tolist()
+    for i in range(1, len(hfq_values)):
         # 相邻日期复权价差异不应超过 20%（正常波动）
-        diff_pct = abs(qfq_values[i] - qfq_values[i - 1]) / qfq_values[i - 1]
+        diff_pct = abs(hfq_values[i] - hfq_values[i - 1]) / hfq_values[i - 1]
         assert diff_pct < 0.2, f"除权日复权价跳变过大：{diff_pct}"

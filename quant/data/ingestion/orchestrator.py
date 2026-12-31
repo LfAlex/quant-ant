@@ -1,9 +1,10 @@
 """主备编排：AkShare 主源优先，失败自动切换 baostock 补源。
 
 编排策略：
-1. 尝试 AkShare 主源
+1. 尝试 AkShare/新浪主源
 2. 主源失败（异常或空数据）→ 记录切换日志 → 尝试 baostock 补源
-3. 补源也失败 → 抛出异常
+3. baostock 也失败 → 尝试腾讯历史日线兜底
+4. 所有可用源都失败 → 抛出异常
 
 所有切换事件记录到 logs/source_switches.jsonl。
 """
@@ -20,6 +21,15 @@ import pandas as pd
 from quant.core.logger import logger
 from quant.data.ingestion.akshare_adapter import AkShareAdapter
 from quant.data.ingestion.baostock_adapter import BaostockAdapter
+from quant.data.ingestion.tencent_adapter import TencentAdapter
+
+
+class EmptyDailyData(ValueError):
+    """数据源可正常访问，但该区间没有 K 线（停牌或尚未发布）。"""
+
+
+class NoDailyDataError(RuntimeError):
+    """所有可达数据源都确认无该区间日线，区别于抓取故障。"""
 
 
 class DailySource(Protocol):
@@ -38,12 +48,22 @@ class SourceOrchestrator:
         primary: DailySource | None = None,
         fallback: DailySource | None = None,
         log_dir: Path | None = None,
+        tencent: DailySource | None = None,
     ) -> None:
+        production_defaults = primary is None and fallback is None and tencent is None
         self.primary = primary or AkShareAdapter()
         self.fallback = fallback or BaostockAdapter()
+        # 显式注入主备源通常是单元测试或对照任务，不隐式访问第三个外网源。
+        self.tencent = TencentAdapter() if production_defaults else tencent
         self.log_dir = log_dir or Path("logs")
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._switch_log = self.log_dir / "source_switches.jsonl"
+
+    def _all_sources_responded_empty(self, fallback_exc: Exception, tencent_exc: Exception) -> bool:
+        """最后一个可达源正常返回空数据，说明当日确实没有 K 线。"""
+        if isinstance(tencent_exc, EmptyDailyData):
+            return True
+        return self.tencent is None and isinstance(fallback_exc, EmptyDailyData)
 
     def fetch_daily(
         self,
@@ -57,7 +77,7 @@ class SourceOrchestrator:
         try:
             df = self.primary.fetch_daily(symbol, start, end)
             if df.empty:
-                raise ValueError(f"{symbol} AkShare 返回空数据")
+                raise EmptyDailyData(f"{symbol} AkShare 返回空数据")
             primary_days = set(pd.to_datetime(df["date"], errors="coerce").dt.date)
             missing_days = (expected_days or set()) - primary_days
             if not missing_days:
@@ -66,12 +86,22 @@ class SourceOrchestrator:
             reason = f"主源缺少 {len(missing_days)} 个预期交易日"
             logger.warning("{} {}，调用 baostock 补齐", symbol, reason)
             self._log_switch(symbol, start, end, "akshare", "baostock", reason)
+            fallback_source = "baostock"
             try:
                 fallback = self._fetch_fallback_nonempty(symbol, start, end)
             except Exception as fallback_exc:
                 logger.error("{} baostock 补全失败：{}", symbol, fallback_exc)
-                self._log_switch(symbol, start, end, "baostock", "failed", str(fallback_exc))
-                return df, "akshare"
+                if self.tencent is None:
+                    self._log_switch(symbol, start, end, "baostock", "failed", str(fallback_exc))
+                    return df, "akshare"
+                try:
+                    fallback = self._fetch_tencent_nonempty(symbol, start, end)
+                    fallback_source = "tencent"
+                    self._log_switch(symbol, start, end, "baostock", "tencent", str(fallback_exc))
+                except Exception as tencent_exc:
+                    logger.error("{} 腾讯补全也失败：{}", symbol, tencent_exc)
+                    self._log_switch(symbol, start, end, "tencent", "failed", str(tencent_exc))
+                    return df, "akshare"
 
             fallback_days = pd.to_datetime(fallback["date"], errors="coerce").dt.date
             supplement = fallback.loc[fallback_days.isin(missing_days)]
@@ -83,7 +113,7 @@ class SourceOrchestrator:
                 .sort_values("date")
                 .reset_index(drop=True)
             )
-            return merged, "akshare+baostock"
+            return merged, f"akshare+{fallback_source}"
         except Exception as exc:
             logger.warning(
                 "{} AkShare 主源失败（{}），切换 baostock 补源",
@@ -96,21 +126,44 @@ class SourceOrchestrator:
                 df = self._fetch_fallback_nonempty(symbol, start, end)
                 return df, "baostock"
             except Exception as fallback_exc:
-                logger.error(
-                    "{} baostock 补源也失败：{}",
-                    symbol,
-                    fallback_exc,
-                )
-                self._log_switch(symbol, start, end, "baostock", "failed", str(fallback_exc))
-                raise RuntimeError(
-                    f"{symbol} 双源均失败：primary={exc!r}, fallback={fallback_exc!r}"
-                ) from fallback_exc
+                logger.error("{} baostock 补源也失败：{}", symbol, fallback_exc)
+                if self.tencent is None:
+                    self._log_switch(symbol, start, end, "baostock", "failed", str(fallback_exc))
+                    raise RuntimeError(
+                        f"{symbol} 双源均失败：primary={exc!r}, fallback={fallback_exc!r}"
+                    ) from fallback_exc
+
+                logger.warning("{} 切换腾讯历史日线兜底", symbol)
+                try:
+                    df = self._fetch_tencent_nonempty(symbol, start, end)
+                except Exception as tencent_exc:
+                    logger.error("{} 腾讯兜底也失败：{}", symbol, tencent_exc)
+                    self._log_switch(symbol, start, end, "tencent", "failed", str(tencent_exc))
+                    if self._all_sources_responded_empty(fallback_exc, tencent_exc):
+                        # 停牌或复牌当日 K 线尚未发布：不是抓取故障，交由上层按空数据跳过。
+                        raise NoDailyDataError(
+                            f"{symbol} 各可达数据源均无 {start} ~ {end} 日线（可能停牌或尚未发布）"
+                        ) from tencent_exc
+                    raise RuntimeError(
+                        f"{symbol} 三源均失败：primary={exc!r}, "
+                        f"fallback={fallback_exc!r}, tencent={tencent_exc!r}"
+                    ) from tencent_exc
+                self._log_switch(symbol, start, end, "baostock", "tencent", str(fallback_exc))
+                return df, "tencent"
 
     def _fetch_fallback_nonempty(self, symbol: str, start: date, end: date) -> pd.DataFrame:
         """请求补源，并将空结果统一转换为补源失败。"""
         df = self.fallback.fetch_daily(symbol, start, end)
         if df.empty:
-            raise ValueError(f"{symbol} baostock 返回空数据")
+            raise EmptyDailyData(f"{symbol} baostock 返回空数据")
+        return df
+
+    def _fetch_tencent_nonempty(self, symbol: str, start: date, end: date) -> pd.DataFrame:
+        if self.tencent is None:
+            raise RuntimeError("未配置腾讯兜底源")
+        df = self.tencent.fetch_daily(symbol, start, end)
+        if df.empty:
+            raise EmptyDailyData(f"{symbol} 腾讯返回空数据")
         return df
 
     def _log_switch(

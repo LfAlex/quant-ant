@@ -97,14 +97,14 @@ def test_strategy_config_keeps_explicit_new_fields_and_validates_params() -> Non
             **BASE_CONFIG,
             "entry_timing": "auction_925",
             "auto_grade": "A",
-            "required_fields": ["qfq_close", "volume"],
+            "required_fields": ["hfq_close", "volume"],
             "params": {"kv_shrink": 0.7},
         }
     )
     payload = config.to_dict()
     assert payload["entry_timing"] == "auction_925"
     assert payload["auto_grade"] == "A"
-    assert payload["required_fields"] == ["qfq_close", "volume"]
+    assert payload["required_fields"] == ["hfq_close", "volume"]
     assert payload["params"] == {"kv_shrink": 0.7}
 
     with pytest.raises(ValueError, match="kv_shink"):

@@ -222,7 +222,7 @@ def _price_panel(days: int = 30) -> pd.DataFrame:
 def test_discover_factory_factors_all_importable():
     specs = discover_factor_specs()
 
-    assert len(specs) == 87
+    assert len(specs) == 89
     names = {spec.name for spec in specs}
     assert {
         "momentum_20",
@@ -400,7 +400,7 @@ def test_bootstrap_compute_store_read_roundtrip(tmp_path: Path):
     bootstrap_factors(conn, discover_factor_specs())
     engine = LocalFactorEngine(conn)
     close = _price_panel()
-    data = FactorData(qfq_close=close)
+    data = FactorData(hfq_close=close)
 
     values = engine.compute_with_preprocess("momentum_20", data)
 
@@ -425,7 +425,7 @@ def test_pipeline_warns_and_reports_unregistered(tmp_path: Path):
     ]
     close = _price_panel()
     backend._build_factor_data = (  # type: ignore[method-assign]
-        lambda symbols, start, end, **kwargs: FactorData(qfq_close=close)
+        lambda symbols, start, end, **kwargs: FactorData(hfq_close=close)
     )
     last = close.index[-1].date()
     ctx = PipelineContext(
@@ -455,7 +455,7 @@ def test_registry_endpoint_exposes_active_counts():
         "factor_id": 1,
         "name": "momentum_20",
         "display_name": "20日动量",
-        "description": "定义：20 日动量。计算：20 日收益。数据：前复权收盘价。判断意义：识别趋势。",
+        "description": "定义：20 日动量。计算：20 日收益。数据：后复权收盘价。判断意义：识别趋势。",
         "category": "tech",
         "func_name": "quant.factor.factors.momentum.momentum_20",
         "version": 2,

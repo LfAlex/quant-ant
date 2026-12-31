@@ -52,7 +52,7 @@ def _confirmed_swing(
         "定义：手册 k=2 摆动高点，用于结构突破与止损锚点。"
         "计算：H_t0 高于左右各2根最高价且满足顶分型方向条件（L_t0 高于左右相邻低点），"
         "在 t0+2 确认日输出1、其余0；窗口不足输出NaN，不回填极值日。"
-        "数据：FactorData.qfq_high/qfq_low前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_low后复权日线面板。"
         "判断意义：1代表此处已确认一个摆动高点，可作为前高或结构止损的锚点。"
     ),
     category="tech",
@@ -62,7 +62,7 @@ def _confirmed_swing(
 )
 def swing_high(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     k = int(params.get("k", 2))
-    high, low = data.qfq_high, data.qfq_low
+    high, low = data.hfq_high, data.hfq_low
     if high.empty or low.empty:
         return pd.DataFrame()
     return _confirmed_swing(high, low, k, top=True).astype(float)  # type: ignore[return-value]
@@ -75,7 +75,7 @@ def swing_high(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：手册 k=2 摆动低点，用于结构止损与回踩判断。"
         "计算：L_t0 低于左右各2根最低价且满足底分型方向条件（H_t0 低于左右相邻高点），"
         "在 t0+2 确认日输出1、其余0；窗口不足输出NaN，不回填极值日。"
-        "数据：FactorData.qfq_high/qfq_low前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_low后复权日线面板。"
         "判断意义：1代表此处已确认一个摆动低点，可作为结构止损或回踩不破的参考位。"
     ),
     category="tech",
@@ -85,7 +85,7 @@ def swing_high(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 )
 def swing_low(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     k = int(params.get("k", 2))
-    high, low = data.qfq_high, data.qfq_low
+    high, low = data.hfq_high, data.hfq_low
     if high.empty or low.empty:
         return pd.DataFrame()
     return _confirmed_swing(low, high, k, top=False).astype(float)  # type: ignore[return-value]
@@ -111,7 +111,7 @@ def box_levels(
     max_height_ratio: float = 0.25,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """箱体上下轨与成立标记，供箱体突破/回归战法复用。"""
-    high, low, close = data.qfq_high, data.qfq_low, data.qfq_close
+    high, low, close = data.hfq_high, data.hfq_low, data.hfq_close
     empty = pd.DataFrame()
     atr = atr_panel(high, low, close)
     if atr.empty:
@@ -158,7 +158,7 @@ def box_levels(
         "定义：以P95(前60日最高价)为上轨、P5(前60日最低价)为下轨的横盘箱体是否成立。"
         "计算：窗口不含当日；上下轨各触及2—5次、触及容差0.5ATR、相邻触及间隔≥5日、"
         "首末触及间隔≥窗口1/3、箱高/中轴<25%时输出1，否则0；窗口不足输出NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close后复权日线面板。"
         "判断意义：1代表价格被限制在窄幅区间，是箱体突破或高抛低吸战法的前提。"
     ),
     category="tech",
@@ -193,7 +193,7 @@ def box_state(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：当日最低价高于前一日最高价，且缺口幅度超过0.5倍ATR14。"
         "计算：L_t-H_{t-1}>0.5×ATR14 输出1，否则0；ATR或前高不足输出NaN。"
         "“3日不回补”是持有条件，不在入场日提前使用未来K线。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close前复权日线面板。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close后复权日线面板。"
         "判断意义：1代表出现有幅度的向上跳空，可用于缺口战法的入场与持有判定。"
     ),
     category="tech",
@@ -204,7 +204,7 @@ def box_state(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 def gap_up(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     atr_window = int(params.get("atr_window", 14))
     atr_mult = float(params.get("atr_mult", 0.5))
-    high, low, close = data.qfq_high, data.qfq_low, data.qfq_close
+    high, low, close = data.hfq_high, data.hfq_low, data.hfq_close
     atr = atr_panel(high, low, close, atr_window)
     if atr.empty:
         return pd.DataFrame()
@@ -220,7 +220,7 @@ def gap_up(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         "定义：首板涨停后短暂回调、缩量且不破首板最低，再起收复首板最高。"
         "计算：首板日起1—5个交易日内，回调期最低价>首板最低、回调期k_v均值<1.0、"
         "当日收盘>首板最高时输出1；窗口内任一条件不满足为0，数据不足为NaN。"
-        "数据：FactorData.qfq_high/qfq_low/qfq_close/volume/raw_close与涨停状态。"
+        "数据：FactorData.hfq_high/hfq_low/hfq_close/volume/raw_close与涨停状态。"
         "判断意义：1代表强趋势中继的N字再起日，用于二波/N字战法入场。"
     ),
     category="tech",
@@ -231,7 +231,7 @@ def gap_up(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 def n_pattern(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     max_days = int(params.get("max_pullback_days", 5))
     kv_max = float(params.get("kv_max", 1.0))
-    high, low, close = data.qfq_high, data.qfq_low, data.qfq_close
+    high, low, close = data.hfq_high, data.hfq_low, data.hfq_close
     if high.empty or low.empty or close.empty:
         return pd.DataFrame()
     kv = volume_factors.kv_prev5(data, {})

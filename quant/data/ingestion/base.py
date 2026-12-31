@@ -85,9 +85,13 @@ def call_with_backoff[T](
     attempts: int = 4,
     base_delay: float = 1.0,
     max_delay: float = 30.0,
+    retry_if: Callable[[Exception], bool] | None = None,
     **kwargs: Any,
 ) -> T:
-    """指数退避重试：1s → 2s → 4s（含 ±30% 抖动）。"""
+    """指数退避重试：1s → 2s → 4s（含 ±30% 抖动）。
+
+    retry_if 返回 False 表示确定性错误（如接口对该标的恒定返回 null），立即抛出。
+    """
     delay = base_delay
     last: Exception | None = None
     for attempt in range(attempts):
@@ -99,11 +103,15 @@ def call_with_backoff[T](
             raise
         except Exception as exc:  # 网络源的异常类型不可枚举，统一兜底
             last = exc
-            if attempt == attempts - 1:
+            if attempt == attempts - 1 or (retry_if is not None and not retry_if(exc)):
                 break
             time.sleep(min(delay, max_delay) * (1 + random.random() * 0.3))
             delay *= 2
-    raise RuntimeError(f"{getattr(fn, '__name__', fn)} 重试 {attempts} 次仍失败") from last
+    raise RuntimeError(
+        f"{getattr(fn, '__name__', fn)} 重试 {attempts} 次仍失败"
+        if last is None or attempt == attempts - 1
+        else f"{getattr(fn, '__name__', fn)} 确定性失败，不再重试"
+    ) from last
 
 
 class RateLimiter:
