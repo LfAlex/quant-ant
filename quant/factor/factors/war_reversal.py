@@ -6,7 +6,7 @@ S26 超跌反弹、S27 缺口回踩、S30 三重滤网、S33 背离。
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -59,7 +59,9 @@ def s26_oversold_rebound(data: FactorData, params: dict[str, Any]) -> pd.DataFra
     cheap = bias.rank(axis=1, pct=True) < bias_pct
     oversold = rsi < (rsi_threshold - 50.0) / 50.0
     bullish = close > open_.reindex_like(close)
-    vol_mean = volume.rolling(vol_window, min_periods=vol_window).mean().shift(1)
+    vol_mean = cast(pd.DataFrame, volume.rolling(vol_window, min_periods=vol_window).mean()).shift(
+        1
+    )
     shrink = volume < vol_ratio * vol_mean
     enough_history = bias.notna().cumsum() >= 250
 

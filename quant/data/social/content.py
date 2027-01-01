@@ -16,7 +16,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 
@@ -146,7 +146,7 @@ def select_detail_targets(
     day = biz_date or datetime.now(SHANGHAI).date()
     top_authors = _top_author_ranks(conn, top_n=max(1, int(author_top_n)))
     attempted = _attempted_today(conn, day)
-    clauses = [
+    clauses: list[LiteralString] = [
         "p.platform = ANY(%s)",
         "p.detail_status IS DISTINCT FROM 'ok'",
     ]
@@ -306,7 +306,7 @@ def annotate_posts(
 ) -> dict[str, int]:
     """读库重标注（正文补采后调用）；整集替换保证幂等。"""
     enabled = [p for p in (platforms or ("taoguba", "ths")) if p]
-    clauses = ["platform = ANY(%s)"]
+    clauses: list[LiteralString] = ["platform = ANY(%s)"]
     params: list[Any] = [enabled]
     if since is not None:
         clauses.append("published_at >= %s")

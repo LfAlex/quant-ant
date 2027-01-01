@@ -13,6 +13,7 @@ from typing import Any
 
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
 from quant.pipeline.service import LOCK_KEY
 
 # 模块导入即进程启动，用于区分"上一代进程遗留的 backend"与"本进程的 backend"。
@@ -132,7 +133,7 @@ def release_lock(
     with conn.cursor() as cur:
         for holder in holders:
             cur.execute("SELECT pg_terminate_backend(%s)", (holder["pid"],))
-            if cur.fetchone()[0]:
+            if require_row(cur.fetchone())[0]:
                 terminated.append(holder["pid"])
         cur.execute(
             """

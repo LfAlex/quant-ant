@@ -340,7 +340,7 @@ function SymbolDrawer({ portfolio, symbolItem, onClose }) {
     paperSymbolTrades(portfolioId, symbol)
       .then((rows) => {
         if (!cancelled) {
-          setTrades(rows || []);
+          setTrades((rows || []).map((row, index) => ({ ...row, key: index })));
         }
       })
       .catch((error) => {
@@ -416,7 +416,7 @@ function SymbolDrawer({ portfolio, symbolItem, onClose }) {
         <Card
           title="K 线买卖点"
           size="small"
-          extra={<Text type="secondary">B 买入 / S 卖出，标注买卖原因</Text>}
+          extra={<Text type="secondary">B 买入 · S 卖出 · T 同日买卖</Text>}
         >
           {loading ? (
             <Spin />
@@ -430,6 +430,7 @@ function SymbolDrawer({ portfolio, symbolItem, onClose }) {
               start={portfolio?.start_date ? shiftDate(portfolio.start_date, -60) : undefined}
               end={portfolio?.end_date || undefined}
               tradeMarkers={trades}
+              fitTradeRange
               showTradeCost
               positionCost={symbolItem.status === "holding" ? symbolItem.avg_cost : null}
             />
@@ -438,7 +439,6 @@ function SymbolDrawer({ portfolio, symbolItem, onClose }) {
         <Card title={`操作明细（${trades.length}）`} size="small">
           <Table
             size="small"
-            rowKey={(record, index) => `${record.trade_date}-${record.side}-${index}`}
             loading={loading}
             dataSource={trades}
             columns={symbolDetailTradeColumns}

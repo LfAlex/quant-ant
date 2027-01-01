@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -16,7 +16,7 @@ from quant.factor.factors import volume as volume_factors
 
 
 def _ma(close: pd.DataFrame, window: int) -> pd.DataFrame:
-    return close.rolling(window, min_periods=window).mean()
+    return cast(pd.DataFrame, close.rolling(window, min_periods=window).mean())
 
 
 def _bull_alignment(close: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:

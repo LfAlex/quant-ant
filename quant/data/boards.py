@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
+from typing import cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -47,12 +48,15 @@ class BoardRefreshSummary:
 
 def pick_industry(frame: pd.DataFrame) -> pd.DataFrame:
     """每股一条行业：优先 L2（半导体），缺失时退 L1（电子）。"""
-    industries = frame[frame["board_type"] == "行业"].copy()
+    industries = cast(pd.DataFrame, frame[frame["board_type"] == "行业"]).copy()
     if industries.empty:
         return industries
-    with_l2 = industries[industries["board_level"] == 2]
+    with_l2 = cast(pd.DataFrame, industries[industries["board_level"] == 2])
     missing = set(industries["symbol"]) - set(with_l2["symbol"])
-    fallback = industries[industries["symbol"].isin(missing) & (industries["board_level"] == 1)]
+    fallback = cast(
+        pd.DataFrame,
+        industries[industries["symbol"].isin(list(missing)) & (industries["board_level"] == 1)],
+    )
     picked = pd.concat([with_l2, fallback], ignore_index=True)
     return picked.drop_duplicates(subset=["symbol"], keep="first")
 
@@ -63,7 +67,7 @@ def _store_sw(conn: Connection, frame: pd.DataFrame) -> int:
             symbol=str(row["symbol"]),
             sw_code=str(row["sw_code"])[:16],
             sw_name=str(row["sw_name"])[:32],
-            effective_date=row["effective_date"],
+            effective_date=cast(date, row["effective_date"]),
             parent_name=(str(row["parent_name"])[:32] if row.get("parent_name") else None),
             source="sw",
         )

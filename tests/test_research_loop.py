@@ -319,7 +319,10 @@ def _rows(conn: psycopg.Connection, query: str, params: tuple[Any, ...] = ()) ->
         return list(cur.fetchall())
 
 
-def test_agent_round_trip(env):
+@pytest.mark.parametrize(
+    ("override", "expected"), [({}, "daily"), ({"rebalance": "weekly"}, "weekly")]
+)
+def test_agent_round_trip(env, override, expected):
     import json
     from types import SimpleNamespace
 
@@ -334,12 +337,13 @@ def test_agent_round_trip(env):
     pg = env["conn"]
     protocol = {
         **PROTOCOL,
+        **override,
         "agent": True,
         "shadow_window": ["2024-10-01", "2024-12-31"],
     }
     pg.execute("UPDATE research_campaign SET protocol=%s", (Jsonb(protocol),))
     pg.execute("""INSERT INTO trade_calendar(cal_date,is_open)
-        VALUES ('2024-06-28',true),('2024-07-01',true)""")
+        VALUES ('2024-06-27',true),('2024-06-28',true),('2024-07-01',true)""")
     pg.execute(
         """INSERT INTO strategy_signal(strategy_id,trade_date,symbol,weight)
         VALUES (%s,'2024-06-28','600000.SH',0.05)""",
@@ -388,7 +392,7 @@ def test_agent_round_trip(env):
     tick()
     tick()
     assert len(prompts) == 1, prompts[-1]["memory"]
-    assert prompts[0]["rebalance"] == "daily"
+    assert prompts[0]["rebalance"] == expected
     observations = prompts[0]["observations"]
     assert observations["by_confirmation"]["True"]["count"] == 1
     assert observations["plan"][0]["target_date"] == "2024-07-01"
@@ -422,7 +426,12 @@ def test_agent_round_trip(env):
         params=ctx,
         runner=run,
     )
-    assert len(calls) == 6 and all(row[2] == "daily" for row in calls)
+    assert sorted(calls) == sorted(
+        (date.fromisoformat(start), date.fromisoformat(end), expected)
+        for key in ("research_window", "select_window", "shadow_window")
+        for start, end in [protocol[key]]
+        for _ in range(2)
+    )
     tick()
     assert prompts[-1]["history"][0]["comparison"]["improved"]
     assert "promotion" not in json.dumps(prompts)
@@ -432,6 +441,50 @@ def test_agent_round_trip(env):
         pg.execute("SELECT metrics->'promotion'->>'eligible' FROM research_metric").fetchone()[0]
         == "true"
     )
+
+
+def test_holiday_plan_replacement_expiry_and_feedback(env):
+    from quant.research_ai.evidence import next_day
+
+    pg, sid = env["conn"], env["strategy_id"]
+    pg.execute("""INSERT INTO trade_calendar(cal_date,is_open)
+        VALUES ('2024-09-30',true), ('2024-10-01',false), ('2024-10-08',true),
+               ('2024-10-09',true), ('2024-10-10',true)""")
+    pg.execute(
+        """INSERT INTO strategy_signal(strategy_id,trade_date,symbol,weight)
+        VALUES (%s,'2024-09-30','600000.SH',0.05)""",
+        (sid,),
+    )
+    for symbol, observed in [
+        ("600000.SH", "2024-10-08"),
+        ("600001.SH", "2024-09-30"),
+        ("600002.SH", "2024-10-09"),
+        ("600003.SH", None),
+        ("600005.SH", "2024-10-01"),
+        ("600006.SH", "invalid"),
+    ]:
+        pg.execute(
+            """INSERT INTO next_day_confirm(strategy_id,trade_date,symbol,realized)
+            VALUES (%s,'2024-09-30',%s,%s)""",
+            (sid, symbol, Jsonb({"next_date": observed, "next_return": 0.03, "passed": True})),
+        )
+    opening = date(2024, 10, 8)
+    for cutoff in (date(2024, 10, 1), date(2024, 10, 6)):
+        holiday = next_day(pg, sid, cutoff)
+        assert holiday["plan"][0]["target_date"] == opening
+        assert not holiday["outcomes"]
+    morning = next_day(pg, sid, opening)
+    assert morning["plan"][0]["symbol"] == "600000.SH"
+    assert [item["symbol"] for item in morning["outcomes"]] == ["600000.SH"]
+    pg.execute(
+        """INSERT INTO strategy_signal(strategy_id,trade_date,symbol,weight)
+        VALUES (%s,'2024-10-08','600004.SH',0.05)""",
+        (sid,),
+    )
+    replacement = next_day(pg, sid, opening)["plan"]
+    assert [item["symbol"] for item in replacement] == ["600004.SH"]
+    assert replacement[0]["target_date"] == date(2024, 10, 9)
+    assert not next_day(pg, sid, date(2024, 10, 10))["plan"]
 
 
 def test_full_loop_preview_publish_rollback(env: dict[str, Any]) -> None:

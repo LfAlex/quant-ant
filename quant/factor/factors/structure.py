@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -123,19 +123,23 @@ def box_levels(
     upper_touch = (high >= upper - tol_atr * atr) & upper.notna() & atr.notna()
     lower_touch = (low <= lower + tol_atr * atr) & lower.notna() & atr.notna()
 
-    def _stats(touch: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:
+    def _stats(touch: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         starts = touch & ~touch.shift(1, fill_value=False)
-        count = starts.astype(float).shift(1).rolling(window, min_periods=1).sum()
+        count = cast(
+            pd.DataFrame, starts.astype(float).shift(1).rolling(window, min_periods=1).sum()
+        )
         positions = _touch_positions(starts)
-        first = positions.shift(1).rolling(window, min_periods=1).min()
-        last = positions.shift(1).rolling(window, min_periods=1).max()
+        first = cast(pd.DataFrame, positions.shift(1).rolling(window, min_periods=1).min())
+        last = cast(pd.DataFrame, positions.shift(1).rolling(window, min_periods=1).max())
         previous = positions.shift(1).ffill()
         rows = np.arange(len(touch.index))[:, None]
         distance = pd.DataFrame(
             rows - previous.to_numpy(), index=touch.index, columns=touch.columns
         )
         bad = starts & (distance < min_gap) & previous.notna()
-        bad_count = bad.astype(float).shift(1).rolling(window, min_periods=1).sum()
+        bad_count = cast(
+            pd.DataFrame, bad.astype(float).shift(1).rolling(window, min_periods=1).sum()
+        )
         return count, last - first, bad_count
 
     up_count, up_span, up_bad = _stats(upper_touch)
@@ -252,7 +256,7 @@ def n_pattern(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         else:
             pull_low = low.shift(1).rolling(lag - 1, min_periods=lag - 1).min()
             pull_ok = (pull_low > low.shift(lag)).fillna(False)
-            shrink = kv.shift(1).rolling(lag - 1, min_periods=lag - 1).mean()
+            shrink = cast(pd.DataFrame, kv.shift(1).rolling(lag - 1, min_periods=lag - 1).mean())
             shrink_ok = (shrink < kv_max).fillna(False)
         signal |= board & pull_ok & shrink_ok & reclaim.fillna(False)
 

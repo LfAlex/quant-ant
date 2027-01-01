@@ -146,7 +146,7 @@ class SelectionConfig(BaseModel):
     top_n: int = Field(default=30, gt=0, le=500)
     max_weight: float = Field(default=1.0, gt=0, le=1)
     turnover_cap: float | None = Field(default=None, gt=0, le=1)
-    weighting: Literal["fixed", "equal", "ic_weighted"] = "fixed"
+    weighting: Literal["fixed", "equal", "ic_weighted", "bandit"] = "fixed"
     ic_lookback_days: int = Field(default=60, ge=5, le=504)
 
 

@@ -15,8 +15,10 @@ import numpy as np
 import pandas as pd
 from psycopg.connection import Connection
 
-from quant.factor.engine import FactorData, LocalFactorEngine
-from quant.factor.registry import get_factor_by_name
+from quant.factor.engine import FactorData, LocalFactorEngine, bar_reference, mask_missing_bar
+from quant.factor.preprocess import apply_preprocess
+from quant.factor.registry import CATEGORY_TECH, get_factor_by_name
+from quant.factor.versions import get_factor_version
 from quant.lineage import (
     FactorLineage,
     StrategyLineage,
@@ -41,6 +43,8 @@ class ReplayService:
         factor_name: str,
         replay_date: date,
         input_data: pd.DataFrame,
+        *,
+        factor_version: int | None = None,
     ) -> tuple[pd.DataFrame, bool]:
         """重放因子计算。
 
@@ -53,23 +57,34 @@ class ReplayService:
             (output, is_consistent): 计算结果和是否一致
         """
         # 获取血缘记录
-        lineage = get_factor_lineage(self.conn, factor_name, replay_date)
+        lineage = get_factor_lineage(
+            self.conn, factor_name, replay_date, factor_version=factor_version
+        )
         if not lineage:
-            raise ValueError(f"No lineage found for {factor_name} on {replay_date}")
+            suffix = f" v{factor_version}" if factor_version is not None else ""
+            raise ValueError(f"No lineage found for {factor_name}{suffix} on {replay_date}")
 
         # 验证输入数据哈希
         input_hash = compute_dataframe_hash(input_data)
         if lineage.input_hash and input_hash != lineage.input_hash:
             return pd.DataFrame(), False
 
-        # 获取因子规格
-        spec = get_factor_by_name(self.conn, factor_name)
-        if not spec:
-            raise ValueError(f"Factor {factor_name} not registered")
-
-        # 重算因子
+        version = get_factor_version(self.conn, factor_name, lineage.factor_version)
+        spec = version.spec
+        func_name = spec.get("func_name")
+        if not func_name:
+            raise ValueError(f"{factor_name} v{lineage.factor_version} 缺少可重放的函数定义")
         factor_data = FactorData(hfq_close=input_data)
-        output = self.engine.compute(factor_name, factor_data)
+        compute = self.engine._load_func(func_name)
+        output = compute(factor_data, dict(lineage.compute_params or spec.get("params") or {}))
+        if not isinstance(output, pd.DataFrame):
+            raise TypeError(f"{factor_name} 因子函数应返回 DataFrame")
+        if "steps" in lineage.preprocess_params:
+            if spec.get("category") == CATEGORY_TECH:
+                output = mask_missing_bar(output, bar_reference(factor_data))
+            steps = lineage.preprocess_params["steps"]
+            if steps:
+                output = apply_preprocess(output, steps, factor_data)
 
         # 验证输出哈希
         output_hash = compute_dataframe_hash(output)
@@ -111,12 +126,13 @@ class ReplayService:
         factor_results = {}
         all_consistent = True
 
-        for factor_name, _factor_version in lineage.factor_versions.items():
+        for factor_name, factor_version in lineage.factor_versions.items():
             if factor_name not in input_data:
+                all_consistent = False
                 continue
 
             output, is_consistent = self.replay_factor(
-                factor_name, replay_date, input_data[factor_name]
+                factor_name, replay_date, input_data[factor_name], factor_version=factor_version
             )
             factor_results[factor_name] = output
             if not is_consistent:

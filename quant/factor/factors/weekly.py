@@ -7,10 +7,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
+from quant.core.numeric import normalized_dates
 from quant.factor.engine import FactorData, register_factor_decorator
 from quant.factor.indicators import seeded_ema, wilder_rsi
 
@@ -24,8 +25,8 @@ def weekly_bars(close: pd.DataFrame) -> pd.DataFrame:
     if close.empty:
         return pd.DataFrame()
     frame = close.copy()
-    frame.index = pd.DatetimeIndex(pd.to_datetime(frame.index)).normalize()
-    periods = frame.index.to_period("W-FRI")
+    frame.index = normalized_dates(pd.to_datetime(frame.index))
+    periods = pd.DatetimeIndex(frame.index).to_period("W-FRI")
     weekly = frame.groupby(periods).last()
     week_end = pd.Series(frame.index, index=frame.index).groupby(periods).max()
     weekly.index = pd.DatetimeIndex(week_end.to_numpy())
@@ -34,7 +35,7 @@ def weekly_bars(close: pd.DataFrame) -> pd.DataFrame:
 
 def _to_daily(weekly: pd.DataFrame | pd.Series, daily_index: pd.Index) -> pd.DataFrame | pd.Series:
     """周线值后移一根日线再映射，周五收盘前不可见当周值。"""
-    target = pd.DatetimeIndex(pd.to_datetime(daily_index)).normalize()
+    target = normalized_dates(pd.to_datetime(daily_index))
     aligned = weekly.reindex(target, method="ffill")
     aligned.index = daily_index
     return aligned.shift(1)
@@ -65,7 +66,7 @@ def weekly_hist_pos(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         return pd.DataFrame()
     diff = weekly.apply(lambda col: _ema(col, fast) - _ema(col, slow))
     dea = diff.apply(lambda col: _ema(col, signal))
-    hist = 2 * (diff - dea)
+    hist = cast(pd.DataFrame, diff).sub(cast(pd.DataFrame, dea)).mul(2)
     daily = _to_daily(hist, close.index)
     positive = (daily > 0).astype(float).where(daily.notna())
     positive.index = close.index
@@ -93,7 +94,7 @@ def weekly_ma30_above(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     weekly = weekly_bars(close)
     if weekly.empty:
         return pd.DataFrame()
-    ma = weekly.rolling(window, min_periods=window).mean()
+    ma = cast(pd.DataFrame, weekly.rolling(window, min_periods=window).mean())
     signal = (weekly > ma).astype(float).where(ma.notna())
     values = _to_daily(signal, close.index)
     values.index = close.index

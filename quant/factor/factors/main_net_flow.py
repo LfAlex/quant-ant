@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -51,7 +51,7 @@ def main_net_flow_5d(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     if flow.empty or circ_mv.empty:
         return pd.DataFrame()
 
-    cum_flow = flow.rolling(window=window).sum()  # type: ignore[union-attr]
+    cum_flow = cast(pd.DataFrame, flow.rolling(window=window).sum())
     result = cum_flow / circ_mv.replace(0, np.nan)
 
     cutoff = result.index.max() - timedelta(days=DATA_WINDOW_DAYS)

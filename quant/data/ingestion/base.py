@@ -12,10 +12,12 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import pandas as pd
 from pydantic import BaseModel
+
+from quant.core.numeric import numeric_series
 
 
 class FinancialReport(BaseModel):
@@ -160,10 +162,10 @@ def _install_requests_timeout(seconds: float) -> None:
         return
     original = session_cls.request
 
-    def request(self, method, url, **kwargs):
-        if kwargs.get("timeout") is None:
+    def request(self, method, url, *args, **kwargs):
+        if len(args) < 7 and kwargs.get("timeout") is None:
             kwargs["timeout"] = seconds
-        return original(self, method, url, **kwargs)
+        return original(self, method, url, *args, **kwargs)
 
     setattr(request, _REQUEST_TIMEOUT_MARK, True)
     session_cls.request = request
@@ -243,8 +245,8 @@ def check_turnover_fraction(
     A 股单日换手率不可能超过 100%，也不可能为负：越界就是口径破了，
     报错让它炸在入库，而不是写进库再让市值过滤悄悄淘汰标的。
     """
-    numeric = pd.to_numeric(values, errors="coerce")
-    bad = numeric[(numeric < 0) | (numeric > 1)]
+    numeric = numeric_series(values)
+    bad = cast(pd.Series, numeric[(numeric < 0) | (numeric > 1)])
     if not bad.empty:
         sample = "、".join(f"{value:.4f}" for value in bad.head(3))
         raise ValueError(

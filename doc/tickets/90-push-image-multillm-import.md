@@ -4,8 +4,10 @@
 
 **Blocked by:** 41（LLM 客户端）、60（通知平台）、66（自选股导入）
 
-**Status:** open（未开工）
-**Triage:** ready-for-agent
+**Status:** in-progress
+**Triage:** in-progress
+
+离线 PNG 渲染成功，企微及钉钉回退通过模拟验证。真实收图和本机 Ollama 仍待验。 [验收记录](../local-validation-20261231.md)
 
 ## 改动点
 
@@ -18,6 +20,6 @@
 - [ ] 图片推送：装 playwright 后钉钉收到图片消息；未配置收到文本且链路不失败
 - [ ] 多模型：切换 provider 回退路径正确；ollama 离线完成一次解释；默认配置行为不变
 - [ ] xlsx/截图导入测试：正常、乱格式、空表、识别失败四路
-- [ ] 截图识别结果必须经人工确认入库，无静默写入
+- [x] 截图识别结果必须经人工确认入库，无静默写入
 - [ ] 全部功能缺依赖/未配置时降级不阻断
-- [ ] `ruff check` 通过
+- [x] `ruff check` 通过

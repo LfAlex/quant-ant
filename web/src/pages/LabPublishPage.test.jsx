@@ -183,6 +183,17 @@ describe("发布中心", () => {
     labRollback.mockResolvedValue({ ...PUBLISH_RESULT, version: 4, mode: "rollback" });
   });
 
+  it("回填缺失时显示因子及版本并阻止审批和提交", async () => {
+    const { container } = renderPage();
+    const message = "momentum_20 v2 回填未覆盖协议区间";
+    await preparePreview(container, {
+      ...PREVIEW_OK, blocking: [{ code: "BACKFILL_INCOMPLETE", message }],
+    });
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /生成审批单/ }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: /执行发布/ }).disabled).toBe(true);
+  });
+
   it("试发布展示 diff 与阻断项，阻断时禁止审批和发布", async () => {
     const { container } = renderPage();
     await preparePreview(container, {
@@ -309,7 +320,7 @@ describe("发布中心", () => {
 
     expect(await screen.findByText("配置 diff")).toBeTruthy();
     expect(screen.queryByText("配置路径")).toBeNull();
-    const headers = document.querySelectorAll(".ant-collapse-header");
+    const headers = document.querySelectorAll(".publish-diff .ant-collapse-header");
     expect(headers.length).toBe(2);
     expect(headers[0].textContent).toContain("selection.top_n");
     fireEvent.click(headers[0]);

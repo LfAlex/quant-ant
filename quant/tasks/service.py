@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
-from typing import Any, cast
+from typing import Any, LiteralString, cast
 
 from psycopg import sql
 from psycopg.connection import Connection
@@ -22,6 +22,7 @@ TASK_KINDS = (
     "replay_ingest",
     "board_refresh",
     "index_refresh",
+    "anchor_check",
     "social_ingest",
     "social_watch",
     "walk_forward",
@@ -32,12 +33,12 @@ ACTIVE_STATUSES = ("queued", "running", "cancelling", "paused")
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "abandoned")
 
 
-def _validate_alias(alias: str) -> None:
+def _validate_alias(alias: LiteralString) -> None:
     if alias not in {"t", "task_run", "dependency"}:
         raise ValueError("非法任务表别名")
 
 
-def _target_range(alias: str) -> tuple[str, str]:
+def _target_range(alias: LiteralString) -> tuple[LiteralString, LiteralString]:
     """按 start/end、trade_date/end、上海时区执行日依次推导覆盖范围。"""
     _validate_alias(alias)
     fallback = f"COALESCE({alias}.params->>'trade_date', {alias}.params->>'end')"
@@ -56,7 +57,7 @@ def _target_range(alias: str) -> tuple[str, str]:
     return start, end
 
 
-def _dependency_execution_exists(alias: str) -> str:
+def _dependency_execution_exists(alias: LiteralString) -> LiteralString:
     _validate_alias(alias)
     target_start, target_end = _target_range(alias)
     dependency_start, dependency_end = _target_range("dependency")
@@ -69,7 +70,7 @@ def _dependency_execution_exists(alias: str) -> str:
     )"""
 
 
-def _dependency_satisfied(alias: str) -> str:
+def _dependency_satisfied(alias: LiteralString) -> LiteralString:
     """每一个快照前置都存在覆盖本任务目标范围的成功执行。"""
     _validate_alias(alias)
     return f"""NOT EXISTS (
@@ -79,7 +80,7 @@ def _dependency_satisfied(alias: str) -> str:
     )"""
 
 
-def _dependency_ids(alias: str) -> str:
+def _dependency_ids(alias: LiteralString) -> LiteralString:
     _validate_alias(alias)
     return f"""COALESCE((
       SELECT array_agg(rd.dependency_definition_id ORDER BY rd.dependency_definition_id)
@@ -87,7 +88,7 @@ def _dependency_ids(alias: str) -> str:
     ), ARRAY[]::bigint[])"""
 
 
-def _task_select(where: str = "") -> str:
+def _task_select(where: LiteralString = "") -> LiteralString:
     satisfied = _dependency_satisfied("t")
     waiting = f"(t.status = 'queued' AND NOT {satisfied})"
     target_start, target_end = _target_range("t")

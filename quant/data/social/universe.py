@@ -15,6 +15,7 @@ from typing import Any
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.core.db import require_row
 from quant.core.logger import logger
 
 _SYMBOL_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$")
@@ -29,7 +30,7 @@ def _retention_cutoff(conn: Connection, trade_date: date, keep_days: int) -> dat
     keep = max(1, int(keep_days))
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('trade_calendar')")
-        if cur.fetchone()[0] is not None:
+        if require_row(cur.fetchone())[0] is not None:
             cur.execute(
                 """
                 SELECT cal_date FROM trade_calendar

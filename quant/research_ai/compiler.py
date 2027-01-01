@@ -165,7 +165,10 @@ def _patch_ops(ops: Sequence[PatchOp | Mapping[str, Any]]) -> list[PatchOp]:
         if isinstance(item, PatchOp):
             patches.append(item)
         else:
-            patches.append(PatchOp(str(item["op"]), str(item["path"]), item.get("value")))
+            op = str(item["op"])
+            if op != "set" and op != "unset":
+                raise ValueError(f"未知补丁操作 {op}")
+            patches.append(PatchOp(op, str(item["path"]), item.get("value")))
     return patches
 
 

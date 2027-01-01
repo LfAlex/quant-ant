@@ -13,7 +13,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -313,13 +313,14 @@ def validate_ast(
                         f"窗口数超过 {MAX_WINDOWS}",
                         path=arg_path,
                     )
-            elif spec == "k":
-                if not _is_num(arg) or not (MIN_WINSORIZE_K <= float(arg) <= MAX_WINSORIZE_K):
-                    raise DslError(
-                        "INVALID_VALUE",
-                        f"winsorize 的 k 须在 {MIN_WINSORIZE_K:g}-{MAX_WINSORIZE_K:g}",
-                        path=arg_path,
-                    )
+            elif spec == "k" and (
+                not _is_num(arg) or not (MIN_WINSORIZE_K <= float(arg) <= MAX_WINSORIZE_K)
+            ):
+                raise DslError(
+                    "INVALID_VALUE",
+                    f"winsorize 的 k 须在 {MIN_WINSORIZE_K:g}-{MAX_WINSORIZE_K:g}",
+                    path=arg_path,
+                )
 
         base = max(lookbacks) if lookbacks else 1
         if "window" in signature:
@@ -386,14 +387,17 @@ def _decay_linear(frame: pd.DataFrame, window: int) -> pd.DataFrame:
 
     weights = np.arange(1, window + 1, dtype=float)
     weights /= weights.sum()
-    return frame.rolling(window).apply(lambda values: float(np.dot(values, weights)), raw=True)
+    return cast(
+        pd.DataFrame,
+        frame.rolling(window).apply(lambda values: float(np.dot(values, weights)), raw=True),
+    )
 
 
 def _ts_rank(frame: pd.DataFrame, window: int) -> pd.DataFrame:
     def last_rank(values: Any) -> float:
         return float(pd.Series(values).rank(pct=True).iloc[-1])
 
-    return frame.rolling(window).apply(last_rank, raw=True)
+    return cast(pd.DataFrame, frame.rolling(window).apply(last_rank, raw=True))
 
 
 def _zscore(frame: pd.DataFrame) -> pd.DataFrame:
@@ -449,30 +453,31 @@ def _build(
     def op_node(frames: Mapping[str, pd.DataFrame], industry: Mapping[str, str] | None):
         values = [child(frames, industry) for child in children]
         first = values[0]
-        if op == "ts_mean":
-            return first.rolling(window).mean()
-        if op == "ts_std":
-            return first.rolling(window).std()
-        if op == "ts_sum":
-            return first.rolling(window).sum()
-        if op == "ts_min":
-            return first.rolling(window).min()
-        if op == "ts_max":
-            return first.rolling(window).max()
-        if op == "ts_rank":
-            return _ts_rank(first, window)
-        if op == "ts_delay":
-            return first.shift(window)
-        if op == "ts_delta":
-            return first.diff(window)
-        if op == "ts_pct_change":
-            return first.pct_change(window, fill_method=None)
-        if op == "decay_linear":
-            return _decay_linear(first, window)
-        if op == "ts_corr":
-            return first.rolling(window).corr(values[1])
-        if op == "ts_cov":
-            return first.rolling(window).cov(values[1])
+        if window is not None:
+            if op == "ts_mean":
+                return first.rolling(window).mean()
+            if op == "ts_std":
+                return first.rolling(window).std()
+            if op == "ts_sum":
+                return first.rolling(window).sum()
+            if op == "ts_min":
+                return first.rolling(window).min()
+            if op == "ts_max":
+                return first.rolling(window).max()
+            if op == "ts_rank":
+                return _ts_rank(first, window)
+            if op == "ts_delay":
+                return first.shift(window)
+            if op == "ts_delta":
+                return first.diff(window)
+            if op == "ts_pct_change":
+                return first.pct_change(window, fill_method=None)
+            if op == "decay_linear":
+                return _decay_linear(first, window)
+            if op == "ts_corr":
+                return first.rolling(window).corr(values[1])
+            if op == "ts_cov":
+                return first.rolling(window).cov(values[1])
         if op == "rank":
             return first.rank(axis=1, pct=True)
         if op == "zscore":

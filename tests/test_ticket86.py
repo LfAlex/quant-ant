@@ -184,7 +184,12 @@ def test_factory_trend_presets_drop_fixed_r_take_profit_and_use_ratchet() -> Non
 
 
 def test_legacy_config_still_uses_single_mode_order_and_no_committee_events() -> None:
-    bars = _bars({(10, "600000.SH"): {"open": 9.5, "high": 9.6, "low": 8.8, "close": 9.2}})
+    bars = _bars(
+        {
+            (9, "600000.SH"): {"close": 9.9},
+            (10, "600000.SH"): {"open": 9.5, "high": 9.6, "low": 8.92, "close": 9.2},
+        }
+    )
     result = _run(bars, ExitRules(stop_loss=0.10))
 
     sells = _sells(result)
@@ -194,6 +199,13 @@ def test_legacy_config_still_uses_single_mode_order_and_no_committee_events() ->
     payload = result.to_dict()
     assert payload["events"] == []
     assert payload["exit_reasons"] == {"stop_loss": 1}
+
+
+def test_stop_at_limit_down_cannot_fill() -> None:
+    bars = _bars({(10, "600000.SH"): {"open": 9.5, "high": 9.6, "low": 9.0, "close": 9.2}})
+    result = _run(bars, ExitRules(stop_loss=0.10))
+    assert not _sells(result)
+    assert result.blocked["limit"] == 1
 
 
 # ---- ma_break ----

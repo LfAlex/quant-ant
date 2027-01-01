@@ -27,6 +27,7 @@ from quant.core.version import code_version
 from quant.llm.client import ChatClient, ChatResult
 from quant.llm.evidence import EvidenceError, EvidencePack, build_evidence
 from quant.llm.prompt import SYSTEM_PROMPT, build_user_prompt
+from quant.llm.routing import RoutedChat, providers
 from quant.llm.store import load_cached_analysis, save_analysis
 from quant.reporting.decision import load_decision
 
@@ -205,13 +206,13 @@ class Analyst:
 
     @property
     def available(self) -> bool:
-        return self.enabled and (self._client is not None or bool(self.api_key))
+        return self.enabled and (self._client is not None or bool(self.api_key or providers()))
 
     def analyze(self, pack: EvidencePack) -> AnalysisResult:
         evidence_hash = pack.evidence_hash
         if not self.enabled:
             return self._fallback(pack, STATUS_DISABLED, error="disabled")
-        if self._client is None and not self.api_key:
+        if self._client is None and not self.api_key and not providers():
             return self._fallback(pack, STATUS_DISABLED, error="no_api_key")
 
         cached = self._load_cached(pack, evidence_hash)
@@ -314,7 +315,7 @@ class Analyst:
             if isinstance(raw, ChatResult):
                 return raw
             return ChatResult(text=str(raw), model=self.model, latency_ms=0)
-        client = ChatClient(
+        client = RoutedChat(
             api_key=self.api_key or "",
             base_url=self.base_url,
             model=self.model,

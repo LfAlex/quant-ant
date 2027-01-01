@@ -32,6 +32,7 @@ from quant.agent.tools import TOOLS, ToolContext, openai_tools, run_tool
 from quant.core.db import get_conn
 from quant.core.jsonutil import jsonable
 from quant.llm.client import ChatClient, ChatResult
+from quant.llm.routing import RoutedChat, providers
 
 STATUS_OK = "ok"
 STATUS_BUDGET = "budget_exceeded"
@@ -121,7 +122,7 @@ class Agent:
 
     @property
     def available(self) -> bool:
-        return self.enabled and (self._client is not None or bool(self.api_key))
+        return self.enabled and (self._client is not None or bool(self.api_key or providers()))
 
     def chat(self, message: str, *, session_id: str | None = None) -> dict[str, Any]:
         text = (message or "").strip()
@@ -352,7 +353,7 @@ class Agent:
                 max_tokens=max_tokens,
                 tools=openai_tools(),
             )
-        client = ChatClient(
+        client = RoutedChat(
             api_key=self.api_key or "",
             base_url=self.base_url,
             model=self.model,

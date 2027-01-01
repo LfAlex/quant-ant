@@ -18,12 +18,12 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any, LiteralString, Protocol
 
 from fastapi import Depends, HTTPException, Request
 from psycopg.rows import dict_row
 
-from quant.core.db import get_conn
+from quant.core.db import get_conn, require_row
 from quant.core.logger import logger
 
 SESSION_COOKIE = "quant_session"
@@ -128,6 +128,7 @@ login_throttle = LoginThrottle()
 
 
 class AuthStore(Protocol):
+    def count_active_supers(self) -> int: ...
     def find_user(self, username: str) -> dict[str, Any] | None: ...
     def session_user(self, token_hash: str) -> dict[str, Any] | None: ...
     def touch_session(self, token_hash: str) -> None: ...
@@ -335,12 +336,17 @@ class PgAuthStore:
                 """,
                 (username, display_name, password_hash, role_id),
             )
-            user_id = cur.fetchone()["user_id"]
+            user_id = require_row(cur.fetchone())["user_id"]
         return self._user_row(user_id)
 
     def update_user(self, user_id: int, fields: Mapping[str, Any]) -> dict[str, Any]:
-        allowed = {"display_name", "role_id", "is_active", "must_change_password"}
-        updates = {key: value for key, value in fields.items() if key in allowed}
+        allowed: tuple[LiteralString, ...] = (
+            "display_name",
+            "role_id",
+            "is_active",
+            "must_change_password",
+        )
+        updates: dict[LiteralString, Any] = {key: fields[key] for key in allowed if key in fields}
         if updates:
             assignments = ", ".join(f"{key} = %s" for key in updates)
             with self._cursor() as cur:
@@ -406,7 +412,7 @@ class PgAuthStore:
                 "RETURNING role_id",
                 (code, name, description),
             )
-            role_id = cur.fetchone()["role_id"]
+            role_id = require_row(cur.fetchone())["role_id"]
         return self.get_role(role_id)
 
     def update_role(self, role_id: int, name: str, description: str) -> dict[str, Any]:
@@ -440,8 +446,8 @@ class PgAuthStore:
             return [dict(row) for row in cur.fetchall()]
 
     def update_menu(self, menu_id: int, fields: Mapping[str, Any]) -> dict[str, Any]:
-        allowed = {"label", "visible", "sort", "group_sort"}
-        updates = {key: value for key, value in fields.items() if key in allowed}
+        allowed: tuple[LiteralString, ...] = ("label", "visible", "sort", "group_sort")
+        updates: dict[LiteralString, Any] = {key: fields[key] for key in allowed if key in fields}
         if updates:
             assignments = ", ".join(f"{key} = %s" for key in updates)
             with self._cursor() as cur:
@@ -493,7 +499,7 @@ class PgAuthStore:
                 "SELECT count(*) AS n FROM app_user u JOIN app_role r USING (role_id) "
                 "WHERE r.is_super AND u.is_active"
             )
-            return int(cur.fetchone()["n"])
+            return int(require_row(cur.fetchone())["n"])
 
     def claim_legacy_data(self, admin_user_id: int) -> dict[str, int]:
         """把存量无主个人数据认领给初始超管；训练 owner_key='local' 一并迁移。"""
@@ -516,11 +522,11 @@ class PgAuthStore:
                 "SELECT count(*) AS n FROM kline_training_career_account WHERE owner_key = %s",
                 (owner,),
             )
-            has_target = int(cur.fetchone()["n"]) > 0
+            has_target = int(require_row(cur.fetchone())["n"]) > 0
             cur.execute(
                 "SELECT count(*) AS n FROM kline_training_career_account WHERE owner_key = 'local'",
             )
-            has_local = int(cur.fetchone()["n"]) > 0
+            has_local = int(require_row(cur.fetchone())["n"]) > 0
             counts["kline_training_career_account"] = 0
             if has_local:
                 if not has_target:

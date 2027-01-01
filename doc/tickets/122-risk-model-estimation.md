@@ -4,8 +4,10 @@
 
 **Blocked by:** 92, 96
 
-**Status:** deferred（M5；先用于归因与残差 IC，再开风险约束）
-**Triage:** deferred
+**Status:** in-progress
+**Triage:** in-progress
+
+合成数据已验证估计和版本读写，历史样本外统计待验。 [验收记录](../local-validation-20261231.md)
 
 ## 背景
 
@@ -28,11 +30,11 @@
 ## 验收
 
 - [ ] 偏差统计量在 0.90–1.10（随机 200 个组合）
-- [ ] 新股 Beta 用行业中位数，财务缺失按规则填补并记 `imputed`
+- [x] 新股 Beta 用行业中位数，财务缺失按规则填补并记 `imputed`
 - [ ] 四项修正开关可配，关掉后偏差统计量变差
-- [ ] 不足 24 个月标记 degraded，风险约束被拒
-- [ ] 版本与产物哈希可复现
-- [ ] 相关测试与 `ruff check` 通过
+- [x] 不足 24 个月标记 degraded，风险约束被拒
+- [x] 版本与产物哈希可复现
+- [x] 相关测试与 `ruff check` 通过
 
 ## 延后说明
 

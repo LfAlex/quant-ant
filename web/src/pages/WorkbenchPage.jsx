@@ -39,6 +39,7 @@ const TEMPLATES = [
   { value: "daily_pipeline", label: "日终主链路" },
   { value: "board_refresh", label: "板块归属刷新" },
   { value: "index_refresh", label: "大盘指数刷新" },
+  { value: "anchor_check", label: "沪深300等权锚点" },
   { value: "social_ingest", label: "社区舆情采集" },
   { value: "social_watch", label: "博主发言监听" },
   { value: "walk_forward", label: "策略复验（walk-forward）" },

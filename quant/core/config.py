@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     database_url: str = Field(description="PostgreSQL DSN")
     data_dir: Path = Path("data")
     log_level: str = "INFO"
+    backtest_cost_limit: float = Field(default=0.20, gt=0, allow_inf_nan=False)
+    backtest_cost_strict: bool = False
     timezone: str = "Asia/Shanghai"
     dingtalk_webhook_url: str | None = None
     dingtalk_secret: str | None = None
@@ -82,7 +84,13 @@ class Settings(BaseSettings):
     social_lookback_days: int = 3
     # AI 研究（票 111）：总开关默认关闭，关闭时 /api/lab 全部 503
     research_ai_enabled: bool = False
+    research_shadow_enabled: bool = False
+    rollout_enabled: bool = False
+    rollout_max_targets: int = Field(default=50, ge=1, le=500)
+    rollout_include_cross_owner: bool = False
+    rollout_allow_atomic: bool = False
     research_model_enabled: bool = False
+    research_publish_enabled: bool = False
     research_input_cny_per_million: float = Field(default=0, ge=0, allow_inf_nan=False)
     research_output_cny_per_million: float = Field(default=0, ge=0, allow_inf_nan=False)
     # AI 研究试验 worker（票 109）：并发 1、单任务超时 1800 秒，超时即失败不留 running

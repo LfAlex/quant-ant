@@ -4,8 +4,10 @@
 
 **Blocked by:** 109, 124
 
-**Status:** deferred（M6；前两层自动调参稳定运行后再评估）
-**Triage:** deferred
+**Status:** done
+**Triage:** done
+
+S21 历史样本已通过同一撮合引擎完成三次训练。行为克隆 R² 为 -4.28，状态为 observing，不能发布。 [验收记录](../local-validation-20261231.md)
 
 ## 背景
 
@@ -28,12 +30,12 @@
 
 ## 验收
 
-- [ ] 全样本标准化被检测为泄漏，滚动标准化通过
-- [ ] 训练/验证/测试按时间切分且 purge/embargo 生效
-- [ ] `bc_r2<0.3` 时只能 `observing`，发布被拒
-- [ ] `eff_trials` 写入并在报告注明口径
-- [ ] RL 候选无法走正常发布，只能影子
-- [ ] 相关测试与 `ruff check` 通过
+- [x] 全样本标准化被检测为泄漏，滚动标准化通过
+- [x] 训练/验证/测试按时间切分且 purge/embargo 生效
+- [x] `bc_r2<0.3` 时只能 `observing`，发布被拒
+- [x] `eff_trials` 写入并在报告注明口径
+- [x] RL 候选无法走正常发布，只能影子
+- [x] 相关测试与 `ruff check` 通过
 
 ## 延后说明
 

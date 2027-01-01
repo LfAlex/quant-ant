@@ -18,9 +18,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
+
+from quant.core.numeric import numeric_series
 
 _PRICE_TOL = 0.005  # 半个最小价位，用于价格相等判断
 _LEVEL_PATTERN = re.compile(r"^(bid|ask)_price_(\d+)$")
@@ -47,7 +49,7 @@ def _to_timestamp(value: Any) -> pd.Timestamp:
     timestamp = pd.Timestamp(value)
     if timestamp.tzinfo is not None:
         timestamp = timestamp.tz_convert(_TIMEZONE).tz_localize(None)
-    return timestamp
+    return cast(pd.Timestamp, timestamp)
 
 
 def _require_columns(frame: pd.DataFrame, required: Sequence[str], path: Path | None) -> None:
@@ -107,17 +109,17 @@ def load_trades(path: str | Path) -> pd.DataFrame:
     frame = _normalize_common(frame)
     if "side" not in frame.columns:
         frame["side"] = None
-    frame["price"] = pd.to_numeric(frame["price"], errors="raise").astype(float)
-    frame["volume"] = pd.to_numeric(frame["volume"], errors="raise").astype(float)
+    frame["price"] = numeric_series(frame["price"], errors="raise").astype(float)
+    frame["volume"] = numeric_series(frame["volume"], errors="raise").astype(float)
     return frame.sort_values(["datetime", "symbol"]).reset_index(drop=True)
 
 
 def _empty_snapshots() -> pd.DataFrame:
-    return pd.DataFrame(columns=SNAPSHOT_COLUMNS)
+    return pd.DataFrame(columns=pd.Index(SNAPSHOT_COLUMNS))
 
 
 def _empty_trades() -> pd.DataFrame:
-    return pd.DataFrame(columns=TRADE_COLUMNS)
+    return pd.DataFrame(columns=pd.Index(TRADE_COLUMNS))
 
 
 def empty_l2_day(trade_date: date, symbol: str, *, synthetic: bool = False) -> L2Day:
@@ -278,10 +280,16 @@ def load_l2_day(
 
     if symbol is not None:
         symbol = symbol.upper()
-        snapshots = snapshots[snapshots["symbol"] == symbol].reset_index(drop=True)
-        trades = trades[trades["symbol"] == symbol].reset_index(drop=True)
+        snapshots = cast(pd.DataFrame, snapshots.loc[snapshots["symbol"] == symbol, :]).reset_index(
+            drop=True
+        )
+        trades = cast(pd.DataFrame, trades.loc[trades["symbol"] == symbol, :]).reset_index(
+            drop=True
+        )
 
-    stamp_series = [s for s in (snapshots["datetime"], trades["datetime"]) if not s.empty]
+    stamp_series = [
+        cast(pd.Series, frame["datetime"]) for frame in (snapshots, trades) if not frame.empty
+    ]
     if not stamp_series:
         raise L2DataError(f"L2 数据过滤后为空（symbol={symbol}, trade_date={trade_date}）")
     timestamps = pd.concat(stamp_series, ignore_index=True)
@@ -289,11 +297,16 @@ def load_l2_day(
     if trade_date is not None:
         target_date = pd.Timestamp(trade_date).date()
         mask = timestamps.map(lambda ts: ts.date()) == target_date
-        snapshots = snapshots[snapshots["datetime"].map(lambda ts: ts.date()) == target_date]
-        trades = trades[trades["datetime"].map(lambda ts: ts.date()) == target_date]
+        snapshots = cast(
+            pd.DataFrame,
+            snapshots.loc[snapshots["datetime"].map(lambda ts: ts.date()) == target_date, :],
+        )
+        trades = cast(
+            pd.DataFrame, trades.loc[trades["datetime"].map(lambda ts: ts.date()) == target_date, :]
+        )
         snapshots = snapshots.reset_index(drop=True)
         trades = trades.reset_index(drop=True)
-        timestamps = timestamps[mask].reset_index(drop=True)
+        timestamps = cast(pd.Series, timestamps[mask]).reset_index(drop=True)
         if timestamps.empty:
             raise L2DataError(f"未找到 {trade_date} 的 L2 数据")
 
@@ -365,7 +378,7 @@ class L2Replay:
             side = row.get("side")
             trades.append(
                 Trade(
-                    timestamp=row["datetime"],
+                    timestamp=_to_timestamp(row["datetime"]),
                     symbol=str(row["symbol"]),
                     price=float(row["price"]),
                     volume=float(row["volume"]),
@@ -443,7 +456,7 @@ def _resolve_range(
         timestamp = _to_timestamp(value)
         if isinstance(value, date) and not isinstance(value, datetime) and is_end:
             timestamp = timestamp.replace(hour=23, minute=59, second=59, microsecond=999999)
-        return timestamp
+        return cast(pd.Timestamp, timestamp)
 
     start_ts = parse(start, is_end=False)
     end_ts = parse(end, is_end=True)
@@ -492,7 +505,7 @@ class LimitUpObservation:
         seal_time = payload.get("seal_time")
         return cls(
             symbol=str(payload["symbol"]),
-            trade_date=pd.Timestamp(payload["trade_date"]).date(),
+            trade_date=_to_timestamp(payload["trade_date"]).date(),
             limit_price=float(payload["limit_price"]),
             sealed=bool(payload.get("sealed", False)),
             seal_time=_to_timestamp(seal_time) if seal_time else None,

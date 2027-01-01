@@ -7,7 +7,7 @@ NaN 策略：截面排名置中位（fill_nan_median）；登记在元数据。
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pandas as pd
@@ -28,7 +28,7 @@ def winsorize(df: pd.DataFrame, n_std: float = 3.0) -> pd.DataFrame:
         return result
 
     median = result.median(axis=1)
-    mad = result.sub(median, axis=0).abs().median(axis=1)
+    mad = cast(pd.Series, result.sub(median, axis=0).abs().median(axis=1))
     scale = n_std * 1.4826 * mad
     valid = (scale > 0) & scale.notna()
     if not valid.any():
@@ -52,7 +52,7 @@ def zscore(df: pd.DataFrame) -> pd.DataFrame:
 
     counts = result.notna().sum(axis=1)
     mean = result.mean(axis=1)
-    std = result.std(axis=1)
+    std = cast(pd.Series, result.std(axis=1))
 
     skip = counts < 2
     normalized = result.sub(mean, axis=0).div(std, axis=0)

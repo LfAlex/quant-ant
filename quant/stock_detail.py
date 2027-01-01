@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from quant.core.config import get_settings
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.data.adjust import AdjustmentEngine, CorporateEvent
 from quant.data.events import load_events
 from quant.data.index_members import MARKET_INDEX_CODES, load_index_daily
@@ -128,7 +129,7 @@ def _normalize_daily(raw: pd.DataFrame) -> pd.DataFrame:
         "change",
     ):
         if column in frame:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+            frame[column] = numeric_series(frame[column])
     return frame.sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
 
 
@@ -152,7 +153,7 @@ def _resample_daily(frame: pd.DataFrame, period: Period) -> pd.DataFrame:
     }
     columns = {column: method for column, method in aggregations.items() if column in source}
     result = source.groupby(pd.Grouper(key="_datetime", freq=freq), sort=True).agg(columns)
-    return result.dropna(subset=["close"]).reset_index(drop=True)
+    return cast(pd.DataFrame, result).dropna(subset=["close"]).reset_index(drop=True)
 
 
 def _add_indicators(frame: pd.DataFrame, ma_windows: object = None) -> pd.DataFrame:
@@ -200,15 +201,15 @@ def _slice_kline(
     start: date | str | None,
     end: date | str | None,
 ) -> pd.DataFrame:
-    lower = pd.Timestamp(start).date() if start is not None else None
-    upper = pd.Timestamp(end).date() if end is not None else None
+    lower = cast(pd.Timestamp, pd.Timestamp(start)).date() if start is not None else None
+    upper = cast(pd.Timestamp, pd.Timestamp(end)).date() if end is not None else None
     if lower is not None and upper is not None and lower > upper:
         raise ValueError("起始日晚于结束日")
     result = frame
     if not result.empty and lower is not None:
-        result = result[result["date"] >= lower]
+        result = cast(pd.DataFrame, result[result["date"] >= lower])
     if not result.empty and upper is not None:
-        result = result[result["date"] <= upper]
+        result = cast(pd.DataFrame, result[result["date"] <= upper])
     return result.tail(limit).reset_index(drop=True)
 
 
@@ -219,7 +220,7 @@ def _drop_empty_sessions(frame: pd.DataFrame) -> pd.DataFrame:
     """
     if frame.empty or "volume" not in frame.columns:
         return frame
-    volume = pd.to_numeric(frame["volume"], errors="coerce").fillna(0)
+    volume = numeric_series(frame["volume"]).fillna(0)
     return frame.loc[volume > 0]
 
 
@@ -381,7 +382,7 @@ def estimate_chip_distribution(
     for column in ("open", "high", "low", "close"):
         frame[column] = adjusted[f"qfq_{column}"]
     frame = frame.dropna(subset=["high", "low", "close"]).tail(window).reset_index(drop=True)
-    frame = frame[(frame["low"] > 0) & (frame["high"] >= frame["low"])]
+    frame = frame.loc[(frame["low"] > 0) & (frame["high"] >= frame["low"]), :]
     if frame.empty:
         return {"as_of": None, "points": [], "average_cost": None, "profit_ratio_pct": None}
 
@@ -391,15 +392,16 @@ def estimate_chip_distribution(
         np.array([(lower + upper) / 2]) if upper == lower else np.linspace(lower, upper, bin_count)
     )
     weights = np.zeros(len(centers), dtype=float)
-    for index, item in enumerate(frame.itertuples(index=False)):
-        volume = float(item.volume) if not pd.isna(item.volume) else 0.0
+    rows = frame[["volume", "high", "low", "close"]].itertuples(index=False, name=None)
+    for index, (raw_volume, high, low, close) in enumerate(rows):
+        volume = float(raw_volume) if not pd.isna(raw_volume) else 0.0
         if volume <= 0:
             continue
-        typical = (float(item.high) + float(item.low) + float(item.close)) / 3
+        typical = (float(high) + float(low) + float(close)) / 3
         day_weights = np.zeros(len(centers), dtype=float)
-        mask = (centers >= float(item.low)) & (centers <= float(item.high))
+        mask = (centers >= float(low)) & (centers <= float(high))
         if mask.any():
-            radius = max((float(item.high) - float(item.low)) / 2, 1e-9)
+            radius = max((float(high) - float(low)) / 2, 1e-9)
             day_weights[mask] = np.maximum(1 - np.abs(centers[mask] - typical) / radius, 0.05)
         else:
             day_weights[int(np.argmin(np.abs(centers - typical)))] = 1.0
@@ -712,22 +714,21 @@ class StockDetailService:
         minute["datetime"] = pd.to_datetime(minute["datetime"], errors="raise")
         minute = minute.sort_values("datetime")
         minute["date"] = minute["datetime"].dt.date
-        current = (
-            minute.groupby("date", as_index=False)
-            .agg(
+        current = cast(
+            pd.DataFrame,
+            minute.groupby("date", as_index=False).agg(
                 open=("open", "first"),
                 high=("high", "max"),
                 low=("low", "min"),
                 close=("close", "last"),
                 volume=("volume", "sum"),
                 amount=("amount", "sum"),
-            )
-            .sort_values("date")
-        )
+            ),
+        ).sort_values("date")
         current["volume"] = current["volume"] / 100
         raw = self._raw_daily(symbol)
         if not raw.empty:
-            raw = raw[~raw["date"].isin(current["date"])]
+            raw = cast(pd.DataFrame, raw[~raw["date"].isin(current["date"])])
         merged = pd.concat([raw, current], ignore_index=True)
         bars = build_kline(
             merged,
@@ -773,7 +774,7 @@ class StockDetailService:
             frame = frame.sort_values("datetime").reset_index(drop=True)
         target_day = day if day is not None else frame["datetime"].iloc[-1].date()
         if not frame.empty:
-            frame = frame[frame["datetime"].dt.date == target_day]
+            frame = cast(pd.DataFrame, frame[frame["datetime"].dt.date == target_day])
         daily = self._raw_daily(symbol)
         earlier = daily[daily["date"] < target_day] if not daily.empty else daily
         previous_close = _number(earlier.iloc[-1]["close"]) if not earlier.empty else None
@@ -803,16 +804,16 @@ class StockDetailService:
         period = infer_minute_period(frame)
         points = [
             {
-                "datetime": item.datetime.isoformat(),
-                "time": item.datetime.strftime("%H:%M"),
-                "open": _number(item.open),
-                "high": _number(item.high),
-                "low": _number(item.low),
-                "close": _number(item.close),
-                "volume": _number(item.volume),
-                "amount": _number(item.amount),
+                "datetime": item["datetime"].isoformat(),
+                "time": item["datetime"].strftime("%H:%M"),
+                "open": _number(item["open"]),
+                "high": _number(item["high"]),
+                "low": _number(item["low"]),
+                "close": _number(item["close"]),
+                "volume": _number(item["volume"]),
+                "amount": _number(item["amount"]),
             }
-            for item in frame.itertuples(index=False)
+            for item in frame.to_dict(orient="records")
         ]
         first = frame.iloc[0]
         minute_labels = frame["datetime"].dt.strftime("%H:%M")
@@ -853,7 +854,7 @@ class StockDetailService:
         raw = self._raw_daily(symbol)
         if end is not None:
             # 十字光标回看时只使用当日及此前行情，避免筹码估算包含未来数据。
-            raw = raw[raw["date"] <= end]
+            raw = cast(pd.DataFrame, raw[raw["date"] <= end])
         payload = estimate_chip_distribution(
             raw, symbol, events=[] if is_index else self._events(symbol), window=window
         )
@@ -970,7 +971,7 @@ class StockDetailService:
         if not fetched.get("source"):
             return cached_company, warnings
 
-        merged = dict.fromkeys(COMPANY_PROFILE_FIELDS)
+        merged: dict[str, Any] = dict.fromkeys(COMPANY_PROFILE_FIELDS)
         if cached is not None:
             for field in COMPANY_PROFILE_FIELDS:
                 value = cached["payload"].get(field)

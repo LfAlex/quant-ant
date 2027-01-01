@@ -15,6 +15,7 @@ from psycopg import sql
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
 from quant.data.social.base import (
     SHANGHAI,
@@ -991,10 +992,10 @@ def load_symbol_coverage(conn: Connection, symbol: str) -> dict[str, Any]:
             "SELECT max(published_at), count(*) FROM social_post WHERE symbol = %s",
             (symbol,),
         )
-        latest, total = cur.fetchone()
+        latest, total = require_row(cur.fetchone())
         cur.execute("SELECT to_regclass('social_universe')")
         universe = None
-        if cur.fetchone()[0] is not None:
+        if require_row(cur.fetchone())[0] is not None:
             cur.execute(
                 "SELECT last_selected, sources FROM social_universe WHERE symbol = %s",
                 (symbol,),
@@ -1182,7 +1183,7 @@ def save_stock_ranks(conn: Connection, ranks: Sequence[Any]) -> int:
 
 def _rank_where(
     platform: str | None, board: str | None, rank_date: date | None
-) -> tuple[sql.SQL, list[Any]]:
+) -> tuple[sql.Composed, list[Any]]:
     clauses: list[sql.SQL] = [sql.SQL("1=1")]
     params: list[Any] = []
     if platform:

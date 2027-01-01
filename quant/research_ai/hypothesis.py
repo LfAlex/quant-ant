@@ -22,6 +22,7 @@ from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
 from quant.backtest.multiple_testing import MIN_SAMPLES
+from quant.core.db import require_row
 from quant.factor.dsl import DslError, canonical, parse_expression, spec_hash, validate_ast
 
 STATEMENT_SIMILARITY_THRESHOLD = 0.85
@@ -158,8 +159,9 @@ def _canonical_expression(value: Any) -> tuple[dict[str, Any] | None, str | None
         ast = parse_expression(value)
         validate_ast(ast)
     except DslError as exc:
+        detail = exc.detail if isinstance(exc.detail, Mapping) else {"message": exc.message}
         raise HypothesisError(
-            exc.code, exc.message, {"field": "canonical_expression", **exc.detail}
+            exc.code, exc.message, {"field": "canonical_expression", **detail}
         ) from exc
     return ast, canonical(ast), spec_hash(ast)
 
@@ -285,7 +287,7 @@ def register_hypothesis(
                 Jsonb(plan),
             ),
         )
-        hypothesis_id = int(cur.fetchone()[0])
+        hypothesis_id = int(require_row(cur.fetchone())[0])
     return HypothesisRef(
         hypothesis_id=hypothesis_id,
         campaign_id=campaign_id,
@@ -574,7 +576,7 @@ def verify_hypothesis(
                     visible,
                 ),
             )
-            memory_id = int(cur.fetchone()[0])
+            memory_id = int(require_row(cur.fetchone())[0])
     return HypothesisVerdict(
         hypothesis_id=hypothesis_id,
         verdict=verdict,

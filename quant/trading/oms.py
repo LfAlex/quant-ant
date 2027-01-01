@@ -505,7 +505,7 @@ class OrderManager:
             oms = self.fill(
                 order.order_id,
                 delta,
-                price=order.filled_price,
+                price=float(order.filled_price) if order.filled_price is not None else None,
                 reason="gateway_fill",
             )
         return oms

@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 from psycopg.rows import dict_row
+
+from quant.core.db import require_row
 
 FEEDBACK_VERDICTS = ("useful", "not_useful")
 DEFAULT_DAYS = 30
@@ -76,7 +78,7 @@ def save_feedback(
                 (analysis_id, verdict, note or "", owner_id),
             )
             row = cur.fetchone()
-    return _feedback_row(dict(row))
+    return _feedback_row(dict(require_row(row)))
 
 
 def load_feedback(
@@ -94,7 +96,7 @@ def load_feedback(
             params,
         )
         row = cur.fetchone()
-    return _feedback_row(dict(row)) if row is not None else None
+    return _feedback_row(dict(require_row(row))) if row is not None else None
 
 
 def clear_feedback(
@@ -160,7 +162,7 @@ def _rate(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator, 4) if denominator else None
 
 
-def _aggregate(conn: Connection, key_expr: str, days: int) -> list[dict[str, Any]]:
+def _aggregate(conn: Connection, key_expr: LiteralString, days: int) -> list[dict[str, Any]]:
     sql = f"""
         WITH win AS (
           SELECT analysis_id, model, prompt_hash, status, latency_ms,

@@ -111,7 +111,7 @@ def parse_fund_flow_history(
 
     records: list[dict[str, Any]] = []
     for _, row in df.iterrows():
-        trade_date = pd.to_datetime(row.get("日期"), errors="coerce")
+        trade_date = pd.to_datetime(str(row.get("日期", "")), errors="coerce")
         if pd.isna(trade_date):
             continue
         day = trade_date.date()

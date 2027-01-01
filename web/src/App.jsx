@@ -62,6 +62,7 @@ const LabCampaignsPage = lazy(() => import("./pages/LabCampaignsPage.jsx"));
 const LabCampaignPage = lazy(() => import("./pages/LabCampaignPage.jsx"));
 const LabTrialPage = lazy(() => import("./pages/LabTrialPage.jsx"));
 const LabPublishPage = lazy(() => import("./pages/LabPublishPage.jsx"));
+const FactorOperations = lazy(() => import("./pages/FactorOperations.jsx"));
 const AiReviewPage = lazy(() => import("./pages/AiReviewPage.jsx"));
 const AdminUsersPage = lazy(() => import("./pages/admin/AdminUsersPage.jsx"));
 const AdminRolesPage = lazy(() => import("./pages/admin/AdminRolesPage.jsx"));
@@ -110,6 +111,8 @@ const NAV_GROUPS = [
       { key: "/strategy-library", label: "战法库" },
       { key: "/lab", label: "AI 研究" },
       { key: "/lab/publish", label: "发布中心" },
+      { key: "/lab/rollouts", label: "因子升级" },
+      { key: "/lab/backfill", label: "因子回填" },
       { key: "/backtest", label: "回测报告" },
       { key: "/portfolio", label: "模拟组合" },
       { key: "/research", label: "研究笔记" },
@@ -378,6 +381,8 @@ function Shell() {
                 <Route path="/lab/campaigns/:campaignId" element={<LabCampaignPage />} />
                 <Route path="/lab/trials/:trialId" element={<LabTrialPage />} />
                 <Route path="/lab/publish" element={<LabPublishPage />} />
+                <Route path="/lab/rollouts" element={<FactorOperations key="rollouts" />} />
+                <Route path="/lab/backfill" element={<FactorOperations key="backfill" backfill />} />
                 <Route path="/replay" element={<ReplayPage />} />
                 <Route path="/market" element={<MarketPage />} />
                 <Route path="/market-volume" element={<MarketVolumePage />} />

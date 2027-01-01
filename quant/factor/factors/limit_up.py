@@ -62,7 +62,7 @@ def limit_up_status(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         pool_type = row.get("pool_type", "")
         consec = row.get("consec_boards", 1)
 
-        if pd.isna(dt) or pd.isna(sym):
+        if bool(pd.isna(dt)) or bool(pd.isna(sym)) or consec is None:
             continue
 
         if pool_type == "zt":

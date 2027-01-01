@@ -12,11 +12,12 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString, cast
 
 import pandas as pd
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
 from quant.data.fingerprint import PROTOCOL_START
 from quant.factor.versions import FactorVersionError, get_factor_version
 from quant.lineage import FactorValuesDrift
@@ -105,7 +106,8 @@ def _as_date(value: Any) -> date | None:
     if isinstance(value, pd.Timestamp):
         return value.date()
     try:
-        return pd.Timestamp(value).date()
+        stamp = pd.Timestamp(value)
+        return None if stamp is pd.NaT else cast(pd.Timestamp, stamp).date()
     except (TypeError, ValueError):
         return None
 
@@ -123,7 +125,7 @@ def _slice_panel(panel: pd.DataFrame, trade_date: date) -> pd.DataFrame:
             mask = [_as_date(value) == trade_date for value in long[date_col]]
             long = long[mask]
         return (
-            long[["symbol", "value"]]
+            cast(pd.DataFrame, long[["symbol", "value"]])
             .dropna(subset=["symbol", "value"])
             .reset_index(drop=True)
             .astype({"symbol": "object"})
@@ -167,7 +169,9 @@ def _write_panel(path: Path, frame: pd.DataFrame, trade_date: date) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     stored = frame.copy()
     stored["date"] = pd.Timestamp(trade_date)
-    stored = stored[["date", "symbol", "value"]].sort_values("symbol", kind="stable")
+    stored = cast(pd.DataFrame, stored[["date", "symbol", "value"]]).sort_values(
+        "symbol", kind="stable"
+    )
     tmp = path.with_suffix(path.suffix + ".tmp")
     stored.to_parquet(tmp, index=False)
     os.replace(tmp, path)
@@ -422,7 +426,7 @@ def start_backfill(
             """,
             (factor_name, version, date_from, date_to, total, task_id, actor),
         )
-        job_id = int(cur.fetchone()[0])
+        job_id = int(require_row(cur.fetchone())[0])
     _commit(conn)
     return job_id
 
@@ -455,10 +459,12 @@ def get_backfill_job(conn: Connection, job_id: int) -> dict[str, Any] | None:
 
 
 def _set_job_status(conn: Connection, job_id: int, status: str, **fields: Any) -> None:
-    assignments = ["status = %s"]
+    assignments: list[LiteralString] = ["status = %s"]
     values: list[Any] = [status]
     for column, value in fields.items():
-        assignments.append(f"{column} = %s")
+        if column != "progress_total":
+            raise ValueError(f"不支持的回填字段 {column}")
+        assignments.append("progress_total = %s")
         values.append(value)
     if status in ("done", "failed", "cancelled"):
         assignments.append("finished_at = now()")

@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, LiteralString, cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -211,7 +211,7 @@ def events_from_frame(frame: pd.DataFrame) -> list[CorporateEvent]:
         events.append(
             CorporateEvent(
                 symbol=str(row["symbol"]),
-                ex_date=row["ex_date"],
+                ex_date=cast(date, row["ex_date"]),
                 event_type=str(row["event_type"]),
                 cash_per_share=Decimal(str(row["cash_per_share"])),
                 share_ratio=Decimal(str(row["share_ratio"])),
@@ -653,7 +653,7 @@ class AttemptView:
     attempted_at: Any
 
 
-def _attempt_sql(symbols: list[str] | None) -> tuple[str, list[Any]]:
+def _attempt_sql(symbols: list[str] | None) -> tuple[LiteralString, list[Any]]:
     # `id DESC` 不是装饰：一批 executemany 里的多行共用同一个 `now()`（事务时间），
     # 只按 attempted_at 排会让「最新一次尝试」在同刻并列时随机取一条——覆盖判定就变成不可复现的。
     order = " ORDER BY symbol, source, attempted_at DESC, id DESC"
@@ -1113,7 +1113,8 @@ def conflict_impact(conflict: EventConflict, close_before_ex: float | None) -> f
     factors = [_field_factor(conflict.field, value, close_before_ex) for value in values]
     if any(factor is None or factor <= 0 for factor in factors):
         return None
-    low, high = min(factors), max(factors)
+    valid = [factor for factor in factors if factor is not None]
+    low, high = min(valid), max(valid)
     return (high - low) / low
 
 

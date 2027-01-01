@@ -259,11 +259,12 @@ class ComplianceChecker:
 
             checked.append(CODE_LIMIT_UP_CANCEL)
             limit_price = context.limit_up_price
+            cancel_price = _order_price(order)
             if (
                 limit_price is not None
                 and side == OrderSide.BUY.value
-                and _order_price(order) is not None
-                and _order_price(order) >= limit_price
+                and cancel_price is not None
+                and cancel_price >= limit_price
                 and (value >= LARGE_ORDER_NOTIONAL or quantity >= LARGE_ORDER_QUANTITY)
             ):
                 violations.append(

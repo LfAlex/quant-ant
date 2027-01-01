@@ -14,19 +14,55 @@ jobs:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked --extra dev
-      - name: Check backtest code
+      - name: Check Python code
         run: |
           files="quant/account.py quant/matcher.py quant/fees.py quant/backtest/engine.py quant/backtest/execution.py quant/backtest/strategy_runner.py scripts/audit_daily_bars.py scripts/benchmark_backtest.py"
-          uv run --no-sync ruff check $files
-          uv run --no-sync ruff format --check $files
+          uv run --no-sync ruff check quant scripts tests
+          uv run --no-sync ruff format --check quant scripts tests
+          uv run --no-sync pyright
           uv run --no-sync pyright $files
       - name: Run backtest regressions
         run: >-
-          uv run --no-sync python -m pytest -q
+          uv run --no-sync python -m pytest -q -W error
           tests/test_ticket16.py tests/test_ticket17.py tests/test_ticket18.py
           tests/test_ticket19.py tests/test_ticket20.py tests/test_ticket21.py
           tests/test_exit_rules.py tests/test_exit_multi.py tests/test_market_rule.py
           tests/test_backtest_symbol_scope.py tests/test_daily_audit.py
+
+  database:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: quant_ci
+          POSTGRES_USER: quant_ci
+          POSTGRES_PASSWORD: ci_only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U quant_ci -d quant_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Set disposable database URL
+        run: echo "QUANT_DATABASE_URL=postgresql://quant_ci:ci_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/quant_ci" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --extra dev
+      - name: Verify fresh and repeated bootstrap
+        run: |
+          psql "$QUANT_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f scripts/bootstrap_db.sql
+          psql "$QUANT_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f scripts/bootstrap_db.sql
+          psql "$QUANT_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f scripts/check_bootstrap.sql
+      - name: Run database regressions
+        run: >-
+          uv run --no-sync python -m pytest -q -W error
+          tests/test_auth_admin.py tests/test_lab_api.py tests/test_paper_portfolio.py
+          tests/test_social_watch_runner.py tests/test_ticket58.py tests/test_ticket59.py
+          tests/test_ticket66_watchlist.py tests/test_walk_forward.py
 
   web:
     runs-on: ubuntu-latest

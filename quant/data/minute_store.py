@@ -17,10 +17,12 @@ from collections.abc import Sequence
 from contextlib import suppress
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 import pandas as pd
 from loguru import logger
+
+from quant.core.numeric import numeric_series
 
 MINUTE_COLUMNS = ["datetime", "symbol", "open", "high", "low", "close", "volume", "amount"]
 _NUMERIC_COLUMNS = ["open", "high", "low", "close", "volume", "amount"]
@@ -62,7 +64,7 @@ def empty_minute_frame() -> pd.DataFrame:
             "symbol": pd.Series(dtype="object"),
             **{column: pd.Series(dtype="float64") for column in _NUMERIC_COLUMNS},
         }
-    )[MINUTE_COLUMNS]
+    ).reindex(columns=MINUTE_COLUMNS)
 
 
 def normalize_symbols(symbols: Sequence[str] | str | None) -> list[str] | None:
@@ -85,7 +87,7 @@ def normalize_minute_frame(frame: pd.DataFrame) -> pd.DataFrame:
     result["datetime"] = datetimes
     result["symbol"] = result["symbol"].astype(str).str.strip().str.upper()
     for column in _NUMERIC_COLUMNS:
-        result[column] = pd.to_numeric(result[column], errors="raise").astype("float64")
+        result[column] = numeric_series(result[column], errors="raise").astype("float64")
     return (
         result.drop_duplicates(subset=["symbol", "datetime"], keep="last")
         .sort_values(["symbol", "datetime"])
@@ -104,7 +106,9 @@ def _format_bound(value: date | datetime | str, *, end: bool) -> pd.Timestamp:
         is_date_only = _TIME_PATTERN.search(value) is None
     if is_date_only and end:
         timestamp = timestamp.replace(hour=23, minute=59, second=59, microsecond=999999)
-    return timestamp
+    if timestamp is pd.NaT:
+        raise ValueError("缺少时间边界")
+    return cast(pd.Timestamp, timestamp)
 
 
 def normalize_range(
@@ -128,11 +132,11 @@ def _filter_frame(
         return empty_minute_frame()
     result = frame
     if symbols is not None:
-        result = result[result["symbol"].isin(symbols)]
+        result = cast(pd.DataFrame, result[result["symbol"].isin(symbols)])
     if lower is not None:
-        result = result[result["datetime"] >= lower]
+        result = cast(pd.DataFrame, result[result["datetime"] >= lower])
     if upper is not None:
-        result = result[result["datetime"] <= upper]
+        result = cast(pd.DataFrame, result[result["datetime"] <= upper])
     if result.empty:
         return empty_minute_frame()
     return (
@@ -172,9 +176,8 @@ class ParquetMinuteStore:
         normalized = normalize_minute_frame(frame)
         if normalized.empty:
             return 0
-        for (day, symbol), part in normalized.groupby(
-            [normalized["datetime"].dt.date, "symbol"], sort=True
-        ):
+        for key, part in normalized.groupby([normalized["datetime"].dt.date, "symbol"], sort=True):
+            day, symbol = cast(tuple[date, str], key)
             path = self.root / f"date={day.isoformat()}" / f"symbol={symbol}.parquet"
             path.parent.mkdir(parents=True, exist_ok=True)
             merged = part
@@ -323,16 +326,18 @@ class ClickHouseMinuteStore:
             return 0
         rows = [
             (
-                row.datetime.to_pydatetime(),
-                row.symbol,
-                float(row.open),
-                float(row.high),
-                float(row.low),
-                float(row.close),
-                float(row.volume),
-                float(row.amount),
+                stamp.to_pydatetime(),
+                symbol,
+                float(open_price),
+                float(high),
+                float(low),
+                float(close),
+                float(volume),
+                float(amount),
             )
-            for row in normalized.itertuples(index=False)
+            for stamp, symbol, open_price, high, low, close, volume, amount in normalized[
+                MINUTE_COLUMNS
+            ].itertuples(index=False, name=None)
         ]
         self._get_client().insert(self.qualified_table, rows, column_names=MINUTE_COLUMNS)
         return len(rows)
@@ -391,8 +396,8 @@ class ClickHouseMinuteStore:
             return {}
         return {
             str(row["symbol"]): (
-                pd.Timestamp(row["first_day"]).date(),
-                pd.Timestamp(row["last_day"]).date(),
+                cast(pd.Timestamp, pd.Timestamp(row["first_day"])).date(),
+                cast(pd.Timestamp, pd.Timestamp(row["last_day"])).date(),
             )
             for row in frame.to_dict(orient="records")
         }

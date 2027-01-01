@@ -51,7 +51,7 @@ def seeded_ema(series: pd.Series, span: int) -> pd.Series:
     seeded = series.astype(float).copy()
     seeded.loc[:seed_index] = np.nan
     seeded.loc[seed_index] = valid.iloc[:span].mean()
-    return seeded.ewm(span=span, adjust=False, ignore_na=True).mean()
+    return cast(pd.Series, seeded.ewm(span=span, adjust=False, ignore_na=True).mean())
 
 
 def wilder_rsi(close: pd.Series, window: int = 14) -> pd.Series:

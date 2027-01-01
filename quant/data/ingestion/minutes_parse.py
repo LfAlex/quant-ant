@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from quant.core.numeric import numeric_series
 from quant.data.minute_store import MINUTE_COLUMNS, empty_minute_frame
 
 SINA_MINUTE_COLUMNS = ("day", "open", "high", "low", "close", "volume", "amount")
@@ -37,7 +38,7 @@ def parse_sina_minutes(frame: pd.DataFrame | None, symbol: str) -> pd.DataFrame:
     out["symbol"] = symbol
     out["datetime"] = pd.to_datetime(out["datetime"], errors="coerce")
     for column in _NUMERIC_COLUMNS:
-        out[column] = pd.to_numeric(out[column], errors="coerce").astype("float64")
+        out[column] = numeric_series(out[column]).astype("float64")
 
     out = out.loc[:, MINUTE_COLUMNS]
     out = out[out["datetime"].notna() & out["close"].notna()]

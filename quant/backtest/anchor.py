@@ -371,7 +371,9 @@ def _prepare_members(members: pd.DataFrame) -> pd.DataFrame:
         df["weight"] = pd.to_numeric(df["weight"], errors="coerce")
         cols.append("weight")
     out: Any = (
-        cast(Any, df[cols].dropna(subset=["snap_date", "symbol"]).drop_duplicates(subset=cols[:2]))
+        cast(pd.DataFrame, df[cols])
+        .dropna(subset=["snap_date", "symbol"])
+        .drop_duplicates(subset=cols[:2])
         .sort_values(by=["snap_date", "symbol"])
         .reset_index(drop=True)
     )
@@ -509,6 +511,7 @@ class AnchorBacktest:
                     index="trade_date", columns="symbol", values="_suspended", aggfunc="max"
                 ),
             )
+            .astype("boolean")
             .fillna(False)
             .astype(bool)
         )
@@ -519,6 +522,7 @@ class AnchorBacktest:
                     index="trade_date", columns="symbol", values="_limit_up", aggfunc="max"
                 ),
             )
+            .astype("boolean")
             .fillna(False)
             .astype(bool)
         )
@@ -529,6 +533,7 @@ class AnchorBacktest:
                     index="trade_date", columns="symbol", values="_limit_down", aggfunc="max"
                 ),
             )
+            .astype("boolean")
             .fillna(False)
             .astype(bool)
         )

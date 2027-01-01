@@ -6,7 +6,7 @@ S20 箱体突破、S34 箱体低吸回归、S38 海龟 20/10 入场。
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -19,8 +19,8 @@ from quant.factor.factors.volatility import atr_panel
 
 
 def _bollinger_width(close: pd.DataFrame, window: int = 20) -> pd.DataFrame:
-    mid = close.rolling(window, min_periods=window).mean()
-    std = close.rolling(window, min_periods=window).std(ddof=0)
+    mid = cast(pd.DataFrame, close.rolling(window, min_periods=window).mean())
+    std = cast(pd.DataFrame, close.rolling(window, min_periods=window).std(ddof=0))
     return 4 * std / mid.replace(0, np.nan)
 
 

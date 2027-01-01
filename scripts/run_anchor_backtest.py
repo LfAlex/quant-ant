@@ -34,7 +34,7 @@ from quant.core.logger import logger, setup_logger
 from quant.core.version import code_version
 from quant.data.index_members import CSI300, load_index_daily, load_members
 from quant.data.index_weights import derive_float_cap_weights, mixed_unit_snapshots
-from quant.pipeline.backend import DefaultBackend, to_qfq_bars
+from quant.pipeline.backend import DefaultBackend, to_hfq_bars
 
 
 def _benchmark_series(root: Path, code: str, start: date, end: date) -> pd.Series:
@@ -98,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     if long.empty:
         logger.error("{}~{} 读不到任何日线，拒绝出成绩", args.start, args.end)
         return 2
-    bars = to_qfq_bars(long)
+    bars = to_hfq_bars(long)
 
     members = load_members(root, args.benchmark)
     if members.empty:

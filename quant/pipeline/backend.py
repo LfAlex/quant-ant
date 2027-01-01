@@ -23,6 +23,7 @@ from quant.core.config import get_settings
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.data.adjust import AdjustmentEngine
+from quant.data.bar_quality import isolate_liquidity
 from quant.data.calendar import open_days
 from quant.data.events import load_events
 from quant.data.index_members import load_index_daily, load_members_asof
@@ -42,6 +43,7 @@ from quant.data.turnover_audit import find_ceiling_violations
 from quant.factor.engine import FactorData, LocalFactorEngine
 from quant.factor.registry import list_factors, load_factor_spec
 from quant.factor.storage import load_factor_values, store_factor_values
+from quant.factor.values import read_panel, require_full_coverage
 from quant.lineage import (
     FactorLineage,
     compute_dataframe_hash,
@@ -457,6 +459,7 @@ class DefaultBackend:
         end: date,
         symbols: Sequence[str] | None = None,
         universe_index: str | None = None,
+        factor_versions: dict[str, int] | None = None,
     ) -> tuple[dict[str, pd.DataFrame], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """准备一次策略回测所需的因子面板、截面元数据、行情与基准。
 
@@ -493,7 +496,12 @@ class DefaultBackend:
             if requested_symbols is not None:
                 raise ValueError("指定股票在回测区间内不存在、尚未上市或已退市，无法回测")
             raise RuntimeError("股票池为空，无法回测")
-        panels = self._load_panels(config, start, end)
+        if factor_versions:
+            panels = self._load_panels(
+                config, start, end, versions=factor_versions, historical=True
+            )
+        else:
+            panels = self._load_panels(config, start, end)
         bars = self._load_long_prices(universe, start, end)
         meta = self._build_meta(universe, start, end, long=bars)
         if meta.empty:
@@ -597,7 +605,10 @@ class DefaultBackend:
             ctx.filter_unavailable.pop(item.strategy_id, None)
             strategy: ConfigurableStrategy | None = None
             try:
-                panels = self._load_panels(item.config, start, ctx.trade_date, cache=panel_cache)
+                versions = getattr(item, "lineage", {}).get("factor_versions") or {}
+                panels = self._load_panels(
+                    item.config, start, ctx.trade_date, cache=panel_cache, versions=versions
+                )
                 strategy = ConfigurableStrategy(item.config, factor_panels=panels, meta=meta)
                 generated = strategy.generate_signals(ctx.trade_date)
             except Exception as exc:  # noqa: BLE001 - 单策略失败出空榜
@@ -747,8 +758,18 @@ class DefaultBackend:
         finally:
             self.conn.commit()
         failed = [row for row in rows if row.get("error")]
+        from quant.core.config import get_settings
+
+        switches = get_settings()
+        shadow = {}
+        if switches.research_ai_enabled and switches.research_shadow_enabled:
+            from quant.research_ai.shadow_daily import run_daily
+
+            with self.conn.transaction():
+                shadow = run_daily(self, ctx)
         return {
-            "warn": bool(failed),
+            "warn": bool(failed or shadow.get("alerts")),
+            **({"shadow": shadow} if shadow else {}),
             "portfolios": len(rows),
             "nav_days": sum(int(row.get("nav_days") or 0) for row in rows),
             "failed": len(failed),
@@ -1026,7 +1047,7 @@ class DefaultBackend:
                     frames.append(window)
         if not frames:
             return pd.DataFrame()
-        return cast(pd.DataFrame, pd.concat(frames, ignore_index=True))
+        return isolate_liquidity(pd.concat(frames, ignore_index=True))
 
     def _social_panels(
         self, symbols: Sequence[str], start: date, end: date
@@ -1257,16 +1278,42 @@ class DefaultBackend:
         end: date,
         *,
         cache: dict[tuple[str, date, date], pd.DataFrame] | None = None,
+        versions: dict[str, int] | None = None,
+        historical: bool = False,
     ) -> dict[str, pd.DataFrame]:
         constraints = list(config.filters.factor_min) + list(config.filters.factor_max)
         required = list(dict.fromkeys([*config.factor_names, *constraints]))
         panels: dict[str, pd.DataFrame] = {}
         for name in required:
-            key = (name, start, end)
+            version = (versions or {}).get(name)
+            versioned = version is not None and version > 1
+            key = (f"{name}@{version}" if versioned else name, start, end)
             if cache is not None and key in cache:
                 panels[name] = cache[key].copy()
                 continue
-            frame = load_factor_values(self.data_dir, name, start=start, end=end)
+            if version is not None and version > 1:
+                if historical:
+                    coverage = require_full_coverage(
+                        self.conn,
+                        factor_name=name,
+                        version=version,
+                        protocol_start=start,
+                        protocol_end=end,
+                    )
+                    if not coverage.expected_days:
+                        raise ValueError(f"因子 {name} v{version} 区间缺少交易日历")
+                frame = read_panel(
+                    self.conn,
+                    factor_name=name,
+                    version=version,
+                    date_from=start,
+                    date_to=end,
+                    data_dir=self.data_dir,
+                )
+                if not historical and pd.Timestamp(end) not in frame.index:
+                    raise ValueError(f"因子 {name} v{version} 缺少 {end} 截面")
+            else:
+                frame = load_factor_values(self.data_dir, name, start=start, end=end)
             if frame.empty:
                 raise ValueError(f"因子 {name} 在 {start}~{end} 无落盘值")
             if cache is not None:

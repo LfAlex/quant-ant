@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -63,7 +63,7 @@ def limit_shakeout(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     volume = volume.reindex(index=up.index, columns=up.columns)
 
     prev_limit = up.shift(1, fill_value=False).astype(bool)
-    volume_mean = volume.rolling(window, min_periods=window).mean().shift(1)
+    volume_mean = cast(pd.DataFrame, volume.rolling(window, min_periods=window).mean()).shift(1)
     volume_spike = volume > volume_mean * ratio
     bearish = close < open_
     holds_prev = close >= close.shift(1)
@@ -107,9 +107,11 @@ def limit_down_reversal(data: FactorData, params: dict[str, Any]) -> pd.DataFram
     slow = int(params.get("slow_window", 60))
 
     recent_down = down.shift(1).rolling(lookback, min_periods=1).max() > 0
-    down_close = close.where(down).shift(1).rolling(lookback, min_periods=1).max()
-    fast_ma = trend_px.rolling(fast, min_periods=fast).mean()
-    slow_ma = trend_px.rolling(slow, min_periods=slow).mean()
+    down_close = cast(
+        pd.DataFrame, close.where(down).shift(1).rolling(lookback, min_periods=1).max()
+    )
+    fast_ma = cast(pd.DataFrame, trend_px.rolling(fast, min_periods=fast).mean())
+    slow_ma = cast(pd.DataFrame, trend_px.rolling(slow, min_periods=slow).mean())
     uptrend = fast_ma.shift(1) > slow_ma.shift(1)
 
     reversal = (close > open_) & (close > close.shift(1)) & (close > down_close)
@@ -146,7 +148,7 @@ def rps_breakout(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     high_ratio = float(params.get("high_ratio", 0.95))
 
     rps = close.pct_change(window, fill_method=None).rank(axis=1, pct=True)
-    rolling_high = close.rolling(window, min_periods=window).max()
+    rolling_high = cast(pd.DataFrame, close.rolling(window, min_periods=window).max())
     near_high = close >= rolling_high * high_ratio
     result = ((rps >= rps_min) & near_high).astype(float)
     return _mask_valid(result, close, rolling_high)

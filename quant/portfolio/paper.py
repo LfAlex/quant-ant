@@ -9,20 +9,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
 from quant.backtest.market_rules import RuleSetMissing, resolve_rule
+from quant.core.db import require_row
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.data.industry import get_industry_at
 from quant.strategy.config import ExitRules
 
@@ -58,6 +62,19 @@ class PaperSettings:
                 raise ValueError(f"{name} 不能为负")
         if self.lot_size <= 0:
             raise ValueError("lot_size 必须为正")
+
+
+def paper_cost_model(settings: PaperSettings) -> dict[str, Any]:
+    terms = {
+        "method": "paper-open-v1",
+        "commission": settings.fee,
+        "minimum_commission": MIN_COMMISSION,
+        "stamp": settings.stamp,
+        "slippage": settings.slippage,
+        "lot_size": settings.lot_size,
+    }
+    version = hashlib.sha256(json.dumps(terms, sort_keys=True).encode()).hexdigest()
+    return {"version": version, **terms}
 
 
 @dataclass
@@ -97,6 +114,12 @@ def _signal_reason_text(codes: Sequence[str] | None) -> str | None:
     return " / ".join(labels) or None
 
 
+def _session_date(value: Any) -> date:
+    if pd.isna(value):
+        raise ValueError("交易日期缺失")
+    return cast(pd.Timestamp, pd.Timestamp(value)).date()
+
+
 def simulate_paper(
     signals: Mapping[date, Sequence[PaperTarget]],
     bars: pd.DataFrame,
@@ -123,14 +146,15 @@ def simulate_paper(
     closes: dict[tuple[date, str], float] = {}
     highs: dict[tuple[date, str], float] = {}
     lows: dict[tuple[date, str], float] = {}
-    for row in bars.itertuples(index=False):
-        raw_day = row.trade_date
-        day = raw_day if isinstance(raw_day, date) else pd.Timestamp(raw_day).date()
-        symbol = str(row.symbol)
-        open_price = float(row.open or 0.0)
-        close_price = float(row.close or 0.0)
-        high = float(getattr(row, "high", 0.0) or 0.0)
-        low = float(getattr(row, "low", 0.0) or 0.0)
+    columns = ["trade_date", "symbol", "open", "close", "high", "low"]
+    rows = bars.reindex(columns=columns, fill_value=0.0).itertuples(index=False, name=None)
+    for raw_day, code, opening, closing, raw_high, raw_low in rows:
+        day = _session_date(raw_day)
+        symbol = str(code)
+        open_price = float(opening or 0.0)
+        close_price = float(closing or 0.0)
+        high = float(raw_high or 0.0)
+        low = float(raw_low or 0.0)
         if open_price > 0:
             opens[(day, symbol)] = open_price
         if close_price > 0:
@@ -577,11 +601,11 @@ def _default_benchmark_loader(data_dir: Path) -> BenchmarkLoader:
         if frame is None or frame.empty or "close" not in frame.columns:
             return None
         series = pd.Series(
-            pd.to_numeric(frame["close"], errors="coerce").to_numpy(),
+            numeric_series(frame["close"]).to_numpy(),
             index=pd.DatetimeIndex(pd.to_datetime(frame["trade_date"])),
             dtype=float,
         ).dropna()
-        series = series[~series.index.duplicated(keep="last")].sort_index()
+        series = cast(pd.Series, series.loc[~series.index.duplicated(keep="last")]).sort_index()
         return series if len(series) > 1 else None
 
     return load
@@ -683,7 +707,7 @@ def _upsert_portfolio(
                 Jsonb(dict(metrics)),
             ),
         )
-        return int(cur.fetchone()[0])
+        return int(require_row(cur.fetchone())[0])
 
 
 def _replace_rows(conn: Connection, portfolio_id: int, result: PaperResult) -> None:
@@ -866,8 +890,8 @@ def rebuild_paper_portfolios(
             signals_all = _load_signals(conn, stored.strategy_id, raw_start, as_of)
             benchmark = benchmark_loader(config.backtest.benchmark)
             if benchmark is not None:
-                benchmark = benchmark[benchmark.index <= pd.Timestamp(as_of)]
-                full_calendar = [ts.date() for ts in benchmark.index]
+                benchmark = cast(pd.Series, benchmark.loc[benchmark.index <= pd.Timestamp(as_of)])
+                full_calendar = [_session_date(ts) for ts in benchmark.index]
             else:
                 full_calendar = sorted(signals_all)
             if not full_calendar:
@@ -891,7 +915,11 @@ def rebuild_paper_portfolios(
                     window_days=window_days,
                     start_date=start,
                     end_date=as_of,
-                    params={"benchmark": config.backtest.benchmark, "window_days": window_days},
+                    params={
+                        "benchmark": config.backtest.benchmark,
+                        "window_days": window_days,
+                        "cost_model": paper_cost_model(settings),
+                    },
                     metrics=_empty_metrics(initial_cash),
                 )
                 _replace_rows(conn, portfolio_id, PaperResult())
@@ -902,7 +930,7 @@ def rebuild_paper_portfolios(
                 continue
             bars = bars_loader(symbols, start, as_of)
             if benchmark is None and not bars.empty:
-                bar_days = sorted({pd.Timestamp(value).date() for value in bars["trade_date"]})
+                bar_days = sorted({_session_date(value) for value in bars["trade_date"]})
                 calendar = [day for day in bar_days if start <= day <= as_of]
             result = simulate_paper(
                 signals,
@@ -922,7 +950,11 @@ def rebuild_paper_portfolios(
                 window_days=window_days,
                 start_date=start,
                 end_date=as_of,
-                params={"benchmark": config.backtest.benchmark, "window_days": window_days},
+                params={
+                    "benchmark": config.backtest.benchmark,
+                    "window_days": window_days,
+                    "cost_model": paper_cost_model(settings),
+                },
                 metrics=result.metrics,
             )
             _replace_rows(conn, portfolio_id, result)

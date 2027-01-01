@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -75,7 +75,7 @@ def sector_strength(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         score = score.add(limit_weight * zscore_rows(limit_ratio), fill_value=0.0)
 
     result = map_concepts_to_stocks(score, members, dates, how="max")
-    if not result.notna().any().any():
+    if not result.notna().to_numpy().any():
         return pd.DataFrame()
     return result.reindex(columns=panel.columns)
 
@@ -128,7 +128,7 @@ def leader_rank(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         dates,
     )
     result = map_concepts_to_stocks(ranked, members, dates, how="max")
-    if not result.notna().any().any():
+    if not result.notna().to_numpy().any():
         return pd.DataFrame()
     return result.reindex(columns=returns.columns)
 
@@ -173,10 +173,10 @@ def turnover_agg(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     panel.columns = panel.columns.astype(str)
     dates = pd.DatetimeIndex(panel.index)
 
-    baseline = panel.rolling(window, min_periods=min_periods).mean().shift(1)
+    baseline = cast(pd.DataFrame, panel.rolling(window, min_periods=min_periods).mean()).shift(1)
     change = (panel / baseline.replace(0, np.nan) - 1).clip(lower=-0.95, upper=10.0)
     concept_change = concept_aggregate(members, change, dates, how="mean")
     result = map_concepts_to_stocks(concept_change, members, dates, how="max")
-    if not result.notna().any().any():
+    if not result.notna().to_numpy().any():
         return pd.DataFrame()
     return result.reindex(columns=panel.columns)

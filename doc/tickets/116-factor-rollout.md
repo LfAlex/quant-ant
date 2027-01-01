@@ -4,8 +4,10 @@
 
 **Blocked by:** 103, 110
 
-**Status:** deferred（M3；等发布事务与无模型闭环稳定后再开）
-**Triage:** deferred
+**Status:** done（本地验收）
+**Triage:** done
+
+已验证新旧版本对照、费用和回撤门禁、冗余检查、清单漂移、混合批次及回滚。生产未启用。[验收记录](../local-validation-20261231.md)
 
 ## 背景
 
@@ -28,14 +30,14 @@
 
 ## 验收
 
-- [ ] 范围按 lineage 准确圈定，pin/跨 owner 被排除并列出原因
-- [ ] 预演不写 `strategy_config`
-- [ ] 逐项门禁失败在 partial 下 skipped、all_or_nothing 下整批拒绝
-- [ ] 配置 diff 只有因子版本字段
-- [ ] 批次回滚后全部回到 `from_version`
-- [ ] 预演后改策略触发 `ROLLOUT_ITEM_STALE`
-- [ ] 单批超限拒绝；开关默认关闭
-- [ ] 相关测试与 `ruff check` 通过
+- [x] 范围按 lineage 准确圈定，pin/跨 owner 被排除并列出原因
+- [x] 预演不写 `strategy_config`
+- [x] 逐项门禁失败在 partial 下 skipped、all_or_nothing 下整批拒绝
+- [x] 配置 diff 只有因子版本字段
+- [x] 批次回滚后全部回到 `from_version`
+- [x] 预演后改策略触发 `ROLLOUT_ITEM_STALE`
+- [x] 单批超限拒绝；开关默认关闭
+- [x] 相关测试与 `ruff check` 通过
 
 ## 延后说明
 

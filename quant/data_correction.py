@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date, datetime
+from typing import LiteralString
 
 import pandas as pd
 from psycopg.connection import Connection
 
+from quant.core.config import get_settings
 from quant.lineage import get_factor_lineage
 
 
@@ -137,7 +139,7 @@ def get_correction_history(
     Returns:
         修正记录列表
     """
-    clauses: list[str] = []
+    clauses: list[LiteralString] = []
     params: list[object] = []
     if factor_name is not None:
         clauses.append("factor_name = %s")
@@ -199,40 +201,11 @@ def replay_with_correction(
     Returns:
         (output, is_consistent)
     """
-    from quant.lineage import compute_dataframe_hash
     from quant.replay import ReplayService
 
-    # 获取血缘记录
-    lineage = get_factor_lineage(conn, factor_name, replay_date)
-    if not lineage:
-        raise ValueError(f"No lineage found for {factor_name} on {replay_date}")
-
-    # 如果指定了目标版本，检查是否匹配
-    if target_version is not None and lineage.factor_version != target_version:
-        # 查找该版本的历史记录
-        corrections = get_correction_history(conn, factor_name)
-        version_lineage = None
-        for corr in corrections:
-            if corr.new_version == target_version:
-                # 找到该版本的修正记录，使用修正前的数据
-                version_lineage = lineage
-                break
-
-        if not version_lineage:
-            raise ValueError(
-                f"No lineage found for {factor_name} v{target_version} on {replay_date}"
-            )
-
-    # 验证输入数据哈希
-    input_hash = compute_dataframe_hash(input_data)
-    if lineage.input_hash and input_hash != lineage.input_hash:
-        return pd.DataFrame(), False
-
-    # 重算因子
-    replay_service = ReplayService(conn, input_data.index[0])
-    output, is_consistent = replay_service.replay_factor(factor_name, replay_date, input_data)
-
-    return output, is_consistent
+    return ReplayService(conn, get_settings().data_dir).replay_factor(
+        factor_name, replay_date, input_data, factor_version=target_version
+    )
 
 
 def create_correction_backup(

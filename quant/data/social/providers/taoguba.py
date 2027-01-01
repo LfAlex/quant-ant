@@ -92,7 +92,7 @@ def _post_url(record: Mapping[str, Any], ticker: str) -> str:
 
 def _image_urls(record: Mapping[str, Any]) -> tuple[str, ...]:
     """帖子图片：`imgurl`（正文图）与 `tops.images`（主帖图），都是相对 image.tgb.cn 的路径。"""
-    tops = record.get("tops") if isinstance(record.get("tops"), Mapping) else {}
+    tops = value if isinstance(value := record.get("tops"), Mapping) else {}
     urls: list[str] = []
     for raw in (record.get("imgurl"), tops.get("images")):
         if isinstance(raw, str):

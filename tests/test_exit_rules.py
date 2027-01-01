@@ -226,6 +226,33 @@ def test_stop_loss_gap_down_fills_below_trigger() -> None:
     assert sells[0]["price"] == pytest.approx(8.5)
 
 
+def test_experimental_scale_out_sells_once_and_tracks_remaining_position() -> None:
+    symbol = SYMBOLS[0]
+    bars = _bars(
+        {
+            (index, symbol): {"open": 10.7, "high": 11.3, "low": 10.5, "close": 10.8}
+            for index in (10, 11)
+        }
+    )
+    rules = ExitRules(
+        stop_loss=0.1, take_profit_r=1, trailing_take_profit="breakeven", exit_stack=["trailing"]
+    )
+    strategy = ConfigurableStrategy(
+        _config(exit_rules=rules), {"test_score": _scores(switch_at=11)}, _meta()
+    )
+    settings = StrategyRunSettings(
+        start=_date(0), end=_date(15), slippage=0, impact_coef=0, experimental_scale_out=True
+    )
+    result = run_strategy_backtest(
+        strategy, bars, pd.Series(3000.0, index=DATES), settings, rebalance="daily"
+    )
+    sales = [trade for trade in _trades(result, "sell") if trade["symbol"] == symbol]
+    assert [trade["exit_reason"] for trade in sales] == ["take_profit", "trailing_stop"]
+    bought = _trades(result, "buy")[0]["quantity"]
+    assert sales[0]["quantity"] == bought // 200 * 100
+    assert sum(trade["quantity"] for trade in sales) == bought
+
+
 def test_take_profit_uses_r_multiple_of_stop_distance() -> None:
     bars = _bars(
         {

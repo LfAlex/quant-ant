@@ -22,6 +22,7 @@ from typing import Any, Literal
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.factor.values import BackfillIncomplete, require_full_coverage
 from quant.research_ai.resolver import CURRENT_CONFIG_SCHEMA_VERSION
 from quant.research_ai.snapshot import Snapshot, SnapshotError, get_snapshot
 from quant.strategy.config import SavedStrategy, StrategyConfig, StrategyConfigError
@@ -401,7 +402,7 @@ def _load_trial(
     with conn.cursor() as cur:
         cur.execute(
             "SELECT snapshot_id, status, resolved_config, resolved_config_hash, "
-            "config_schema_version FROM research_trial WHERE trial_id = %s",
+            "config_schema_version,action_type FROM research_trial WHERE trial_id = %s",
             (trial_id,),
         )
         row = cur.fetchone()
@@ -413,6 +414,8 @@ def _load_trial(
             "试验与快照不属于同一研究快照",
             {"trial_id": trial_id, "snapshot_id": snapshot_id, "trial_snapshot_id": int(row[0])},
         )
+    if str(row[5]).startswith("rl_"):
+        raise PublishError("RL_SHADOW_ONLY", "仓位训练候选仅供影子观察")
     status = str(row[1])
     if status not in PUBLISHABLE_TRIAL_STATUSES:
         raise PublishError(
@@ -438,6 +441,35 @@ def _check_artifacts(conn: Connection, trial_id: int) -> None:
             "试验缺少可校验的结果产物，不能发布",
             {"trial_id": trial_id},
         )
+
+
+def _check_coverage(conn: Connection, snapshot: Snapshot, config: StrategyConfig) -> None:
+    for name in _config_factor_names(config.to_dict()):
+        version = snapshot.ref.factor_versions.get(name)
+        row = conn.execute(
+            "SELECT version,source FROM factor_version WHERE factor_name=%s "
+            "AND version=COALESCE(%s,(SELECT version FROM factor_registry WHERE name=%s))",
+            (name, version, name),
+        ).fetchone()
+        if not row or (row[0] == 1 and row[1] == "manual"):
+            continue
+        protocol = snapshot.protocol
+        start = (protocol.get("research_window") or [None])[0]
+        end = (protocol.get("shadow_window") or protocol.get("select_window") or [None])[-1]
+        if not start or not end:
+            raise PublishError("BACKFILL_INCOMPLETE", f"{name} 缺少回填协议区间")
+        try:
+            report = require_full_coverage(
+                conn,
+                factor_name=name,
+                version=row[0],
+                protocol_start=date.fromisoformat(start),
+                protocol_end=date.fromisoformat(end),
+            )
+        except BackfillIncomplete as exc:
+            raise PublishError(exc.code, exc.message, exc.detail) from exc
+        if not report.expected_days:
+            raise PublishError("BACKFILL_INCOMPLETE", f"{name} 协议区间没有交易日")
 
 
 def _check_factor_state(
@@ -691,6 +723,7 @@ def preview_publish(
             config=final_config.to_dict(),
             factor_versions=snapshot.ref.factor_versions,
         )
+        _check_coverage(conn, snapshot, final_config)
     except PublishError as exc:
         blocking.append(exc.to_dict())
     replayed = False
@@ -919,6 +952,7 @@ def publish(
                 config=final_config.to_dict(),
                 factor_versions=snapshot.ref.factor_versions,
             )
+            _check_coverage(conn, snapshot, final_config)
             extra = (
                 {
                     "rebase": {

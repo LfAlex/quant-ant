@@ -82,6 +82,41 @@ def _scores() -> pd.DataFrame:
     return pd.DataFrame({"600000.SH": 1.0, "600001.SH": 0.9, "600002.SH": 0.5}, index=DATES)
 
 
+def test_rollout_review_runs_both_versions(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from quant.backtest.market_rules import default_rule_book
+    from quant.research_ai import rollout_review as review
+
+    config = _config().to_dict()
+    panels = {"test_score": _scores()}
+    inputs = panels, _meta(), _bars(), pd.Series(3000.0, index=DATES)
+    monkeypatch.setattr(review, "get_settings", lambda: SimpleNamespace(data_dir=tmp_path))
+    monkeypatch.setattr(
+        review,
+        "DefaultBackend",
+        lambda *a: SimpleNamespace(backtest_inputs=lambda *args, **kw: inputs),
+    )
+    monkeypatch.setattr(review, "load_rule_book", lambda conn: default_rule_book())
+    monkeypatch.setattr(review, "read_panel", lambda *a, **kw: _scores())
+    result = review.review(None, config, {"test_score": 1}, "test_score", 2)
+    assert result["baseline"] == result["candidate"]
+    assert result["reason"] == "ROLLOUT_NO_IMPROVEMENT"
+
+
+def test_shadow_position_matching():
+    from quant.research_ai.rl.environment import MatchingEnvironment
+
+    env = MatchingEnvironment(
+        _config(), {"test_score": _scores()}, _meta(), _bars(), pd.Series(3000.0, index=DATES)
+    )
+    assert env(pd.Series(0.1, index=DATES)) < 0
+    with pytest.raises(ValueError, match="超限"):
+        env(pd.Series(1.2, index=DATES))
+    with pytest.raises(ValueError, match="不一致"):
+        env(pd.Series(0.1, index=DATES.delete(5)))
+
+
 def _late_scores(signal_index: int = 14) -> pd.DataFrame:
     """只在指定日给 A 有效分数，确保回测在该日之后才建仓。"""
     panel = pd.DataFrame(index=DATES, columns=SYMBOLS, dtype=float)
@@ -154,7 +189,12 @@ def test_exit_rules_reject_invalid_new_combinations() -> None:
 
 
 def test_legacy_pct_stop_result_unchanged() -> None:
-    bars = _bars({(10, "600000.SH"): {"open": 9.5, "high": 9.6, "low": 8.8, "close": 9.2}})
+    bars = _bars(
+        {
+            (9, "600000.SH"): {"close": 9.9},
+            (10, "600000.SH"): {"open": 9.5, "high": 9.6, "low": 8.92, "close": 9.2},
+        }
+    )
     result = _run(scores=_scores(), bars=bars, exit_rules=ExitRules(stop_loss=0.10))
 
     sells = _trades(result, "sell")
@@ -189,7 +229,8 @@ def test_structure_stop_takes_lower_swing_low_and_subtracts_beta_atr() -> None:
     bars = _bars(
         {
             (5, "600000.SH"): {"open": 9.8, "high": 10.2, "low": 9.0, "close": 9.9},
-            (16, "600000.SH"): {"open": 9.5, "high": 9.6, "low": 8.5, "close": 9.2},
+            (15, "600000.SH"): {"low": 9.7, "close": 9.7},
+            (16, "600000.SH"): {"open": 9.5, "high": 9.6, "low": 8.75, "close": 9.2},
         }
     )
     result = _run(
@@ -290,9 +331,9 @@ def test_rolled_over_event_when_exit_order_not_filled() -> None:
     result = _run(scores=_scores(), bars=bars, exit_rules=ExitRules(max_holding_days=5))
 
     sells = _trades(result, "sell")
-    assert sells[0]["trade_date"] == _date(7).isoformat()
+    assert sells[0]["trade_date"] == _date(8).isoformat()
     rolled = [event for event in result.to_dict()["events"] if event["event"] == "rolled_over"]
-    assert rolled and rolled[0]["reason"] == "unfilled_exit"
+    assert [event["reason"] for event in rolled] == ["unfilled_exit", "unfilled_exit"]
 
 
 # ---- 多策略仲裁 ----

@@ -185,3 +185,33 @@ describe("只读回放铺开训练区间", () => {
     expect(chart.getVisibleRange().to).toBeGreaterThanOrEqual(chart.getDataList().length - 1);
   });
 });
+
+describe("模拟组合成交区间", () => {
+  it("打开及重置时都显示早期买入与后续卖出", async () => {
+    render(
+      <KLineChartView
+        bars={ALL}
+        dataVersion="paper"
+        tradeRange={{ first: ALL[22].timestamp, last: ALL[235].timestamp }}
+        markers={[
+          { action: "buy", revealed_index: 22, price: 10.22 },
+          { action: "sell", revealed_index: 235, price: 12.35 },
+        ]}
+      />,
+    );
+    await wait(350);
+    const chart = holder.chart;
+    const visible = () => {
+      const { from, to } = chart.getVisibleRange();
+      expect(from).toBeLessThanOrEqual(22);
+      expect(to).toBeGreaterThan(235);
+    };
+    visible();
+    chart.setBarSpace(10);
+    chart.scrollToRealTime(0);
+    expect(chart.getVisibleRange().from).toBeGreaterThan(22);
+    screen.getByText("重置缩放").click();
+    await wait(100);
+    visible();
+  });
+});

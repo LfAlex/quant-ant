@@ -257,7 +257,12 @@ def _as_dict(value: object) -> dict[str, Any]:
         return value
     if value is None:
         return {}
-    return json.loads(value)
+    if not isinstance(value, (str, bytes, bytearray)):
+        raise TypeError("因子元数据必须是 JSON 对象")
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise ValueError("因子元数据必须是 JSON 对象")
+    return parsed
 
 
 def load_factor_spec(spec: FactorSpec) -> FactorSpec:

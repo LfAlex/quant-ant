@@ -169,6 +169,7 @@ class StrategyRunSettings:
     risk_free_rate: float = 0.03
     rule_book: RuleBook | None = None
     dividend_tax_rate: float = 0.0
+    experimental_scale_out: bool = False
 
     def __post_init__(self) -> None:
         if self.start > self.end:
@@ -259,7 +260,11 @@ def prepare_bars(bars: pd.DataFrame) -> pd.DataFrame:
         suspended = status.fillna(1).eq(0)
     else:
         suspended = pd.Series(False, index=df.index)
-    df["_suspended"] = suspended | df["volume"].fillna(0).le(0)
+    # A closing VWAP anomaly must not cancel an order filled at that morning's open.
+    no_volume = df["volume"].fillna(0).le(0)
+    if "invalid_liquidity" in df:
+        no_volume &= ~df["invalid_liquidity"].fillna(False).astype(bool)
+    df["_suspended"] = suspended | no_volume
 
     if "is_delisting" not in df.columns:
         df["is_delisting"] = False
@@ -451,6 +456,7 @@ class StrategyBacktestResult:
                 "deal": self.settings.deal,
                 "lot_size": self.settings.lot_size,
                 "dividend_tax_rate": self.settings.dividend_tax_rate,
+                "experimental_scale_out": self.settings.experimental_scale_out,
             },
             "metrics": self.metrics_dict(),
             "nav_points": int(len(self.nav)),
@@ -487,12 +493,14 @@ class _Runner:
         rebalance: str,
         should_cancel: Callable[[], bool] | None = None,
         on_progress: Callable[[int, int, str], None] | None = None,
+        on_nav: Callable[[int, float], None] | None = None,
     ) -> None:
         self.strategy = strategy
         self.settings = settings
         self.rebalance = rebalance
         self.should_cancel = should_cancel
         self.on_progress = on_progress
+        self.on_nav = on_nav
         self.frame, self._corporate_events, self._has_raw_execution = _prepare_execution_frame(bars)
         start_ts = pd.Timestamp(settings.start)
         end_ts = pd.Timestamp(settings.end)
@@ -559,6 +567,7 @@ class _Runner:
         self._day_positions = {ts: i for i, ts in enumerate(self.trading_days)}
         self._entry_index: dict[str, int] = {}
         self._cooldown_until: dict[str, int] = {}
+        self._scaled_out: set[str] = set()
         self._stop_prices: dict[str, Decimal] = {}
         self._stop_levels: dict[str, dict[str, Decimal]] = {}
         self._initial_stops: dict[str, Decimal] = {}
@@ -1391,6 +1400,10 @@ class _Runner:
             return
         reason, fill_base = trigger[1], trigger[2]
         quantity = position.available_quantity
+        scale_out = self.settings.experimental_scale_out and reason == "take_profit"
+        if scale_out:
+            lot = self.settings.lot_size
+            quantity = (quantity // (2 * lot)) * lot or quantity
         filled = self._place(
             ts,
             symbol,
@@ -1402,7 +1415,10 @@ class _Runner:
         if filled <= 0:
             self._event(ts, symbol, "rolled_over", "unfilled_exit", f"{reason} 卖单未成交，顺延")
             return
+        if scale_out:
+            self._scaled_out.add(symbol)
         if self.account.positions[symbol].quantity <= 0:
+            self._scaled_out.discard(symbol)
             self._entry_index.pop(symbol, None)
             self._cooldown_until[symbol] = day_index + int(rules.cooldown_days or 0)
 
@@ -1639,8 +1655,11 @@ class _Runner:
                 elif trigger is None:
                     trigger = stop_trigger
 
-            if stop_price is not None and r_multiple is not None:
-                target = (avg_cost + r_multiple * (avg_cost - stop_price)).quantize(
+            anchor = stop_price
+            if self.settings.experimental_scale_out:
+                anchor = self._initial_stops.get(symbol, stop_price)
+            if anchor is not None and r_multiple is not None and symbol not in self._scaled_out:
+                target = (avg_cost + r_multiple * (avg_cost - anchor)).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
                 )
                 if bar.high >= target:
@@ -1806,6 +1825,8 @@ class _Runner:
                     self._rebalance(ts, executions)
             self.nav_index.append(cast(pd.Timestamp, ts))
             self.nav_values.append(self._mark(cast(pd.Timestamp, ts)))
+            if self.on_nav is not None:
+                self.on_nav(index, self.nav_values[-1])
             self._update_trailing(cast(pd.Timestamp, ts))
             if self.on_progress is not None:
                 self.on_progress(
@@ -1877,6 +1898,7 @@ def run_strategy_backtest(
     rebalance: str = "monthly",
     should_cancel: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
+    on_nav: Callable[[int, float], None] | None = None,
     rule_book: RuleBook | None = None,
 ) -> StrategyBacktestResult:
     """运行一次配置化策略回测。"""
@@ -1892,4 +1914,5 @@ def run_strategy_backtest(
         rebalance,
         should_cancel=should_cancel,
         on_progress=on_progress,
+        on_nav=on_nav,
     ).run()

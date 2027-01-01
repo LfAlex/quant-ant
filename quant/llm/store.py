@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from datetime import date
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
 
 
@@ -71,7 +72,7 @@ def save_analysis(
                 code_version,
             ),
         )
-        row = cur.fetchone()
+        row = require_row(cur.fetchone())
     return int(row[0])
 
 
@@ -116,7 +117,7 @@ def load_analyses(
     *,
     symbol: str | None = None,
 ) -> list[dict[str, Any]]:
-    clauses = ["a.trade_date = %s"]
+    clauses: list[LiteralString] = ["a.trade_date = %s"]
     params: list[Any] = [trade_date]
     if symbol:
         clauses.append("a.symbol = %s")

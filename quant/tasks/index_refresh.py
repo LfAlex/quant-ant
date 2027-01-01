@@ -76,7 +76,7 @@ def refresh_indices(
             detail["failures"][code] = f"{type(exc).__name__}: {exc}"
             continue
 
-        if code not in _AMOUNT_CODES or daily["amount"].notna().any():
+        if code not in _AMOUNT_CODES or bool(daily["amount"].notna().any()):
             continue
         try:
             bs = BaostockAdapter()
@@ -84,7 +84,7 @@ def refresh_indices(
                 raw = bs.fetch_index_daily(code, start, end)
             finally:
                 bs.logout()
-            if not raw.empty and "amount" in raw.columns and raw["amount"].notna().any():
+            if not raw.empty and "amount" in raw.columns and bool(raw["amount"].notna().any()):
                 append_index_daily(data_dir, code, raw, source="baostock:index")
                 detail["results"][code]["amount_filled"] = True
         except Exception as exc:  # noqa: BLE001 - 成交额补不到不影响 OHLC 结论

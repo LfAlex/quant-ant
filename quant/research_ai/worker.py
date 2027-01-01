@@ -41,6 +41,7 @@ from quant.core.config import get_settings
 from quant.core.db import connect
 from quant.core.jsonutil import jsonable
 from quant.pipeline.backend import DefaultBackend
+from quant.research_ai.autotune import SearchPruned, search_monitor
 from quant.research_ai.evidence import attribution, compare, evaluate_windows
 from quant.research_ai.experimental import evaluate_factor, trial_config
 from quant.research_ai.orchestrator import transition_trial
@@ -186,13 +187,14 @@ def _default_runner(conn: Connection, data_dir: Path, trial: dict[str, Any]) -> 
         base = StrategyConfig.from_dict(trial["baseline"])
         source = base if trial["dsl"] else config
         panels, meta, bars, benchmark = backend.backtest_inputs(
-            source, settings.start, settings.end
+            source, settings.start, settings.end, factor_versions=trial.get("factor_versions")
         )
         rule_book = load_rule_book(conn)
         review = {}
         if trial["dsl"]:
             review = evaluate_factor(trial["dsl"], bars, panels, protocol)
         strategy = ConfigurableStrategy(config, factor_panels=panels, meta=meta)
+        monitor = trial.pop("_search_monitor", None)
         result = run_strategy_backtest(
             strategy,
             bars,
@@ -202,8 +204,12 @@ def _default_runner(conn: Connection, data_dir: Path, trial: dict[str, Any]) -> 
             should_cancel=should_cancel,
             on_progress=on_progress,
             rule_book=rule_book,
+            on_nav=monitor.observe if monitor else None,
         )
         payload = dict(jsonable(result.to_dict()))
+        if monitor:
+            payload["metrics"]["search_path"] = monitor.path
+            payload["metrics"]["degraded"] = bool(result.degraded or result.data_missing_flags)
         if review:
             payload["metrics"]["factor_review"] = review
         payload["nav"] = _dated_values(result.nav)
@@ -781,13 +787,15 @@ def _run_one(
                 on_progress=on_progress,
                 rebalance=resolve_rebalance(trial["protocol"], rebalance),
             )
+            if runner is None:
+                trial["_search_monitor"] = search_monitor(conn, trial)
             payload = dict(active_runner(config, start, end, **options))
             if trial["protocol"].get("agent") is True:
                 base = StrategyConfig.from_dict(trial["baseline"])
                 baseline_runner = runner or _default_runner(conn, data_dir, {**trial, "dsl": None})
                 baseline = baseline_runner(base, start, end, **options)
                 metrics = payload.setdefault("metrics", {})
-                metrics["degraded"] = bool(payload.get("degraded"))
+                metrics["degraded"] = bool(metrics.get("degraded") or payload.get("degraded"))
                 stat = psr(_returns_values(payload))
                 if stat.status == "ok":
                     metrics.update(stat.details)
@@ -817,6 +825,15 @@ def _run_one(
             if state["timed_out"]:
                 raise BacktestCancelled("回测越过超时边界")
             saved = _persist_result(conn, trial_id, payload, data_dir=data_dir)
+        except SearchPruned as exc:
+            transition_trial(
+                conn, trial_id, "cancelled", error_code="SEARCH_PRUNED", error_detail=str(exc)
+            )
+            outcome = {"trial_id": trial_id, "status": "pruned", "reason": str(exc)}
+            task_service.record_work_item(
+                task_id, f"trial:{trial_id}", WORK_ITEM_CHANNEL, "skipped", result=outcome
+            )
+            return outcome
         except BacktestCancelled as exc:
             if state["timed_out"] or not task_service.should_cancel(task_id):
                 _fail_trial(conn, trial_id, "TIMEOUT", str(exc) or "回测超时")

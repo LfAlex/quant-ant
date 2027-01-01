@@ -24,10 +24,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
+from quant.core.numeric import numeric_series
 from quant.data.adjust import AdjustmentEngine
 from quant.data.store import read_daily
 
@@ -88,12 +89,12 @@ def to_close_series(df: pd.DataFrame, column: str) -> pd.Series:
     """取 date 索引的收盘价序列（正值、去重、升序）。"""
     if df is None or df.empty or column not in df.columns:
         return pd.Series(dtype="float64")
-    frame = df[["date", column]].copy()
+    frame = cast(pd.DataFrame, df[["date", column]]).copy()
     frame["date"] = pd.to_datetime(frame["date"]).dt.date
-    values = pd.to_numeric(frame[column], errors="coerce")
+    values = numeric_series(frame[column])
     series = pd.Series(values.to_numpy(), index=frame["date"].to_numpy(), dtype="float64")
-    series = series[series > 0]
-    return series[~series.index.duplicated(keep="last")].sort_index()
+    series = cast(pd.Series, series.loc[series > 0])
+    return cast(pd.Series, series.loc[~series.index.duplicated(keep="last")]).sort_index()
 
 
 def local_qfq_series(
@@ -108,7 +109,7 @@ def local_qfq_series(
     raw = read_daily(data_dir, symbol)
     if raw is None or raw.empty:
         return pd.Series(dtype="float64")
-    window = raw[(raw["date"] >= start) & (raw["date"] <= end)]
+    window = cast(pd.DataFrame, raw[(raw["date"] >= start) & (raw["date"] <= end)])
     if window.empty:
         return pd.Series(dtype="float64")
     return to_close_series(engine.calculate_qfq(symbol, window.sort_values("date")), "qfq_close")
@@ -124,7 +125,7 @@ def raw_close_series(symbol: str, start: date, end: date, *, data_dir: Path) -> 
     raw = read_daily(data_dir, symbol)
     if raw is None or raw.empty:
         return pd.Series(dtype="float64")
-    window = raw[(raw["date"] >= start) & (raw["date"] <= end)]
+    window = cast(pd.DataFrame, raw[(raw["date"] >= start) & (raw["date"] <= end)])
     return to_close_series(window, "close")
 
 
@@ -150,7 +151,7 @@ def resolve_window(
         return start, end
     if local_full.empty:
         raise ValueError("无本地日线，无法确定校验区间")
-    resolved_end = end or max(local_full.index)
+    resolved_end = end or cast(date, max(local_full.index))
     resolved_start = start or resolved_end - timedelta(days=window_days)
     return resolved_start, resolved_end
 

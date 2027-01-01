@@ -13,7 +13,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, LiteralString, Protocol, cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -195,7 +195,7 @@ def summarize(
     oos_drawdown: float | None = None
     if test_returns:
         combined = pd.concat(test_returns).sort_index()
-        combined = combined[~combined.index.duplicated(keep="last")]
+        combined = cast(pd.Series, combined.loc[~combined.index.duplicated(keep="last")])
         nav = (1 + combined).cumprod()
         calculator = PerformanceCalculator(risk_free_rate=risk_free_rate)
         oos_return = _finite(calculator.calculate_total_return(nav))
@@ -428,7 +428,7 @@ def list_runs(
         "SELECT w.wf_id, w.strategy_id, w.strategy_name, w.status, w.params, w.summary, "
         "w.error, w.task_id, w.started_at, w.finished_at FROM strategy_walk_forward w "
     )
-    clauses: list[str] = []
+    clauses: list[LiteralString] = []
     params: list[Any] = []
     if strategy_id is not None:
         clauses.append("w.strategy_id = %s")

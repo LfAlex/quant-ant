@@ -36,7 +36,7 @@ HEADER_TOKENS = frozenset(
         "ts_code",
     }
 )
-_CSV_SEP = re.compile(r"[,;，；\t]")
+_CSV_SEP = re.compile(r"[,;，；、|｜\t]")
 _SPACE_SEP = re.compile(r"\s+")
 _SUFFIX = re.compile(r"^(?P<code>\d{6})\.(?P<exchange>SH|SZ|BJ)$", re.IGNORECASE)
 _PREFIX = re.compile(r"^(?P<exchange>SH|SZ|BJ)(?P<code>\d{6})$", re.IGNORECASE)

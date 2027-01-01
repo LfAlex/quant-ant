@@ -116,7 +116,7 @@ class ConfigurableStrategy:
         flags: list[str] = []
         begin, finish = start, end
         for name, panel in self._panels.items():
-            days = pd.Index(pd.to_datetime(panel.index)).date
+            days = pd.DatetimeIndex(panel.index).to_series().dt.date.to_numpy()
             mask = (days >= begin) & (days <= finish)
             window = panel.loc[mask]
             if window.empty or not bool(window.notna().to_numpy().any()):
@@ -148,7 +148,7 @@ class ConfigurableStrategy:
         mode = self.config.selection.weighting
         configured = {fw.name: fw.weight for fw in self.config.factors}
 
-        if mode == "fixed":
+        if mode in {"fixed", "bandit"}:
             resolved = configured
         elif mode == "equal":
             equal_weight = 1.0 / len(configured)
@@ -340,7 +340,10 @@ class ConfigurableStrategy:
             solution = solve_portfolio(
                 self.config.portfolio.optimizer,
                 list(selected),
-                scores={symbol: float(scores.get(symbol, 0.0)) for symbol in selected},
+                scores={
+                    symbol: float(scores[symbol]) if symbol in scores else 0.0
+                    for symbol in selected
+                },
                 returns=self._returns_before(td),
                 industries=industries,
                 benchmark_industry_weights=benchmark,

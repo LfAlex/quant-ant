@@ -45,6 +45,23 @@ describe("StockKLineChart 数据适配", () => {
     };
   });
 
+  it("按成交日确定视窗，支持倒序明细并排除缺失的交易日", () => {
+    mocks.hookResult.payload.bars = [
+      { date: "2026-11-11" }, { date: "2026-11-12" }, { date: "2026-11-13" },
+    ];
+    renderToString(createElement(StockKLineChart, {
+      symbol: "600000.SH", fitTradeRange: true,
+      tradeMarkers: [
+        { trade_date: "2026-11-13", side: "sell", price: 12 },
+        { trade_date: "2026-11-12T09:30:00+08:00", side: "buy", price: 10 },
+        { trade_date: "2026-11-10", side: "buy", price: 9 },
+      ],
+    }));
+    const { markers, bars, tradeRange } = mocks.viewProps;
+    expect(markers.map((m) => m.revealed_index)).toEqual([2, 1]);
+    expect(tradeRange).toEqual({ first: bars[1].timestamp, last: bars[2].timestamp });
+  });
+
   it("保持原请求参数，并向受控视图传递全量版本和单根实时增量", () => {
     const indicators = { ma: true, volume: true, macd: true };
     const onCrosshairChange = vi.fn();

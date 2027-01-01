@@ -48,11 +48,11 @@ const STATUS = {
 export function backtestTradeMarkers(trades = [], bars = []) {
   const indexByDate = new Map();
   bars.forEach((bar, index) => {
-    const day = bar.date || (bar.datetime ? String(bar.datetime).slice(0, 10) : null);
+    const day = String(bar.date || bar.datetime || "").slice(0, 10);
     if (day) indexByDate.set(day, index);
   });
   return trades.flatMap((trade) => {
-    const index = indexByDate.get(trade.trade_date);
+    const index = indexByDate.get(String(trade.trade_date || "").slice(0, 10));
     if (!Number.isInteger(index)) return [];
     const isBuy = trade.side === "buy";
     const exitReason = trade.exit_reason || (isBuy ? undefined : trade.reason);
@@ -74,7 +74,7 @@ export function backtestTradeMarkers(trades = [], bars = []) {
 export default function StockKLineChart({
   symbol, period = "day", indicators, adjust = "qfq", start, end, realtime = true,
   onCrosshairChange, chipDistribution = null, chipLoading = false,
-  tradeMarkers = [], showTradeCost = false, positionCost = null,
+  tradeMarkers = [], fitTradeRange = false, showTradeCost = false, positionCost = null,
   enableDrawing = false, drawingScope = null, baseHeight, fillHeight = false,
   hoverIntraday = false,
 }) {
@@ -131,6 +131,11 @@ export default function StockKLineChart({
     () => (tradeMarkers.length ? backtestTradeMarkers(tradeMarkers, bars) : []),
     [tradeMarkers, bars],
   );
+  const tradeRange = useMemo(() => {
+    if (!fitTradeRange || !markers.length) return null;
+    const times = markers.map((marker) => chartBars[marker.revealed_index].timestamp);
+    return { first: Math.min(...times), last: Math.max(...times) };
+  }, [fitTradeRange, markers, chartBars]);
   const chartIncrement = useMemo(
     () => (increment?.bar ? toChartData(increment.bar) : null), [increment],
   );
@@ -207,6 +212,9 @@ export default function StockKLineChart({
 
   return (
     <>
+      {fitTradeRange && !loading && !error && markers.length < tradeMarkers.length ? (
+        <Alert type="warning" showIcon message={`有 ${tradeMarkers.length - markers.length} 笔成交缺少对应日期的 K 线，请查看下方操作明细。`} />
+      ) : null}
       {payload?.warning ? (
         <Alert type="warning" showIcon message={payload.warning} style={{ marginBottom: 12 }} />
       ) : null}
@@ -227,6 +235,7 @@ export default function StockKLineChart({
         chipDistribution={chipDistribution}
         maWindows={maWindows}
         markers={markers}
+        tradeRange={tradeRange}
         showCostSegments={showTradeCost}
         positionCost={positionCost}
         enableDrawing={enableDrawing}

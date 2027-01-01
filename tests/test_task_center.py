@@ -1291,6 +1291,47 @@ def test_walk_forward_can_be_created_via_unified_queue(pg, connect, tmp_path) ->
     assert task["params"]["strategy_id"] is None
 
 
+def test_cost_replay_preserves_authenticated_owner(pg, connect, tmp_path):
+    service = TaskService(connect_fn=connect)
+    repository = SimpleNamespace(task_service=service, _connect=connect, data_dir=tmp_path)
+    app = create_app(repo=repository)
+
+    @app.middleware("http")
+    async def user(request, call_next):
+        request.state.user = {"user_id": 47, "is_super": False}
+        return await call_next(request)
+
+    client = TestClient(app)
+    body = {"strategy_id": 7, "cost_source_run_id": 3, "symbols": ["000001.SZ"]}
+    response = client.post("/api/backtest/run", json=body)
+    assert response.status_code == 202, response.text
+    params = service.get(response.json()["task_id"])["params"]
+    assert params["cost_source_run_id"] == 3
+    assert params["owner"] == 47
+    for path, payload in [
+        ("/api/tasks", {"template": "strategy_backtest", "params": body}),
+        ("/api/tasks/backtest", body),
+    ]:
+        response = client.post(path, json=payload)
+        assert response.status_code == 202, response.text
+        result = response.json()
+        task = result["tasks"][0] if "tasks" in result else result
+        assert service.get(task["task_id"])["params"]["owner"] == 47
+    assert (
+        client.post(
+            "/api/tasks/backtest",
+            json={
+                "cost_source_run_id": 3,
+                "all_strategies": True,
+                "confirm": True,
+                "symbols": ["000001.SZ"],
+            },
+        ).status_code
+        == 422
+    )
+    assert client.post("/api/backtest/run", json={**body, "owner": 8}).status_code == 422
+
+
 def test_legacy_submit_endpoints_use_unified_queue(pg, connect, tmp_path) -> None:
     service = TaskService(connect_fn=connect)
     repository = SimpleNamespace(task_service=service, _connect=connect, data_dir=tmp_path)

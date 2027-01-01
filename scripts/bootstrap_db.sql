@@ -90,6 +90,10 @@ CREATE TABLE IF NOT EXISTS corporate_event_ruling (
   decided_at     timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE corporate_event_ruling
+  ADD COLUMN IF NOT EXISTS alloc_price numeric(14,6),
+  ADD COLUMN IF NOT EXISTS alloc_ratio numeric(14,6);
+
 CREATE UNIQUE INDEX IF NOT EXISTS corporate_event_ruling_event_key
   ON corporate_event_ruling (symbol, ex_date, event_type)
   WHERE ex_date IS NOT NULL;
@@ -357,10 +361,7 @@ CREATE TABLE IF NOT EXISTS strategy_config (
   UNIQUE (name, version)
 );
 
--- 同名策略只能有一个 active 版本（下游按名字取配置，多版本并行会让信号漂移）
-CREATE UNIQUE INDEX IF NOT EXISTS uq_strategy_config_active_name
-  ON strategy_config (name)
-  WHERE status = 'active';
+-- 同名 active 策略的唯一性按用户约束，由用户迁移建立。
 
 CREATE TABLE IF NOT EXISTS strategy_signal (
   id           bigserial PRIMARY KEY,
@@ -436,7 +437,7 @@ CREATE TABLE IF NOT EXISTS task_definition (
   created_at         timestamptz NOT NULL DEFAULT now(),
   updated_at         timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT task_definition_kind_check CHECK (kind IN
-    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh', 'index_refresh', 'social_ingest', 'social_watch', 'walk_forward')),
+    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh', 'index_refresh', 'anchor_check', 'social_ingest', 'social_watch', 'walk_forward')),
   CONSTRAINT task_definition_schedule_check CHECK
     (schedule_type IN ('now', 'once', 'daily', 'weekly', 'monthly')),
   CONSTRAINT task_definition_periodic_kind_check CHECK
@@ -482,7 +483,7 @@ CREATE TABLE IF NOT EXISTS task_run (
   finished_at         timestamptz,
   updated_at          timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT task_run_kind_check CHECK (kind IN
-    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh', 'index_refresh', 'social_ingest', 'social_watch', 'walk_forward')),
+    ('daily_ingest', 'daily_pipeline', 'strategy_backtest', 'replay_ingest', 'board_refresh', 'index_refresh', 'anchor_check', 'social_ingest', 'social_watch', 'walk_forward')),
   CONSTRAINT task_run_status_check CHECK (status IN
     ('queued', 'paused', 'running', 'succeeded', 'failed', 'cancelling', 'cancelled', 'abandoned')),
   UNIQUE (source_type, source_id)
@@ -839,8 +840,9 @@ CREATE TABLE IF NOT EXISTS watchlist_group (
   is_default  boolean NOT NULL DEFAULT false,
   created_at  timestamptz NOT NULL DEFAULT now()
 );
-INSERT INTO watchlist_group (name, is_default) VALUES ('默认分组', true)
-ON CONFLICT (name) DO NOTHING;
+INSERT INTO watchlist_group (name, is_default)
+SELECT '默认分组', true WHERE NOT EXISTS (SELECT 1 FROM watchlist_group)
+ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS watchlist_item (
   group_id    bigint NOT NULL REFERENCES watchlist_group(group_id) ON DELETE CASCADE,
@@ -1189,6 +1191,59 @@ CREATE TABLE IF NOT EXISTS social_watch (
 CREATE INDEX IF NOT EXISTS idx_social_watch_new
   ON social_watch (last_new_at DESC NULLS LAST);
 
+-- 先建依赖表，最后设置用户归属。复用历史 DDL，不重复覆盖已有角色菜单授权。
+\ir migrate_paper_portfolio_20261129.sql
+\ir migrate_paper_trade_reason_20261202.sql
+\ir migrate_paper_trade_signal_20261202.sql
+\ir migrate_alert_health_20261129.sql
+\ir migrate_alert_rules_20261129.sql
+\ir migrate_social_signal_20261129.sql
+\ir migrate_llm_feedback_20261129.sql
+\ir migrate_research_20261129.sql
+SELECT to_regclass('app_user') IS NULL AS bootstrap_auth \gset
+\if :bootstrap_auth
+  \ir migrate_user_auth_20261129.sql
+  \ir migrate_pipeline_lock_menu_20261130.sql
+  \ir migrate_strategy_library_20261205.sql
+  \ir migrate_lab_menu_20261212.sql
+  \ir migrate_publish_menu_20261212.sql
+  -- 与 migrate_factor_operations_menu.sql 同步，沿用外层事务。
+INSERT INTO app_menu(code,path,label,group_code,group_label,group_sort,sort,admin_only)
+VALUES ('strategy.rollouts','/lab/rollouts','因子升级','strategy','策略研究',30,28,false),
+       ('strategy.backfill','/lab/backfill','因子回填','strategy','策略研究',30,29,false)
+ON CONFLICT (code) DO NOTHING;
+INSERT INTO app_role_menu(role_id,menu_id)
+SELECT rights.role_id, target.menu_id
+FROM app_role_menu rights JOIN app_menu source ON source.menu_id=rights.menu_id
+CROSS JOIN app_menu target
+WHERE source.code='strategy.publish' AND target.code IN ('strategy.rollouts','strategy.backfill')
+ON CONFLICT DO NOTHING;
+\endif
+
+-- 仅复用滚动验证表结构，保留本脚本中新版任务类型约束。
+-- P2-9 策略 walk-forward 复验（固定当前配置，滚动训练/样本外检验）
+CREATE TABLE IF NOT EXISTS strategy_walk_forward (
+  wf_id          bigserial PRIMARY KEY,
+  strategy_id    integer NOT NULL REFERENCES strategy_config(strategy_id) ON DELETE CASCADE,
+  strategy_name  varchar(160) NOT NULL,
+  status         varchar(16) NOT NULL DEFAULT 'running'
+                 CHECK (status IN ('running', 'done', 'failed', 'cancelled')),
+  params         jsonb NOT NULL DEFAULT '{}'::jsonb,
+  folds          jsonb NOT NULL DEFAULT '[]'::jsonb,
+  summary        jsonb NOT NULL DEFAULT '{}'::jsonb,
+  error          text,
+  task_id        bigint,
+  started_at     timestamptz NOT NULL DEFAULT now(),
+  finished_at    timestamptz,
+  created_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_strategy_walk_forward_strategy
+  ON strategy_walk_forward (strategy_id, wf_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_strategy_walk_forward_created
+  ON strategy_walk_forward (created_at DESC);
+
 -- === end P7 ===
 
 -- === AI 研究子系统（票 92，与 migrate_ai_research_20261212.sql 同步）===
@@ -1290,6 +1345,14 @@ CREATE TABLE IF NOT EXISTS research_action (
   CONSTRAINT uq_research_action_idem UNIQUE (idempotency_key)
 );
 
+CREATE TABLE IF NOT EXISTS research_search (
+    search_id bigserial PRIMARY KEY,
+    campaign_id bigint NOT NULL UNIQUE REFERENCES research_campaign(campaign_id),
+    spec jsonb NOT NULL,
+    proposals jsonb NOT NULL DEFAULT '[]'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS research_trial (
   trial_id              bigserial PRIMARY KEY,
   campaign_id           bigint NOT NULL REFERENCES research_campaign(campaign_id),
@@ -1358,6 +1421,18 @@ CREATE TABLE IF NOT EXISTS research_memory (
 );
 CREATE INDEX IF NOT EXISTS idx_research_memory_asof
   ON research_memory (campaign_id, visible_as_of DESC);
+
+CREATE TABLE IF NOT EXISTS research_shadow_day (
+  baseline_id integer NOT NULL REFERENCES strategy_config(strategy_id),
+  candidate_id integer NOT NULL REFERENCES strategy_config(strategy_id),
+  trade_date date NOT NULL,
+  signals jsonb NOT NULL,
+  result jsonb NOT NULL,
+  costs jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (baseline_id,candidate_id,trade_date),
+  CHECK (baseline_id <> candidate_id)
+);
 
 CREATE TABLE IF NOT EXISTS publish_record (
   publish_id       bigserial PRIMARY KEY,
@@ -1455,11 +1530,11 @@ CREATE TABLE IF NOT EXISTS factor_rollout (
   factor_name    varchar(64) NOT NULL,
   from_version   integer NOT NULL,
   to_version     integer NOT NULL,
-  mode           varchar(12) NOT NULL DEFAULT 'partial'
+  mode           varchar(16) NOT NULL DEFAULT 'partial'
                  CHECK (mode IN ('partial','all_or_nothing')),
   scope          jsonb NOT NULL,
   include_cross_owner boolean NOT NULL DEFAULT false,
-  status         varchar(16) NOT NULL DEFAULT 'preview'
+  status         varchar(24) NOT NULL DEFAULT 'preview'
                  CHECK (status IN ('preview','ready','committing','committed',
                                    'partially_committed','failed','rolled_back')),
   n_target       integer NOT NULL DEFAULT 0,
@@ -1480,7 +1555,7 @@ CREATE TABLE IF NOT EXISTS factor_rollout_item (
   from_version   integer NOT NULL,
   to_strategy_version integer,
   gate_result    jsonb NOT NULL DEFAULT '{}'::jsonb,
-  status         varchar(12) NOT NULL DEFAULT 'pending'
+  status         varchar(16) NOT NULL DEFAULT 'pending'
                  CHECK (status IN ('pending','preview_ok','preview_failed',
                                    'committed','skipped','failed','rolled_back')),
   skip_reason    varchar(48),
@@ -1677,7 +1752,7 @@ CREATE INDEX IF NOT EXISTS idx_fingerprint_revision_scope
 ALTER TABLE task_run DROP CONSTRAINT IF EXISTS task_run_kind_check;
 ALTER TABLE task_run ADD CONSTRAINT task_run_kind_check CHECK (kind IN
   ('daily_ingest','daily_pipeline','strategy_backtest','replay_ingest','board_refresh',
-   'index_refresh','social_ingest','social_watch','walk_forward','ai_research_trial',
+   'index_refresh','anchor_check','social_ingest','social_watch','walk_forward','ai_research_trial',
    'factor_backfill'));
 
 -- 来源标识：origin 不可变；last_editor 每次追加版本时更新

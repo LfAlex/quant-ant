@@ -259,3 +259,12 @@ def test_report_splits_three_verdicts(campaign: dict[str, Any]) -> None:
         1,
     )
     assert report["n_hypotheses"] == 4
+
+
+def test_malformed_expression_keeps_structured_error():
+    from quant.research_ai.hypothesis import _canonical_expression
+
+    with pytest.raises(HypothesisError) as caught:
+        _canonical_expression("{")
+    assert caught.value.code == "SCHEMA_INVALID"
+    assert caught.value.detail["field"] == "canonical_expression"

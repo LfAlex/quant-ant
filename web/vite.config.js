@@ -15,16 +15,16 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (!id.includes("node_modules")) return undefined;
-          if (/node_modules\/(react|react-dom|react-router|scheduler)\//.test(id)) return "react";
-          if (id.includes("node_modules/echarts/lib/chart/")) return "echarts-charts";
-          if (id.includes("node_modules/echarts/lib/component/")) return "echarts-components";
-          if (/node_modules\/(echarts|zrender)\//.test(id)) return "echarts-core";
-          if (id.includes("node_modules/klinecharts/")) return "klinecharts";
-          return undefined;
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            { name: "react", test: /node_modules\/(react|react-dom|react-router|scheduler)\// },
+            { name: "zrender", test: /node_modules\/zrender\// },
+            { name: "echarts", test: /node_modules\/echarts\// },
+            { name: "klinecharts", test: /node_modules\/klinecharts\// },
+          ],
         },
       },
     },

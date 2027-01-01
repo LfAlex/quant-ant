@@ -8,6 +8,7 @@ import {
   Descriptions,
   Drawer,
   Empty,
+  Popconfirm,
   Row,
   Select,
   Space,
@@ -506,6 +507,21 @@ function ValidationPanel({ validation }) {
   );
 }
 
+export function costReplayRequest(run) {
+  const p = run?.params;
+  if (!p?.cost_model?.version || run.status !== "done") return null;
+  const request = {
+    strategy_id: run.strategy_id, cost_source_run_id: run.run_id,
+    start: p.start, end: p.end, initial_cash: p.initial_cash, deal: p.deal,
+    rebalance: p.rebalance, confirm: true,
+  };
+  if (p.universe_index) request.universe_index = p.universe_index;
+  else if (p.symbols?.length) request.symbols = p.symbols;
+  else if (p.all_market) request.all_market = true;
+  else return null;
+  return request;
+}
+
 export default function BacktestPage() {
   const navigate = useNavigate();
   const { runId } = useParams();
@@ -519,6 +535,7 @@ export default function BacktestPage() {
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState(null);
   const [reportDownloading, setReportDownloading] = useState(null);
+  const [replaying, setReplaying] = useState(false);
   const reportRequest = useRef(0);
   const [detailSymbol, setDetailSymbol] = useState(null);
   const [symbolNames, setSymbolNames] = useState({});
@@ -941,6 +958,23 @@ export default function BacktestPage() {
 
   const metrics = report?.metrics || {};
   const run = report?.run;
+  const replayRequest = costReplayRequest(run);
+  const replayCosts = async () => {
+    if (!replayRequest || replaying) return;
+    setReplaying(true);
+    try {
+      const result = await api.post("/api/backtest/run", replayRequest);
+      if (result.run_id) navigate(`/backtest/${result.run_id}`);
+      else {
+        message.success(`已提交回测任务 #${result.task_id}`);
+        navigate("/tasks");
+      }
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setReplaying(false);
+    }
+  };
 
   if (!isDetail) {
     return (
@@ -1117,6 +1151,36 @@ export default function BacktestPage() {
           >
             <Descriptions size="small" column={{ xs: 1, md: 2, xl: 4 }}>
               <Descriptions.Item label="策略">{run?.strategy_name || "-"}</Descriptions.Item>
+              <Descriptions.Item label="成本版本" span={2}>
+                {run.params?.cost_model?.version ? (
+                  <Space wrap>
+                    <Typography.Text code copyable={{ text: run.params.cost_model.version }}>
+                      {run.params.cost_model.version.slice(0, 12)}
+                    </Typography.Text>
+                    {run.params.cost_source_run_id && <Tag>引用回测 #{run.params.cost_source_run_id}</Tag>}
+                    {replayRequest && <Popconfirm
+                      title={`按原成本重跑${replayRequest.all_market ? "全市场" : ""}回测？`}
+                      description="沿用原策略版本、区间、股票池和费用规则。行情及因子数据更新可能改变结果。"
+                      onConfirm={replayCosts} okText="提交" cancelText="取消"
+                    >
+                      <Button size="small" loading={replaying}>按原成本重跑</Button>
+                    </Popconfirm>}
+                  </Space>
+                ) : "旧记录无成本快照，无法按原成本重跑"}
+              </Descriptions.Item>
+              {run?.params?.cost_budget && (
+                <Descriptions.Item label="全换仓年化成本预估" span={2}>
+                  <Space wrap>
+                    <progress
+                      aria-label="年化成本预算使用量"
+                      max={run.params.cost_budget.limit}
+                      value={run.params.cost_budget.estimate}
+                    />
+                    {pct(run.params.cost_budget.estimate)} / {pct(run.params.cost_budget.limit)}
+                    {run.params.cost_budget.exceeded && <Tag color="warning">超预算</Tag>}
+                  </Space>
+                </Descriptions.Item>
+              )}
               <Descriptions.Item label="成交价">
                 {run?.params?.deal || "-"}
               </Descriptions.Item>

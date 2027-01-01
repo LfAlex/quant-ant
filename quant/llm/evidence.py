@@ -13,12 +13,13 @@ import json
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString
 
 import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.data.lhb_scope import LHB_NET_AMOUNT_SQL
 from quant.data.news.base import SHANGHAI
 from quant.reporting.decision import DecisionSettings, load_decision
@@ -203,7 +204,7 @@ def _price_items(
     key = f"{symbol}@{trade_date.isoformat()}"
     if bars is None or bars.empty:
         return []
-    closes = pd.to_numeric(bars["close"], errors="coerce").dropna()
+    closes = numeric_series(bars["close"]).dropna()
     if closes.empty:
         return []
     close = float(closes.iloc[-1])
@@ -221,10 +222,10 @@ def _price_items(
         ma60 = float(closes.tail(rules.trend_long).mean())
         values.append(("ma60", ma60, f"MA60 {_fmt(ma60)}"))
     if len(bars) >= rules.level_lookback and "low" in bars.columns:
-        lows = pd.to_numeric(bars["low"].tail(rules.level_lookback), errors="coerce").dropna()
+        lows = numeric_series(bars["low"].tail(rules.level_lookback)).dropna()
         if not lows.empty:
             values.append(("low20", float(lows.min()), f"20日低点 {_fmt(float(lows.min()))}"))
-        highs = pd.to_numeric(bars["high"].tail(rules.level_lookback), errors="coerce").dropna()
+        highs = numeric_series(bars["high"].tail(rules.level_lookback)).dropna()
         if not highs.empty:
             values.append(("high20", float(highs.max()), f"20日高点 {_fmt(float(highs.max()))}"))
     return [
@@ -457,7 +458,7 @@ def _signal_row(
     symbol: str,
     strategy_id: Any,
 ) -> dict[str, Any] | None:
-    clauses = ["trade_date = %s", "symbol = %s"]
+    clauses: list[LiteralString] = ["trade_date = %s", "symbol = %s"]
     params: list[Any] = [trade_date, symbol]
     if strategy_id is not None:
         clauses.append("strategy_id = %s")

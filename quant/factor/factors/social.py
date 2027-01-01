@@ -13,10 +13,11 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
+from quant.core.numeric import normalized_dates
 from quant.factor.engine import FactorData, register_factor_decorator
 
 HEAT_KEY = "social_heat_counts"
@@ -28,7 +29,7 @@ def _panel(data: FactorData, key: str) -> pd.DataFrame:
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         return pd.DataFrame()
     out = frame.copy()
-    out.index = pd.DatetimeIndex(pd.to_datetime(out.index)).normalize()
+    out.index = normalized_dates(pd.to_datetime(out.index))
     out.columns = out.columns.astype(str)
     return out.sort_index()
 
@@ -38,7 +39,7 @@ def _price_index(data: FactorData) -> pd.DatetimeIndex | None:
     frame = data.hfq_close
     if not isinstance(frame, pd.DataFrame) or frame.empty:
         return None
-    return pd.DatetimeIndex(pd.to_datetime(frame.index)).normalize()
+    return normalized_dates(pd.to_datetime(frame.index))
 
 
 @register_factor_decorator(
@@ -68,7 +69,7 @@ def social_heat_rank(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     if counts.empty:
         return pd.DataFrame()
     window = max(1, int(params.get("window", 5)))
-    rolling = counts.rolling(window, min_periods=1).sum()
+    rolling = cast(pd.DataFrame, counts.rolling(window, min_periods=1).sum())
     active = rolling.where(rolling > 0)
     ranks = active.rank(axis=1, pct=True)
     index = _price_index(data)

@@ -83,18 +83,35 @@ class RuleBook:
     """一组按板块排序的规则版本，解析为最近生效版本。"""
 
     def __init__(self, rules: Iterable[ResolvedRule]) -> None:
+        rules = sorted(rules, key=_sort_key)
         grouped: dict[str, list[ResolvedRule]] = defaultdict(list)
-        for rule in sorted(rules, key=lambda item: (item.board, item.effective_from)):
+        for rule in rules:
             grouped[rule.board].append(rule)
         self._by_board = dict(grouped)
         self._dates = {
             board: [rule.effective_from for rule in items]
             for board, items in self._by_board.items()
         }
-        payload = [_canonical_rule(rule) for rule in sorted(rules, key=_sort_key)]
+        payload = self.snapshot()
         self.hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        return [_canonical_rule(rule) for rules in self._by_board.values() for rule in rules]
+
+    @classmethod
+    def from_snapshot(cls, rows: list[dict[str, Any]]) -> RuleBook:
+        if not rows:
+            raise ValueError("历史制度参数为空")
+        rules = []
+        for row in rows:
+            data = dict(row)
+            for key in ("effective_from", "effective_to"):
+                if data[key] is not None:
+                    data[key] = date.fromisoformat(data[key])
+            rules.append(_from_row(data))
+        return cls(rules)
 
     @property
     def boards(self) -> tuple[str, ...]:

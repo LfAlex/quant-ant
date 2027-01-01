@@ -22,6 +22,27 @@ END = date(2024, 12, 31)
 SYMBOLS = ["000001.SZ", "600000.SH"]
 
 
+def test_versioned_signal_panels_are_isolated(monkeypatch, tmp_path):
+    backend = SimpleNamespace(conn=None, data_dir=tmp_path)
+    config = SimpleNamespace(
+        factor_names=["mom"], filters=SimpleNamespace(factor_min={}, factor_max={})
+    )
+    cache = {}
+
+    def panel(conn, **kwargs):
+        return pd.DataFrame({"A": [kwargs["version"]]}, index=[pd.Timestamp(END)])
+
+    monkeypatch.setattr(backend_module, "read_panel", panel)
+    for version in (2, 3, 2):
+        frames = DefaultBackend._load_panels(
+            backend, config, START, END, cache=cache, versions={"mom": version}
+        )
+        assert frames["mom"].iat[0, 0] == version
+    monkeypatch.setattr(backend_module, "read_panel", lambda *args, **kwargs: pd.DataFrame())
+    with pytest.raises(ValueError, match="缺少"):
+        DefaultBackend._load_panels(backend, config, START, END, cache=cache, versions={"mom": 4})
+
+
 class _Cursor:
     def __init__(self, rows: list[tuple[Any, ...]] | None = None) -> None:
         self.rows = rows or []
@@ -63,7 +84,9 @@ class _Conn:
 def _stored() -> SimpleNamespace:
     return SimpleNamespace(
         name="测试策略",
-        config=SimpleNamespace(backtest=BacktestParams(start=START, end=END)),
+        config=SimpleNamespace(
+            backtest=BacktestParams(start=START, end=END), selection=SimpleNamespace(top_n=10)
+        ),
     )
 
 
@@ -196,6 +219,75 @@ def test_backtest_inputs_reports_no_valid_prices_without_market_fallback(
     assert calls == [["000001.SZ"]]
 
 
+def test_replay_freezes_original_costs_and_rejects_missing_source(tmp_path, monkeypatch):
+    from quant.api.schemas import BacktestRunRequest
+    from quant.backtest.cost_snapshot import freeze
+
+    original = StrategyRunSettings(start=START, end=END, fee=2, slippage=0.003)
+    snapshot = freeze(original, default_rule_book())
+
+    class ReplayCursor(_Cursor):
+        def fetchone(self):
+            sql, params = self.calls[-1]
+            if sql.startswith("SELECT params"):
+                assert "status='done'" in sql and "strategy_id=%s" in sql
+                if params == (22, 7):
+                    return ({"cost_model": snapshot},)
+                return None
+            return (23,)
+
+    cursor = ReplayCursor()
+    repo = PgRepository(tmp_path, connect_fn=lambda: _Conn(cursor))
+    repo.task_service = SimpleNamespace(available=lambda conn: False)
+    monkeypatch.setattr(repository_module, "get_strategy", lambda *args: _stored())
+    monkeypatch.setattr(
+        repository_module, "load_rule_book", lambda conn: pytest.fail("读取了当前规则")
+    )
+    from unittest.mock import Mock
+
+    thread = Mock()
+    monkeypatch.setattr(repository_module.threading, "Thread", thread)
+    with pytest.raises(ValueError, match="不能同时覆盖"):
+        BacktestRunRequest(strategy_id=7, cost_source_run_id=22, fee=1.0)
+    with pytest.raises(ValueError, match="已完成回测"):
+        repo.submit_backtest(7, {"cost_source_run_id": 99})
+    result = repo.submit_backtest(7, {"cost_source_run_id": 22})
+    assert result["run_id"] == 23
+    submitted = json.loads(cursor.calls[-1][1][1])
+    assert submitted["cost_source_run_id"] == 22
+    assert submitted["cost_model"] == snapshot
+    settings = thread.call_args.kwargs["args"][2]
+    assert settings.rule_book.hash == snapshot["rule_set_hash"]
+    assert settings.slippage == 0.003 and settings.fee == 2
+    assert thread.call_args.kwargs["kwargs"]["cost_source_run_id"] == 22
+    report = _backtest_row((23, 7, submitted, "done", None, {}, None, "test"))
+    assert "rules" not in report["params"]["cost_model"]
+    assert report["params"]["cost_model"]["version"] == snapshot["version"]
+
+
+def test_cost_snapshot_roundtrip_rejects_modified_terms_and_rules():
+    from dataclasses import replace
+
+    from quant.backtest.cost_snapshot import freeze, restore
+    from quant.backtest.market_rules import DEFAULT_RULE_SEED, RuleBook
+
+    original = StrategyRunSettings(start=START, end=END, slippage=0.002, fee=2.0)
+    book = RuleBook(iter(DEFAULT_RULE_SEED))
+    assert book.hash == default_rule_book().hash
+    saved = json.loads(json.dumps(freeze(original, book)))
+    assert freeze(replace(original, slippage=0.005), book)["version"] != saved["version"]
+    restored = restore(replace(original, fee=1.0), saved)
+    assert restored.fee == original.fee
+    assert restored.rule_book.resolve("sh_main", START) == book.resolve("sh_main", START)
+    with pytest.raises(ValueError, match="缺少"):
+        restore(original, {})
+    with pytest.raises(ValueError, match="校验失败"):
+        restore(original, {**saved, "terms": {**saved["terms"], "fee": 3.0}})
+    saved["rules"][0]["stamp_tax_rate"] = "0.02"
+    with pytest.raises(ValueError, match="校验失败"):
+        restore(original, saved)
+
+
 def test_submit_backtest_persists_scope_and_passes_it_to_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -229,18 +321,19 @@ def test_submit_backtest_persists_scope_and_passes_it_to_worker(
 
     assert result == {"run_id": 12, "status": "running"}
     first = threads[0].kwargs
-    assert first["kwargs"] == {"symbols": SYMBOLS}
-    assert threads[1].kwargs["kwargs"] == {"symbols": None}
     selected_params = json.loads(cursor.calls[0][1][1])
     default_params = json.loads(cursor.calls[1][1][1])
+    assert first["kwargs"] == {"symbols": SYMBOLS, "budget": selected_params["cost_budget"]}
+    assert threads[1].kwargs["kwargs"] == {"symbols": None, "budget": default_params["cost_budget"]}
     assert selected_params["symbols"] == SYMBOLS
     assert selected_params["all_market"] is False
     assert default_params["symbols"] == []
     assert default_params["all_market"] is True
 
 
+@pytest.mark.parametrize("versions", [{}, {"mom": 3}])
 def test_execute_backtest_forwards_scope_to_backend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, versions
 ) -> None:
     captured: dict[str, Any] = {}
 
@@ -255,14 +348,18 @@ def test_execute_backtest_forwards_scope_to_backend(
             end: date,
             *,
             symbols: list[str] | None = None,
+            factor_versions: dict[str, int] | None = None,
         ) -> Any:
             captured["symbols"] = symbols
+            captured["versions"] = factor_versions
             raise RuntimeError("stop before strategy construction")
 
     conn = _Conn(_Cursor())
     repo = PgRepository(tmp_path, connect_fn=lambda: conn)  # type: ignore[arg-type]
     monkeypatch.setattr(repository_module, "DefaultBackend", _Backend)
-    monkeypatch.setattr(repository_module, "get_strategy", lambda conn, strategy_id: _stored())
+    stored = _stored()
+    stored.lineage = {"factor_versions": versions}
+    monkeypatch.setattr(repository_module, "get_strategy", lambda conn, strategy_id: stored)
     monkeypatch.setattr(repository_module, "load_rule_book", lambda conn: default_rule_book())
     monkeypatch.setattr(repository_module.logger, "exception", lambda *args: None)
     monkeypatch.setattr(repo, "_finish_run", lambda *args, **kwargs: None)
@@ -276,6 +373,7 @@ def test_execute_backtest_forwards_scope_to_backend(
     )
 
     assert captured["symbols"] == ["000001.SZ"]
+    assert captured["versions"] == (versions or None)
 
 
 def test_execute_backtest_persists_error_summary_on_failure(

@@ -251,7 +251,12 @@ class PreTradeRisk:
                     )
                 )
 
-        if not is_buy or context.portfolio_value is None or context.portfolio_value <= 0:
+        if (
+            not is_buy
+            or order_price is None
+            or context.portfolio_value is None
+            or context.portfolio_value <= 0
+        ):
             skipped.extend([RULE_STOCK_CONCENTRATION, RULE_INDUSTRY_DEVIATION])
         else:
             notional = quantity * float(order_price)

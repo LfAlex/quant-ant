@@ -8,6 +8,7 @@ import {
   Empty,
   Input,
   List,
+  Popconfirm,
   Row,
   Space,
   Spin,
@@ -102,6 +103,24 @@ export default function AgentPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
+  const exportSession = async (push) => {
+    const url = `/api/agent/sessions/${active.session_id}`;
+    try {
+      if (push) {
+        const result = await api.post(`${url}/push?confirm=true`, {});
+        if (!result.ok) setError("推送未完成，请核对通知通道与重复投递记录");
+        return;
+      }
+      const result = await api.get(`${url}/markdown`);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([result.markdown], { type: "text/markdown" }));
+      link.download = `问股-${active.session_id}.md`;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    } catch (error) {
+      setError(errorText(error));
+    }
+  };
 
   const closed = active?.status === "closed";
   const userTurns = useMemo(
@@ -264,6 +283,12 @@ export default function AgentPage() {
               <Space wrap>
                 {active ? <Tag color={closed ? "default" : "green"}>{active.status}</Tag> : null}
                 <Tag>{userTurns}/20 轮</Tag>
+                {active?.session_id && <>
+                  <Button size="small" onClick={() => exportSession(false)}>导出 Markdown</Button>
+                  <Popconfirm title="向已配置的报告通道推送完整问答？" onConfirm={() => exportSession(true)}>
+                    <Button size="small">推送</Button>
+                  </Popconfirm>
+                </>}
                 {budget ? (
                   <>
                     <Tag color={STATUS_COLORS[budget.stopped_reason] || "blue"}>

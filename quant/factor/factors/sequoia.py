@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -75,7 +75,7 @@ def sequoia_turtle_breakout(data: FactorData, params: dict[str, Any]) -> pd.Data
     if close.empty or open_.empty or high.empty or amount.empty:
         return pd.DataFrame()
     window = int(params.get("window", 20))
-    previous_high = high.shift(1).rolling(window, min_periods=window).max()
+    previous_high = cast(pd.DataFrame, high.shift(1).rolling(window, min_periods=window).max())
     previous_close = close.shift(1)
     condition = (
         (close > previous_high)
@@ -108,9 +108,9 @@ def sequoia_ma_volume(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         return pd.DataFrame()
     short_window = int(params.get("short_window", 5))
     long_window = int(params.get("long_window", 20))
-    short_ma = close.rolling(short_window, min_periods=short_window).mean()
-    long_ma = close.rolling(long_window, min_periods=long_window).mean()
-    volume_ma = volume.rolling(long_window, min_periods=long_window).mean()
+    short_ma = cast(pd.DataFrame, close.rolling(short_window, min_periods=short_window).mean())
+    long_ma = cast(pd.DataFrame, close.rolling(long_window, min_periods=long_window).mean())
+    volume_ma = cast(pd.DataFrame, volume.rolling(long_window, min_periods=long_window).mean())
     golden_cross = (short_ma.shift(1) < long_ma.shift(1)) & (short_ma > long_ma)
     condition = golden_cross & (volume > volume_ma * float(params.get("volume_ratio", 1.5)))
     return _event(condition, short_ma.shift(1), long_ma.shift(1), short_ma, long_ma, volume_ma)
@@ -140,11 +140,17 @@ def sequoia_high_tight_flag(data: FactorData, params: dict[str, Any]) -> pd.Data
     momentum_window = int(params.get("momentum_window", 40))
     consolidation_window = int(params.get("consolidation_window", 10))
     volume_window = int(params.get("volume_window", 20))
-    high40 = high.rolling(momentum_window, min_periods=momentum_window).max()
-    low40 = low.rolling(momentum_window, min_periods=momentum_window).min()
-    high10 = high.rolling(consolidation_window, min_periods=consolidation_window).max()
-    low10 = low.rolling(consolidation_window, min_periods=consolidation_window).min()
-    volume_ma = volume.shift(1).rolling(volume_window, min_periods=volume_window).mean()
+    high40 = cast(pd.DataFrame, high.rolling(momentum_window, min_periods=momentum_window).max())
+    low40 = cast(pd.DataFrame, low.rolling(momentum_window, min_periods=momentum_window).min())
+    high10 = cast(
+        pd.DataFrame, high.rolling(consolidation_window, min_periods=consolidation_window).max()
+    )
+    low10 = cast(
+        pd.DataFrame, low.rolling(consolidation_window, min_periods=consolidation_window).min()
+    )
+    volume_ma = cast(
+        pd.DataFrame, volume.shift(1).rolling(volume_window, min_periods=volume_window).mean()
+    )
     condition = (
         (high40 / low40.replace(0, float("nan")) > 1.6)
         & (high10 / low10.replace(0, float("nan")) < 1.15)
@@ -209,9 +215,9 @@ def sequoia_uptrend_limit_down(data: FactorData, params: dict[str, Any]) -> pd.D
     fast_window = int(params.get("fast_window", 20))
     slow_window = int(params.get("slow_window", 60))
     volume_window = int(params.get("volume_window", 20))
-    fast_ma = close.rolling(fast_window, min_periods=fast_window).mean()
-    slow_ma = close.rolling(slow_window, min_periods=slow_window).mean()
-    volume_ma = volume.rolling(volume_window, min_periods=volume_window).mean()
+    fast_ma = cast(pd.DataFrame, close.rolling(fast_window, min_periods=fast_window).mean())
+    slow_ma = cast(pd.DataFrame, close.rolling(slow_window, min_periods=slow_window).mean())
+    volume_ma = cast(pd.DataFrame, volume.rolling(volume_window, min_periods=volume_window).mean())
     condition = (
         (fast_ma.shift(1) > slow_ma.shift(1))
         & (close <= close.shift(1) * 0.905)
@@ -243,7 +249,7 @@ def sequoia_rps_breakout(data: FactorData, params: dict[str, Any]) -> pd.DataFra
     window = int(params.get("window", 120))
     returns = close.pct_change(window, fill_method=None)
     rps = returns.rank(axis=1, pct=True)
-    rolling_high = high.rolling(window, min_periods=window // 2).max()
+    rolling_high = cast(pd.DataFrame, high.rolling(window, min_periods=window // 2).max())
     condition = (rps >= float(params.get("rps_min", 0.90))) & (
         close >= rolling_high * float(params.get("high_ratio", 0.90))
     )

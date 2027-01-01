@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -106,7 +106,7 @@ def _quotes(data_dir: Path, symbols: list[str], as_of: date) -> dict[str, dict[s
             continue
         closes = pd.to_numeric(bars["close"], errors="coerce")
         valid = bars.assign(_close=closes).dropna(subset=["_close"])
-        valid = valid[valid["_close"] > 0]
+        valid = cast(pd.DataFrame, valid[valid["_close"] > 0])
         if valid.empty:
             continue
         close = float(valid["_close"].iloc[-1])
@@ -138,7 +138,7 @@ def _bars(
         return None
     days = pd.to_datetime(bars["date"], errors="coerce").dt.date
     filtered = bars.assign(_day=days)
-    return filtered[filtered["_day"].notna() & (filtered["_day"] <= as_of)]
+    return cast(pd.DataFrame, filtered[filtered["_day"].notna() & (filtered["_day"] <= as_of)])
 
 
 def _signals(conn: Connection, symbols: list[str], as_of: date) -> dict[str, dict[str, Any]]:

@@ -1,279 +1,119 @@
-# quant-ant
+# Quant Ant
 
-A 股量化选股、回测、市场复盘与 K 线双盲训练工具，面向**个人本地研究**。
+面向个人本地研究的 A 股量化工作台。可以从战法模板创建策略，用历史行情回测，再跟踪每日信号和模拟组合，在个股 K 线上核对买卖原因、费用和盈亏。
 
-项目围绕“数据摄取 → 因子与策略 → 信号与回测 → 复盘与追踪”组织研究流程，并提供本地 Web 工作台。信号只表示候选池、打分或权重，不是下单指令；回测和训练结果不构成投资建议，也不代表未来收益。
+[快速开始](#快速开始) · [准备数据](#准备数据) · [工作台导航](#工作台导航) · [模拟组合](#模拟组合) · [日终与任务](#日终与任务) · [可选功能](#可选功能) · [开发与测试](#开发与测试)
 
-## 功能清单
+> 信号代表候选股票、分数或目标权重。回测、模拟组合和 K 线训练均用于研究，结果不构成投资建议，也不代表未来收益。
 
-- **数据摄取与质量管理**：交易日历、股票与退市信息、原始日线、除权除息事件、PIT 财务、估值、行业、资金流、涨停池、龙虎榜和两融数据；支持增量同步、缺口回补、双源切换记录及质量检查。
-- **因子与策略研究**：因子注册表、去极值/标准化/中性化预处理、因子贡献、策略版本与数据快照血缘、日终 TopN 候选池及入选原因。
-- **回测与事后追踪**：自研撮合引擎用于正式绩效，rqalpha 用于规则语义对照；支持成交时点、费用、滑点、调仓频率、退市强平、基准锚点和多持有窗事后超额收益追踪。
-- **市场复盘**：涨停池、龙虎榜、两融、资金流与市场分析，为候选池提供复盘归因和确认信息。
-- **本地 Web 研究工作台**：选股榜单、自选股及文本/CSV 导入、个股详情、决策仪表盘、因子管理、策略配置、回测报告、报告索引和任务执行中心。
-- **K 线双盲训练**：隐藏股票身份与未来行情，支持日/周/月、分时和分钟视图、模拟买卖、暂存续训、只读回溯及跨局生涯账户。
-- **持久任务配置**：立即、单次和周期执行，前置依赖、工作单元进度、日志、取消、失败重试和历史执行记录。
-- **可选通知与 AI 辅助**：钉钉、企业微信、飞书、Telegram、邮件和通用 Webhook；可选 LLM 解释、LLM 主导分析及只读 Agent 问股，默认均关闭。
+## 快速开始
 
-## 技术栈与架构
+使用 Python **3.12**、Node.js **20.19+（20.x）或 22.12+**、npm 和 PostgreSQL。以下示例按 PostgreSQL 16、Bash 或 Zsh 编写，在仓库根目录执行。数据库初始化需要 `psql`，创建角色和数据库需要相应权限。
 
-| 层次 | 主要技术 | 职责 |
-| --- | --- | --- |
-| 前端 | React 18、Vite 8、Ant Design 5、ECharts、KLineCharts | 研究页面、图表、训练交互与任务配置 |
-| API | FastAPI、Uvicorn、WebSockets | 本地 REST/WebSocket 服务及前端静态产物托管 |
-| 研究计算 | Python 3.12、NumPy、pandas、Polars、PyArrow、DuckDB、rqalpha | 数据计算、因子、策略、回测与验证 |
-| 调度与任务 | APScheduler、PostgreSQL 持久任务表 | 日终调度、周期配置、依赖、执行记录与重试 |
-| 存储 | PostgreSQL、Parquet | PG 保存业务元数据与研究结果；Parquet 保存日线等本地数据资产 |
-| 可选基础设施 | ClickHouse、Redis | 分钟线存储与读缓存；均有回退或禁用路径 |
-| 外部数据 | AkShare、baostock | AkShare 主源，baostock 补源；按适配器统一数据口径 |
-
-```text
-AkShare / baostock / 可选新闻源
-              │
-       IngestionAdapter 与主备编排
-              │
-       ┌──────┴──────┐
-       │             │
-  Parquet 数据    PostgreSQL
-  （日线主存储）   （维表、因子、策略、任务、结果）
-       │             │
-       └──────┬──────┘
-              │
-     因子 / 策略 / 回测 / 日终主链路
-              │
-         FastAPI ── React Web
-```
-
-关键存储口径：
-
-- 日线行情主存储是 `data/daily/` 下的 Parquet，**PostgreSQL 中没有日线价格表**；迁移或备份时不能只复制数据库。
-- 系统只持久化原始价；前复权、后复权由复权引擎在运行时计算，不写回行情主存储。
-- 财务因子按 PIT 口径取数，数据在“公告日 + 1 交易日”后才可用。
-- 策略版本绑定数据快照、因子版本、预处理与优化参数及随机种子，用于历史重跑和血缘追踪。
-
-## 目录结构
-
-```text
-quant-ant/
-├── quant/                    # Python 核心包
-│   ├── api/                  # FastAPI 应用、请求模型与查询仓储
-│   ├── data/                 # 数据模型、存储、摄取适配器与主备编排
-│   ├── factor/               # 因子引擎、注册与预处理
-│   ├── strategy/             # 策略配置、信号与版本管理
-│   ├── backtest/             # 撮合、绩效、对照与命中追踪
-│   ├── pipeline/             # 日终主链路与调度
-│   ├── tasks/                # 持久任务配置、执行与复盘任务
-│   ├── replay/               # 复盘归因
-│   ├── portfolio/            # 组合优化与实验
-│   ├── trading/              # 模拟盘、OMS 与交易网关边界
-│   ├── notify/               # 多通道通知与投递留痕
-│   ├── llm/                  # 默认关闭的可选 LLM 解释与分析
-│   ├── agent/                # 默认关闭的只读 Agent 问股
-│   └── core/                 # 配置、数据库与日志
-├── scripts/                  # 可独立运行的摄取、验证、启动脚本及建库 DDL
-├── web/                      # React/Vite 前端与 Vitest 测试
-├── tests/                    # pytest 测试
-├── doc/                      # 设计、功能说明与研发记录
-├── deploy/                   # 可选部署单元及 ClickHouse/Redis 配置
-├── data/                     # 本地 Parquet、报告与进度文件（Git 忽略）
-├── pyproject.toml            # Python 依赖、Ruff、pytest 与 Pyright 配置
-├── .env.example              # 环境变量模板
-├── CONTEXT.md                # 项目领域术语
-└── README-RESTORE.md         # 历史迁移包恢复说明
-```
-
-## 环境要求
-
-- **Python**：`>=3.12,<3.13`。
-- **Node.js**：`^20.19.0 || >=22.12.0`，并配备 npm；该约束来自当前 Vite 8 的运行引擎。
-- **PostgreSQL**：新环境按项目模板使用 **16 或更高版本**，并准备 `psql`、`createdb` 等客户端工具。
-- 本地抓取和日终链路需要访问外部数据源；首次空库部署并不自带完整行情与研究数据。
-
-> 如果使用的是已有迁移包，数据库备份格式、锁文件选择和恢复兼容性以 [README-RESTORE.md](README-RESTORE.md) 为准，不要把其中的历史快照基线当作当前数据量或测试数量。
-
-## 安装
-
-以下命令均在仓库根目录执行。
-
-### 1. Python 环境
+### 1. 安装依赖
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install -e '.[dev]'
-```
-
-`dev` extra 包含 pytest、httpx、Ruff、Pyright 和 pre-commit。其他可选依赖：
-
-```bash
-.venv/bin/python -m pip install -e '.[optimizer]'  # cvxpy 组合优化
-.venv/bin/python -m pip install -e '.[minute]'     # ClickHouse 客户端与 Redis
-```
-
-仓库同时保留 Linux 与 macOS 的 requirements 锁文件；迁移环境需要按平台和锁文件重建时，参见 [README-RESTORE.md](README-RESTORE.md)。
-
-### 2. 配置文件
-
-```bash
-cp .env.example .env
-```
-
-至少检查数据库 DSN。示例中的账号、密码和地址只适用于本地开发，不应作为共享或公开环境的凭据。
-
-### 3. 前端依赖
-
-```bash
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
 npm --prefix web ci
+test -f .env || cp .env.example .env
 ```
 
-## 环境变量
+使用 uv 时，可用 `uv sync --locked --extra dev` 代替上面的 Python 环境创建和安装步骤，再运行 `source .venv/bin/activate`。后续命令假设已激活该环境。
 
-完整模板见 [.env.example](.env.example)。常用配置如下：
+### 2. 选择数据库起点
 
-| 变量 | 默认值/状态 | 说明 |
-| --- | --- | --- |
-| `QUANT_DATABASE_URL` | 必填，无可用默认连接 | PostgreSQL DSN，例如本地 `postgresql://quant:quant@localhost:5432/quant` |
-| `QUANT_DATA_DIR` | `data` | Parquet 数据目录，可写仓库相对路径或绝对路径 |
-| `QUANT_LOG_LEVEL` | `INFO` | 支持 `TRACE/DEBUG/INFO/WARNING/ERROR` |
-| `QUANT_TIMEZONE` | `Asia/Shanghai` | 日终调度与交易日判断时区 |
-| `QUANT_DINGTALK_WEBHOOK_URL` | 空，禁用 | 钉钉告警和榜单推送；加签密钥等其他通道见模板 |
-| `QUANT_BAOSTOCK_USER_ID` / `QUANT_BAOSTOCK_PASSWORD` | 空，匿名共享身份 | 可选 baostock 注册账号 |
-| `QUANT_NEWS_PROVIDERS` | 空，新闻步骤跳过 | 可选 `serpapi,searxng,bocha,tavily`，按顺序尝试 |
-| `QUANT_LLM_ENABLED` | `0` | LLM 解释开关 |
-| `QUANT_LLM_ANALYSIS_ENABLED` | `0` | LLM 主导分析开关 |
-| `QUANT_AGENT_ENABLED` | `0` | Agent 问股开关 |
-| `DEEPSEEK_API_KEY` | 空 | 上述 DeepSeek 能力所需密钥，只从环境读取 |
-| `QUANT_CLICKHOUSE_HOST` 等 | 空 | 可选分钟线 ClickHouse 配置 |
-| `QUANT_REDIS_URL` | 空，禁用 | 可选分钟线读缓存 |
+**已有备份**　按 [恢复指南](README-RESTORE.md) 恢复 PostgreSQL 和配套的 `data/`，核对 [.env.example](.env.example) 中的路径与连接配置。已有部署升级前先备份，按实际版本核对[研究功能迁移与回滚](doc/design/ai-research-operations.md)。跳过下面的新建步骤。
 
-未配置通知渠道、新闻源或 AI 开关时，对应功能保持禁用、跳过或降级，不影响核心本地研究链路。
-
-## 数据库初始化
-
-### 新建空库
-
-以下示例创建本地角色和数据库，再执行幂等 DDL：
+**全新安装**　以下命令只用于新环境。已有相应角色或库时，跳过对应的创建命令。
 
 ```bash
-psql postgres -c "CREATE ROLE quant LOGIN PASSWORD 'quant';"
-createdb -O quant quant
-PGPASSWORD=quant psql -h 127.0.0.1 -U quant -d quant -f scripts/bootstrap_db.sql
+createuser --pwprompt quant
+createdb --owner=quant quant
+psql -X -h 127.0.0.1 -U quant -d quant -v ON_ERROR_STOP=1 -f scripts/bootstrap_db.sql
+psql -X -h 127.0.0.1 -U quant -d quant -v ON_ERROR_STOP=1 -f scripts/check_bootstrap.sql
 ```
 
-如果角色或数据库已存在，不要重复创建；按实际本机账号、端口和 DSN 调整命令。DDL 位于 `scripts/bootstrap_db.sql`，可重复执行，但空库初始化只建立表结构与少量基础种子，**不会自动填充**股票、交易日历、策略配置、历史行情等完整研究数据。
+- `bootstrap_db.sql` 用 psql 的 `\ir` 加载其他脚本，请保留完整的 [scripts/](scripts/) 目录。初始化会建立表、角色与菜单等基础记录。股票、历史行情和研究结果需要另行准备。
+- `check_bootstrap.sql` 只校验新库的默认分组、菜单授权和配股字段。已有库可能已自定义这些设置。
+- 在本地 `.env` 中把 `QUANT_DATABASE_URL` 改成实际连接串，格式为 `postgresql://用户名:密码@127.0.0.1:5432/数据库名`。核对 `QUANT_DATA_DIR`，默认是仓库下的 `data/`。不要提交凭据。
 
-### 恢复已有迁移包
-
-有 `quant.dump` 和配套 `data/` 时，应优先按 [README-RESTORE.md](README-RESTORE.md) 恢复，而不是用空库 DDL 替代。尤其要同时保留 PostgreSQL 与 Parquet 数据；仅恢复 dump 不会得到日线行情主存储。
-
-## 启动服务
-
-### 后端 API
-
-```bash
-.venv/bin/python -m scripts.run_api --port 8000
-```
-
-- 地址：`http://127.0.0.1:8000`
-- 健康检查：`http://127.0.0.1:8000/healthz`
-- 默认在 `web/dist` 存在时托管前端静态产物；可用 `--static-dir` 和 `--data-dir` 覆盖路径。
-- 服务固定监听 `127.0.0.1`，没有鉴权，不应直接暴露到局域网或公网。
-
-### 前端开发服务
-
-保持后端运行，再执行：
-
-```bash
-npm --prefix web run dev
-```
-
-Vite 监听 `http://127.0.0.1:5173`，将 `/api`、`/healthz` 代理到 `127.0.0.1:8000`，并代理 `/ws` WebSocket。
-
-同一 Wi-Fi 下的 iPad / 手机访问，使用局域网模式（Web 监听 `0.0.0.0`，API 仍只监听本机并由 Vite 代理）：
-
-```bash
-scripts/devctl.sh lan
-```
-
-命令会启动或复用本机 API，重启前端并打印形如 `http://192.168.x.x:5173` 的访问地址；连不上时先允许 macOS 防火墙放行 node。
-
-### 后端托管前端
+### 3. 启动并登录
 
 ```bash
 npm --prefix web run build
-.venv/bin/python -m scripts.run_api --port 8000
+python -m scripts.run_api --port 8000
 ```
 
-构建产物为 `web/dist`，随后只需访问后端端口 `8000`。
+打开 [本地工作台](http://127.0.0.1:8000)。API 默认启用登录，并在存在 `web/dist/` 时托管前端。**首次访问且库中没有用户**时，页面会提示创建系统管理员，也可以在启动前运行 `python -m scripts.init_admin --username admin`，按提示设置密码。两种方式任选一种。已有用户时直接登录。
 
-### 日终调度与手动主链路
+另开终端检查数据库连接。
 
 ```bash
-# 常驻调度：周一至周五 15:40 唤醒，再按交易日历决定是否执行
-.venv/bin/python -m scripts.run_scheduler
-
-# 自定义唤醒时间
-.venv/bin/python -m scripts.run_scheduler --hour 16 --minute 0
-
-# 立即执行一次后退出
-.venv/bin/python -m scripts.run_scheduler --once --date 2026-10-29
-
-# 手动执行日终主链路；非交易日默认拒绝，确有需要可加 --force
-.venv/bin/python -m scripts.run_pipeline --date 2026-10-29
+curl -fsS http://127.0.0.1:8000/healthz
 ```
 
-调度时区默认取 `QUANT_TIMEZONE`。主链路依次执行 `ingest → cross_check → adjust → factors → signals → publish → news → confirm → hit_tracking → decision → llm_analysis → delivery`；运行状态和逐步结果写入 `pipeline_run`，事件日志写入 `logs/pipeline/`。
+返回 `status=ok` 表示 API 能访问数据库。这个检查不验证表结构或行情覆盖。API 进程还会启动任务分发器，恢复旧库后请先核对已有周期任务和通知配置。
 
-## 测试与代码质量
+## 准备数据
+
+已有完整数据的环境可以直接进入工作台。空库可先做一次小范围导入，检查基础数据和日线读取。以下命令会写入本地数据库或数据目录，行情采集需要访问外部服务。
 
 ```bash
-# 后端测试
-.venv/bin/python -m pytest -q
-
-# Ruff 静态检查与格式检查
-.venv/bin/ruff check quant scripts tests
-.venv/bin/ruff format --check quant scripts tests
-
-# Pyright；检查范围由 pyproject.toml 配置
-.venv/bin/pyright
-
-# 前端 Vitest
-npm --prefix web test
-
-# 前端生产构建
-npm --prefix web run build
+python -m scripts.bootstrap_factors --dry-run --json
+python -m scripts.bootstrap_factors
+python -m scripts.ingest_calendar
+python -m scripts.ingest_stock_list
+python -m scripts.ingest_daily --symbols 600000.SH 000001.SZ --start 2025-01-01 --end 2025-12-31
 ```
 
-后端测试使用 `python -m pytest`，确保仓库根目录进入 `sys.path`。本文不预设测试通过数量、覆盖率或生产性能结论，结果以本地实际运行为准。
+因子注册只登记定义。两个标的的日线适合检查个股图表，完整选股、基准对照和回测还需要覆盖股票池、指标预热期以及相应数据依赖。
 
-## 工作台任务
+| 研究需要 | 准备入口 |
+| --- | --- |
+| 交易日与股票范围 | [交易日历](scripts/ingest_calendar.py)、[股票列表](scripts/ingest_stock_list.py)、[退市信息](scripts/ingest_delisting.py) |
+| 复权与公司行动 | [分红送转等事件](scripts/ingest_events.py)、[来源覆盖探测](scripts/probe_source_coverage.py) |
+| 指数与历史成分 | [指数日线](scripts/ingest_index_daily.py)、[成分快照](scripts/ingest_index_members.py) |
+| 财务、估值和行业 | [财务](scripts/ingest_financials.py)、[资产负债表](scripts/ingest_balance_sheet.py)、[估值](scripts/ingest_valuation.py)、[行业](scripts/ingest_industry.py) |
+| 市场复盘 | [涨停池](scripts/ingest_limit_pool.py)、[龙虎榜](scripts/ingest_top_traders.py)、[两融](scripts/ingest_margin.py)、[资金流](scripts/ingest_fund_flow.py) |
 
-打开 `/workbench` 创建命名任务配置，在 `/tasks` 查看每次实际执行。任务模板如下：
+先在 **数据质量** 查看缺口，再通过 **任务配置** 选择范围补齐。交易日历脚本同时访问 AkShare 和 baostock，某一来源不可用时可能无法完成。日线主备切换的规则不适用于所有脚本。接口限流、封禁或不覆盖某交易所时，保留失败记录，避免把缺失数据解释成零成交或无公司行动。
 
-| 模板 | 用途 | 关键参数与限制 |
+## 工作台导航
+
+菜单由服务端按角色返回。路由见 [App.jsx](web/src/App.jsx)，功能开关和数据准备也会影响页面可用性。
+
+| 要做的事 | 入口 | 可以查看或操作 |
 | --- | --- | --- |
-| `daily_ingest` | 日线数据拉取 | 指定股票或全市场、日期区间、1～4 路并行；全市场需二次确认；周期任务默认回补 30 个自然日 |
-| `replay_ingest`（复盘） | 复盘数据准备 | 渠道为 `limit_pool` 涨停池、`top_traders` 龙虎榜、`margin` 两融；支持日期区间和周期回补 |
-| `daily_pipeline` | 日终主链路 | 目标交易日、手动/计划模式、非交易日强制执行、资金流回补窗口 |
-| `strategy_backtest`（回测） | 策略回测 | 单策略或全部策略、股票范围、回测区间、调仓频率、成交时点、费用、滑点和初始资金；仅支持立即或单次定时 |
+| 了解当天市场 | 每日简报、市场分析、市场量能、复盘归因 | 市场状态、板块表现、个股异动及资金信息 |
+| 研究一只股票 | 选股榜单、自选股、个股详情、决策仪表盘 | 因子贡献、入选原因、K 线指标和历史信号 |
+| 建立策略 | 战法库、因子管理、策略配置 | 从模板创建草稿，核对因子版本、股票池、调仓和退出条件，保存新版本 |
+| 检验策略 | 回测报告、模拟组合、研究笔记 | 对照基准、回撤、成交成本和持仓，记录结论 |
+| 做独立练习 | K 线训练 | 双盲训练、模拟买卖、暂存续训、生涯账户与只读回放 |
+| 扩展研究 | AI 研究、发布中心、因子升级、因子回填 | 研究快照、试验、审批、版本差异、影子对比和回滚 |
+| 跟踪信息 | 社区舆情、AI 复盘看板、智能问股 | 公开帖子、模型分析和只读查询，需配置相应来源 |
+| 管理运行 | 任务配置、执行中心、数据质量、提醒中心 | 计划、依赖、执行日志、失败重试、告警与缺口 |
+| 管理权限 | 系统管理 | 用户、角色、菜单和日终运行锁 |
 
-通用能力：
+### 从模板到回测
 
-- 除回测外，模板支持立即、单次、每日、每周和每月配置；周期执行按 `Asia/Shanghai` 计算。
-- 周期目标日期可选交易日、自然日、工作日或固定日期，并可配置日期偏移。
-- 可设置前置任务依赖；前置成功且覆盖本次目标范围后才执行。
-- 日线与复盘任务支持自动重试；新建日线配置默认失败重试 3 次、间隔 300 秒。
-- “立即执行”生成独立执行记录，不推进周期配置原有的下次计划时间。
+1. 在 **战法库** 选择模板并创建草稿，检查所需因子、外部数据和降级说明。
+2. 在 **策略配置** 保存版本。在 **任务配置 → 策略回测** 选择区间、股票池、调仓频率、成交时点、初始资金、费用与滑点。
+3. 在 **执行中心** 跟踪任务，完成后进入 **回测报告**。先核对行情覆盖、基准和成交明细，再比较绩效。项目用自研撮合引擎计算正式结果，RQAlpha 用于语义对照。
+4. 有完整成本快照的历史报告支持“按原成本重跑”。该操作复用历史制度与费用参数，行情、公司行动、因子或代码变化仍可能影响结果。
 
-任务模板共用的整数范围校验集中在 `quant/core/params.py` 的 `bounded_int`；新增任务参数时应复用该入口，明确最小值、可选最大值和调用方默认值，避免布尔值或非整数小数被静默转换。
+## 模拟组合
 
-### 资金流回补窗口
+打开 **模拟组合**，选择策略，在 **参与个股** 中点击一行。即使个股已经清仓，也可以查看它的历史成交、持有天数和盈亏。
 
-`daily_pipeline` 的 `fund_flow_backfill_days` 只接受 **0～30 的整数自然日**：
+![模拟组合个股详情，后复权日线上标出两次买入、止盈和调仓卖出，下方列出对应的四笔成交](doc/images/paper-trades.png)
 
-- `0`：仅处理目标日。
-- `30`：处理目标日及此前 30 个自然日。
-- 大于 `0` 时会进行全市场逐股请求，耗时随范围增加；周期任务每次执行都会按该窗口回补，因此应按数据源限流和实际运行成本谨慎设置。
+*图中使用演示数据。第一笔交易在 3 月 13 日产生信号，3 月 14 日买入，所以 B 标在 3 月 14 日的 K 线上。*
+
+- **读标记**　红色 B 表示买入，绿色 S 表示卖出，T 表示同一天既有买入也有卖出。虚线标出持仓成本。
+- **核对明细**　按成交日对照下方的操作记录，查看信号日、价格、数量、费用、盈亏和交易原因。缺少对应日线的成交会保留在表格中，并提示缺失笔数。
+- **调整视窗**　打开时自动展示首笔至末笔可匹配的成交。放大或拖动后，点击 **重置缩放** 返回这段区间。
 
 ## K 线训练快捷键
 
@@ -289,41 +129,149 @@ npm --prefix web run build
 
 也可以点击买入或卖出按钮，从菜单选择全仓、半仓、三分之一仓或四分之一仓；点击主按钮只打开菜单，不会先提交一笔全仓交易。按键重复、输入框/文本域/下拉框/可编辑区域，以及带 `Ctrl`、`Cmd` 或 `Alt` 的组合键不会触发快捷交易；只读回溯和已结束训练也不会执行操作。训练使用模拟账户，不连接真实交易网关。
 
-## 数据源与扩展点
+## 日终与任务
 
-### 主源与补源
+**工作台调度**　API 运行时负责分发持久任务。在 `/workbench` 新建配置，在 `/tasks` 查看每次执行、日志和失败原因。周期任务可以设置日期规则、偏移和前置依赖。策略回测只支持立即或单次定时。
 
-日线摄取由 `SourceOrchestrator` 编排：
+| 任务组 | 工作台模板与内部类型 |
+| --- | --- |
+| 更新基础数据 | 日线数据拉取 `daily_ingest`、板块归属刷新 `board_refresh`、大盘指数刷新 `index_refresh` |
+| 准备复盘 | 复盘数据准备 `replay_ingest`、社区舆情采集 `social_ingest`、博主发言监听 `social_watch` |
+| 执行策略 | 日终主链路 `daily_pipeline`、策略回测 `strategy_backtest` |
+| 验证结果 | 沪深 300 等权锚点 `anchor_check`、策略滚动复验 `walk_forward` |
 
-1. 优先调用 `AkShareAdapter`。
-2. 主源异常、返回空数据，或精确同步时缺少预期交易日，则记录原因并尝试 `BaostockAdapter`。
-3. 精确同步可只合并补源缺失的交易日；主备均失败时显式报错。
-4. 切换事件记录到 `logs/source_switches.jsonl`；并行 worker 使用独立日志目录。
+**命令行调度**　按需选择一种运行方式。若工作台已经安排日终任务，避免对同一时段重复调度。示例日期请换成数据覆盖的交易日。
 
-该主备机制不等于所有外部接口都有相同覆盖或自动降级保证。不同数据类别仍取决于各自适配器、上游覆盖范围和字段口径。
+```bash
+# 手动执行一天
+python -m scripts.run_pipeline --date 2025-12-30
 
-### 新增数据源的 seam
+# 通过调度入口执行一天后退出
+python -m scripts.run_scheduler --once --date 2025-12-30
 
-完整摄取能力可复用 `quant/data/ingestion/base.py` 中的 `IngestionAdapter` 协议；只接入日线主备编排时，实现 `quant/data/ingestion/orchestrator.py` 中更小的 `DailySource` 协议，并注入 `SourceOrchestrator`：
+# 独立常驻调度，默认在工作日 15:40 唤醒并核对交易日历
+python -m scripts.run_scheduler --hour 15 --minute 40
+```
 
-1. 新建适配器并实现所需的协议方法，统一日期、代码、字段和单位口径。
-2. 保持原始 OHLCV 语义，不在摄取层偷偷写入复权价。
-3. 将适配器注入主备编排或在对应数据链路中组合使用，并保留来源及失败记录。
-4. 为字段别名、空数据、异常、限流和主备切换补充测试。
+[日终流程](quant/pipeline/daily.py) 按以下顺序执行，部分步骤会根据配置跳过或降级。
 
-外部接口的可用性、字段结构、历史深度与限流策略不受项目控制。baostock 未配置账号时使用匿名共享身份；其限流封禁按来源 IP 计，换账号不能绕过，命中封禁后不应反复重试。
+| 阶段 | 步骤 |
+| --- | --- |
+| 数据准备 | `ingest` → `cross_check` → `adjust` |
+| 计算与发布 | `factors` → `signals` → `publish` |
+| 补充信息与跟踪 | `news` → `confirm` → `hit_tracking` |
+| 组合与健康检查 | `paper_portfolio` → `strategy_health` |
+| 分析与提醒 | `decision` → `llm_analysis` → `delivery` → `alert_rules` |
 
-## 安全与能力边界
+运行状态和步骤结果可查 `pipeline_run`，事件日志位于 `logs/pipeline/`。资金流参数 `fund_flow_backfill_days` 接受 0～30 个自然日，0 只处理目标日，正数还会逐股回补此前窗口。全市场回补耗时较长，设置周期任务时注意上游限流。
 
-- **凭据安全**：`.env` 已被 `.gitignore` 忽略。数据库密码、Webhook、加签密钥、SMTP 密码、新闻源密钥、`DEEPSEEK_API_KEY` 和 baostock 凭据只放本地环境，不提交仓库、不写入日志或分享截图。公开分享前还应检查 `data/reports/`、`data/live/` 等本地研究记录。
-- **本地服务边界**：API 无鉴权且只监听 `127.0.0.1`；不要通过简单改绑地址把它当作多用户或公网服务。
-- **外部数据限制**：AkShare、baostock 和可选新闻源需要网络，并受上游许可、覆盖、接口变更与限流影响。项目不承诺离线完整数据、实时性、生产可用性或抓取性能。
-- **可选 LLM/Agent**：三个开关默认关闭，关闭时不发起对应外部调用；Agent 关闭时 `/api/agent/*` 返回 503。密钥仅从环境变量读取。LLM 内容用于展示、解释和复盘，不进入信号、回测或交易决策路径。
-- **ClickHouse/Redis**：均为分钟线可选设施，未安装 `[minute]` 依赖或未配置时，分钟线使用 `data/minute/` Parquet 回退，Redis 缓存保持禁用；它们不替代必需的 PostgreSQL。
-- **实盘通道**：默认 dry-run，不连接任何交易网关。QMT/PTrade 仅为最小验证骨架，需要各自券商环境与授权；没有满足前置条件时不会产生真实委托。
+## 数据口径与检查
 
-## 领域与迁移文档
+- **存储**　原始日线按年度和股票保存在 `data/daily/` 的 Parquet 分区。PostgreSQL 保存用户、交易日历、公司行动、策略版本、任务和结果等。迁移时同时保留数据库和数据目录。
+- **复权与可见性**　日线主存储保留原始价，前复权、后复权按需计算。模拟组合使用后复权行情。研究历史截面时核对财报可见日期、股票池成分日期和因子版本。
+- **数据异常**　主流程读取日线时会检查成交均价与当日高低价。命中 [异常流动性规则](quant/data/bar_quality.py) 的记录保留估值价格，成交量、成交额和换手率置空。已有缓存与历史报告不会随之自动改写。
+- **来源与切换**　[日线编排](quant/data/ingestion/orchestrator.py) 优先使用 AkShare，异常、空结果或精确同步缺日时可尝试 baostock。切换记录见 `logs/source_switches.jsonl`。扩展日线来源时实现 `DailySource`，核对代码格式、日期、成交量和金额单位。
 
+以下命令按需单独执行。锚点依赖指数日线、历史成分和对应个股的完整行情。策略验证与退出实验会运行多组回测，结果保存在 `data/reports/`。
+
+```bash
+python -m scripts.audit_daily_bars --year 2025 --vwap-details
+python -m scripts.run_anchor_backtest --start 2025-01-02 --end 2025-12-31
+python -m scripts.validate_factory --start 2024-01-01 --end 2025-12-31 --skip-external
+python -m scripts.run_exit_lab --start 2024-01-01 --end 2025-12-31
+```
+
+## 可选功能
+
+常用设置见 [.env.example](.env.example) 和 [Settings](quant/core/config.py)。默认数据目录为 `data`，日志级别为 `INFO`，调度时区为 `Asia/Shanghai`。直接使用 `os.getenv` 的组件请在对应进程的环境中设置变量。改动后重启相关进程。
+
+### 依赖与开关
+
+按需安装 [pyproject.toml](pyproject.toml) 定义的额外依赖。例如，启用自动搜索和表格导入时运行 `python -m pip install -e ".[dev,autotune,imports]"`。
+
+| 可选依赖 | 用途 | 配置或前置条件 |
+| --- | --- | --- |
+| `optimizer` | CVXPY 组合优化 | 检查求解状态和回退原因 |
+| `minute` | ClickHouse、Redis | `QUANT_CLICKHOUSE_HOST`、`QUANT_REDIS_URL`，分钟线也可读取本地 Parquet |
+| `browser` | Playwright、浏览器采集与图片通知 | 需要可用浏览器，使用 Chrome 时核对通道配置 |
+| `autotune` | Optuna 搜索 | 先配置研究快照、试验次数与预算 |
+| `imports` | 表格与 XML 解析 | 按导入入口要求准备列名和文件 |
+| `mcp` | 本地只读查询 | 通过 stdio 启动，详见下文 |
+
+- **新闻和社区**　`QUANT_NEWS_PROVIDERS` 可配置 `serpapi,searxng,bocha,tavily`。社区采集默认关闭，按需配置 `QUANT_SOCIAL_CRAWL_ENABLED` 和 `QUANT_SOCIAL_PLATFORMS`。单次公开来源检查可运行 `python -m scripts.ingest_social --platforms ths --symbols 000001.SZ --pages 1 --dry-run`。会访问网络并生成报告，不写入帖子表。公开热榜和浏览器页面的覆盖可能不同。
+- **分析与问股**　`QUANT_LLM_ENABLED`、`QUANT_LLM_ANALYSIS_ENABLED`、`QUANT_AGENT_ENABLED` 分别控制解释、分析和问股，默认关闭。模型路由见 [routing.py](quant/llm/routing.py)。使用 DeepSeek 时按需设置 `DEEPSEEK_API_KEY`，本地 Ollama 需单独启动服务并准备模型。通过 `QUANT_LLM_PROVIDERS` 设置尝试顺序，例如 `deepseek,compatible,ollama`。兼容接口使用 `QUANT_COMPATIBLE_BASE_URL`、`QUANT_COMPATIBLE_API_KEY` 和 `QUANT_COMPATIBLE_MODEL`，本地文本模型使用 `QUANT_OLLAMA_MODEL`。
+- **通知**　按需配置钉钉、企微、飞书、Telegram、邮件或 Webhook。图片卡片由 `QUANT_NOTIFY_IMAGE` 控制。钉钉图片链接需要可访问的 HTTPS 地址 `QUANT_NOTIFY_IMAGE_URL` 和静态目录 `QUANT_NOTIFY_IMAGE_DIR`，只发布允许对外展示的内容。通道密钥与账号凭据留在本地。
+
+### AI 研究、影子对比与发布
+
+研究、模型调用、发布、影子模拟和因子升级分别受开关控制，默认关闭。先读[研究环境启停与故障处理](doc/design/ai-research-operations.md)，再根据使用范围配置。
+
+1. `QUANT_RESEARCH_AI_ENABLED` 打开研究功能。先用固定快照和无模型候选核对结果。
+2. 需要模型时再打开 `QUANT_RESEARCH_MODEL_ENABLED`，核对输入输出单价、试验预算、并发与超时。外部服务可能产生费用。
+3. `QUANT_RESEARCH_PUBLISH_ENABLED` 控制研究发布。发布前检查版本差异、回填覆盖与审批记录。
+4. `QUANT_RESEARCH_SHADOW_ENABLED` 依赖研究开关、已生效的发布记录和影子日表。日终模拟保存新旧版本的对比结果。页面回退到已有模拟组合时，应区分数据来源。
+5. `QUANT_ROLLOUT_ENABLED` 控制因子升级。先预演并核对受影响策略，缺历史数据时先回填。
+
+风险估计需要逐日逐股的 Parquet 面板，包含 `trade_date`、`visible_date`、`symbol`、`industry`、`float_cap`、`return` 和[风格暴露](quant/risk/model.py)。暴露可见日期必须早于收益日。估计命令会保存模型版本，验证命令还需要截止日之后的样本外数据。校准默认关闭。
+
+```bash
+python -m scripts.estimate_risk panel.parquet --day 2024-12-31 --style v1 --industry v1
+python -m scripts.validate_risk panel.parquet --day 2024-12-31
+```
+
+研究结果、真实样本缺口和外部接口限制见[本地验收记录](doc/local-validation-20261231.md)及[后续复核](doc/local-followup.md)。合成数据测试和历史回测不能替代持续的前向观察。模拟组合不向券商下单。
+
+### 本地只读 MCP
+
+可选安装 `uv sync --locked --inexact --extra mcp`。在仓库根目录启动 stdio 客户端，
+将命令设为虚拟环境 Python 的绝对路径，参数为 `["-m", "quant.agent.mcp_server"]`，
+仅为该进程设置 `QUANT_MCP_ENABLED=1`。默认关闭，无 HTTP 监听。Codex 示例：
+
+```toml
+[mcp_servers.quant_ant]
+command = "/path/to/quant-ant/.venv/bin/python"
+args = ["-m", "quant.agent.mcp_server"]
+cwd = "/path/to/quant-ant"
+env = { QUANT_MCP_ENABLED = "1" }
+```
+
+工具包括 get_signals、get_decision_card、get_factor、get_factor_history、get_news、
+get_hit_stats、get_market_overview、get_llm_analysis。查询使用只读事务，审计单独写入
+agent_session 和 agent_turn。仅供可信本地客户端使用。每进程共享调用次数、时间与输出预算，
+分别由 QUANT_AGENT_MAX_TOOL_CALLS、QUANT_AGENT_TIMEOUT、QUANT_AGENT_MAX_TOKENS 控制。
+无模型分词器时按 UTF-8 字节数保守估算输出。服务不接收数据库连接串参数。
+
+## 开发与测试
+
+**前端开发**　保持 API 在 8000 端口运行，另开终端执行 `npm --prefix web run dev`，访问 [Vite 工作台](http://127.0.0.1:5173)。[Vite 配置](web/vite.config.js) 将 `/api`、`/healthz` 和 `/ws` 转发到本地 API。使用后端托管模式时，改动前端后需重新构建。
+
+**局域网预览**　在可信网络中可运行 `scripts/devctl.sh lan`。脚本会启动或复用 API，并重启前端。此时 Vite 监听 `0.0.0.0`，同网段设备可通过代理访问后端。请先完成管理员初始化，保留登录保护，不要将开发服务开放到公网。
+
+**测试环境**　数据库集成测试会写入数据。使用独立测试库，按新库步骤初始化，将独立测试库的连接串保存到当前终端变量 `QUANT_TEST_DATABASE_URL`。下面的命令仅为 pytest 进程覆盖数据库连接和数据目录。未连接测试库时部分用例可能跳过，检查 pytest 末尾的跳过原因。
+
+```bash
+QUANT_DATABASE_URL="${QUANT_TEST_DATABASE_URL:?请先指定独立测试库}" QUANT_DATA_DIR="$(mktemp -d)" python -m pytest -q -rs -W error
+ruff check quant scripts tests
+ruff format --check quant scripts tests
+pyright
+npm --prefix web test
+npm --prefix web run build
+```
+
+[持续集成](.github/workflows/checks.yml) 检查 Python 格式和类型、选定的回测与数据库回归、前端测试及构建。数据库任务在临时 PostgreSQL 16 上连续初始化两次，并执行新库断言。本地全量 pytest 覆盖范围更广。
+
+### 代码地图
+
+| 目录 | 职责 |
+| --- | --- |
+| [quant/data](quant/data/) · [quant/factor](quant/factor/) · [quant/strategy](quant/strategy/) | 摄取与查询、因子计算、策略配置与版本 |
+| [quant/backtest](quant/backtest/) · [quant/portfolio](quant/portfolio/) · [quant/risk](quant/risk/) | 撮合、绩效、模拟组合、优化与风险模型 |
+| [quant/pipeline](quant/pipeline/) · [quant/tasks](quant/tasks/) · [quant/notify](quant/notify/) | 日终编排、任务分发、通知与投递记录 |
+| [quant/research_ai](quant/research_ai/) · [quant/replay](quant/replay/) | 研究试验、发布与历史回放 |
+| [quant/api](quant/api/) · [web/src](web/src/) | FastAPI 路由、数据模型和 React 工作台 |
+| [scripts](scripts/) · [tests](tests/) · [doc/tickets](doc/tickets/) | 运维脚本、后端测试、需求与验收条件 |
+
+### 进一步阅读
+
+- [领域术语与数据口径](CONTEXT.md) · [恢复指南](README-RESTORE.md)
 - [量化选股与大模型研究闭环](doc/design/模型研究闭环与优化记录.md) · [流程图](doc/diagrams/model-research-loop.svg) · [Mermaid 源文件](doc/diagrams/model-research-loop.mmd)
-- [CONTEXT.md](CONTEXT.md)：因子、信号、PIT、复权、版本血缘、成交时点、双引擎对照和事后追踪等项目术语。
-- [README-RESTORE.md](README-RESTORE.md)：既有迁移包的恢复流程、平台锁文件选择和注意事项。该文档包含特定日期的历史快照信息，当前环境与数据规模应以实际检查为准。

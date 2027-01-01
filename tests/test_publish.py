@@ -192,6 +192,176 @@ def _publish_records(env: dict[str, Any]) -> list[tuple[Any, ...]]:
         return cur.fetchall()
 
 
+@pytest.fixture
+def rollout_env(env, pg, monkeypatch):
+    from quant.research_ai import rollout
+
+    monkeypatch.setattr(rollout, "review", lambda *args: {"reason": None})
+
+    monkeypatch.setattr(
+        rollout,
+        "get_settings",
+        lambda: get_settings().model_copy(
+            update={"research_ai_enabled": True, "rollout_enabled": True}
+        ),
+    )
+    for table in (
+        "factor_rollout",
+        "factor_rollout_item",
+        "trade_calendar",
+        "factor_value_manifest",
+    ):
+        pg.execute(f"CREATE TEMP TABLE IF NOT EXISTS {table} (LIKE public.{table} INCLUDING ALL)")
+        pg.execute(f"TRUNCATE pg_temp.{table}")
+    migration = Path("scripts/migrate_rollout_widths.sql").read_text()
+    pg.execute(migration.replace("ALTER TABLE factor_", "ALTER TABLE pg_temp.factor_"))
+    pg.execute("INSERT INTO trade_calendar(cal_date,is_open) VALUES ('2024-01-02',true)")
+    pg.execute("""INSERT INTO factor_version
+        (factor_name,version,source,spec,dsl_hash,status,created_by)
+        VALUES ('momentum_20',2,'manual','{}','dsl2','active','tester')""")
+    pg.execute("""INSERT INTO factor_value_manifest(factor_name,version,trade_date,uri,output_hash)
+        VALUES ('momentum_20',2,'2024-01-02','test','hash')""")
+    return rollout
+
+
+def test_rollout_blocks_changed_manifest(env, pg, rollout_env):
+    batch = rollout_env.preview(
+        pg, factor="momentum_20", source=1, target=2, actor="tester", owner=None
+    )
+    args = (pg, batch["rollout_id"], "tester", None)
+    rollout_env.action(*args, "approvals", note="复核", confirm=True)
+    pg.execute("UPDATE factor_value_manifest SET output_hash='changed'")
+    result = rollout_env.action(*args, "commit", confirm=True)
+    assert result["items"][0]["skip_reason"] == "ROLLOUT_REVIEW_STALE"
+    assert len(_versions(env)) == 1
+
+
+@pytest.mark.parametrize("atomic", [True, False])
+def test_rollout_mixed_gates(env, pg, monkeypatch, rollout_env, atomic):
+    rollout = rollout_env
+    settings = rollout.policy().model_copy(update={"rollout_allow_atomic": True})
+    monkeypatch.setattr(rollout, "get_settings", lambda: settings)
+    for name, owner in [("缺区间", None), ("固定", None), ("其他用户", 8), ("隐式", None)]:
+        config = {**BASE_DICT, "name": name}
+        if name == "缺区间":
+            config["backtest"] = {}
+        lineage = {
+            "factor_versions": {} if name == "隐式" else {"momentum_20": 1},
+            "pinned_factors": ["momentum_20"] if name == "固定" else [],
+        }
+        pg.execute(
+            """INSERT INTO strategy_config(name,version,config,lineage,status,owner_id)
+               VALUES (%s,1,%s,%s,'active',%s)""",
+            (name, Jsonb(config), Jsonb(lineage), owner),
+        )
+    options = dict(factor="momentum_20", source=1, target=2, actor="tester", owner=None)
+    settings.rollout_max_targets = 1
+    with pytest.raises(PublishError, match="ROLLOUT_LIMIT"):
+        rollout.preview(pg, **options)
+    settings.rollout_max_targets = 2
+    batch = rollout.preview(pg, **options, mode="all_or_nothing" if atomic else "partial")
+    assert batch["n_target"] == 2 and batch["n_ok"] == 1
+    assert batch["scope"]["implicit"] == ["隐式"]
+    assert {r["reason"] for r in batch["scope"]["excluded"]} == {"PINNED", "CROSS_OWNER"}
+    args = (pg, batch["rollout_id"], "tester", None)
+    rollout.action(*args, "approvals", note="测试", confirm=True)
+    if atomic:
+        with pytest.raises(PublishError, match="PROTOCOL_MISSING"):
+            rollout.action(*args, "commit", confirm=True)
+        assert len(_versions(env)) == 1
+    else:
+        result = rollout.action(*args, "commit", confirm=True)
+        assert result["status"] == "partially_committed"
+        assert {item["status"] for item in result["items"]} == {"committed", "skipped"}
+        assert len(_versions(env)) == 2
+        rollout.action(*args, "rollback", confirm=True)
+        assert len(_versions(env)) == 3
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_rollout_transaction(env, pg, rollout_env, stale):
+    rollout = rollout_env
+    batch = rollout.preview(
+        pg, factor="momentum_20", source=1, target=2, actor="tester", owner=None
+    )
+    assert batch["n_ok"] == 1
+    assert len(_versions(env)) == 1
+    args = (pg, batch["rollout_id"], "tester", None)
+    rollout.action(*args, "approvals", note="测试", confirm=True)
+    if stale:
+        pg.execute("""UPDATE strategy_config SET lineage=lineage || '{"changed":true}'::jsonb""")
+        with pytest.raises(PublishError, match="ROLLOUT_ITEM_STALE"):
+            rollout.action(*args, "commit", confirm=True)
+        assert len(_versions(env)) == 1
+        return
+    for operation, version in [("commit", 2), ("rollback", 1)]:
+        rollout.action(*args, operation, confirm=True)
+        config, lineage = pg.execute(
+            "SELECT config,lineage FROM strategy_config WHERE status='active'"
+        ).fetchone()
+        assert canonical_config_hash(config) == BASE_HASH
+        assert lineage["factor_versions"] == {"momentum_20": version}
+    assert len(_versions(env)) == 3
+
+
+def test_published_shadow_daily_is_idempotent(env, pg, monkeypatch):
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    from quant.research_ai import shadow_daily
+    from quant.research_ai.shadow import compare_paper
+
+    result = _publish(env)
+    days = [date(2026, 12, 14), date(2026, 12, 15)]
+    symbols = ["600000.SH", "600001.SH", "600002.SH"]
+    index = pd.MultiIndex.from_product([days, symbols], names=["trade_date", "symbol"])
+    meta = pd.DataFrame(
+        {
+            "board": "主板",
+            "is_st": False,
+            "tradestatus": 1,
+            "limit_up": False,
+            "limit_down": False,
+            "circ_mv": 100.0,
+            "industry": "电子",
+        },
+        index=index,
+    )
+    bars = meta.reset_index().assign(
+        open=10.0, high=11.0, low=9.0, close=[10, 10, 10, 10.5, 10, 9.5]
+    )
+    panels = {"momentum_20": pd.DataFrame([[3.0, 2.0, 1.0]] * 2, index=days, columns=symbols)}
+    backend = SimpleNamespace(
+        conn=pg,
+        settings=SimpleNamespace(factor_lookback_days=90),
+        _build_meta=lambda *a, **kw: meta,
+        _load_panels=lambda *a, **kw: panels,
+        price_bars=lambda names, start, end: bars[bars.trade_date <= end],
+    )
+    rule = SimpleNamespace(commission_rate=0.0003, stamp_tax_rate=0.0005)
+    monkeypatch.setattr(shadow_daily, "resolve_rule", lambda *a, **kw: rule)
+    with pg.transaction(force_rollback=True):
+        pg.execute(Path("scripts/migrate_shadow_day.sql").read_text())
+        pg.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS trade_calendar "
+            "(LIKE public.trade_calendar INCLUDING ALL)"
+        )
+        for day in days:
+            pg.execute("INSERT INTO trade_calendar(cal_date,is_open) VALUES (%s,true)", (day,))
+            ctx = SimpleNamespace(trade_date=day, symbols=symbols)
+            for _ in range(2):
+                assert shadow_daily.run_daily(backend, ctx) == {"pairs": 1, "alerts": []}
+        data = compare_paper(pg, env["strategy_id"], result.strategy_id, None)
+        assert data["method"] == "published_shadow"
+        assert len(data["daily"]) == 2
+        assert data["daily"][1]["baseline"]["ic"] == pytest.approx(1)
+        assert data["daily"][1]["candidate"]["fees"] > 0
+        row = data["daily"][1]
+        assert row["delta"] == pytest.approx(row["before_fee_delta"] + row["fee_contribution"])
+        assert not data["promotion"]["eligible"]
+
+
 def test_publish_appends_version_and_record(env: dict[str, Any]) -> None:
     result = _publish(env)
     assert result.created is True
@@ -365,6 +535,18 @@ def test_retired_factor_rejected(env: dict[str, Any]) -> None:
         _publish(env)
     assert excinfo.value.code == "FACTOR_STATE_CHANGED"
     assert _versions(env) == [(1, "active", BASE_HASH)]
+
+
+def test_shadow_policy_never_publishes(env: dict[str, Any]) -> None:
+    env["conn"].execute(
+        "UPDATE research_trial SET action_type='rl_position' WHERE trial_id=%s",
+        (env["trial_id"],),
+    )
+    with pytest.raises(PublishError) as excinfo:
+        _publish(env)
+    assert excinfo.value.code == "RL_SHADOW_ONLY"
+    assert len(_versions(env)) == 1
+    assert not _publish_records(env)
 
 
 def test_missing_artifact_rejected(env: dict[str, Any]) -> None:

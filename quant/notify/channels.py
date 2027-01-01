@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 from quant.core.logger import logger
 from quant.notify.base import ChannelResult, NotifyMessage
+from quant.notify.card import dingtalk_card, image_payload
 
 Post = Callable[[str, Mapping[str, Any], float], tuple[int, Mapping[str, Any]]]
 Clock = Callable[[], float]
@@ -112,6 +113,11 @@ class DingTalkChannel(_BaseChannel):
         url = self.webhook
         if self.secret:
             url = dingtalk_signed_url(url, self.secret, int(self._clock() * 1000))
+        card = dingtalk_card(message.title, message.body())
+        if card:
+            status, parsed = self._call(url, card)
+            if status == 200 and parsed.get("errcode") == 0:
+                return ChannelResult(self.name, True, "", int(parsed.get("__latency_ms__", 0)))
         payload = {"msgtype": "text", "text": {"content": message.body()}}
         status, parsed = self._call(url, payload)
         latency = int(parsed.get("__latency_ms__", 0))
@@ -135,6 +141,11 @@ class WeComChannel(_BaseChannel):
 
     def send(self, message: NotifyMessage) -> ChannelResult:
         content = f"**{message.title}**\n{message.text}" if message.title else message.text
+        card = image_payload(content)
+        if card:
+            status, parsed = self._call(self.webhook, card)
+            if status == 200 and parsed.get("errcode") == 0:
+                return ChannelResult(self.name, True, "", int(parsed.get("__latency_ms__", 0)))
         status, parsed = self._call(
             self.webhook, {"msgtype": "markdown", "markdown": {"content": content}}
         )

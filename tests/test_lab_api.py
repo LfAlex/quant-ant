@@ -21,6 +21,7 @@ from quant.strategy.factory import factory_config_dicts
 
 SCHEMA = "lab_api_test"
 TABLES = (
+    "strategy_signal",
     "strategy_config",
     "trade_calendar",
     "task_definition",
@@ -267,6 +268,259 @@ def test_owner_isolation(client: TestClient, db: psycopg.Connection) -> None:
         not_found = client.get(f"/api/lab/campaigns/{missing}", headers=_cookies("alice"))
         assert not_found.status_code == 404
         assert not_found.json()["detail"]["code"] == "CAMPAIGN_NOT_FOUND"
+
+
+def test_position_training_accounted_and_observing(client, db):
+    import numpy as np
+    import pandas as pd
+
+    from quant.research_ai.rl.position import train
+
+    db.execute("CREATE TEMP TABLE rl_training_run (LIKE public.rl_training_run INCLUDING ALL)")
+    strategy = _seed_strategy(db, "策略-alice", ALICE["user_id"])
+    campaign = _create_campaign(client).json()["campaign_id"]
+    assert _start(client, campaign).status_code == 200
+    snapshot = _seed_snapshot(db, campaign, strategy)
+    rng = np.random.default_rng(11)
+    frame = pd.DataFrame(
+        rng.normal(size=(300, 20)), index=pd.bdate_range("2023-01-01", periods=300)
+    )
+    behavior = pd.Series(rng.uniform(size=300), index=frame.index)
+    result = train(
+        db, campaign, snapshot, frame, behavior, lambda series: float(series.mean()), episodes=3
+    )
+    assert result["status"] == "observing" and not result["publishable"]
+    path = f"/api/lab/campaigns/{campaign}/position-runs"
+    report = client.get(path, headers=_cookies("alice")).json()["runs"][0]
+    assert report["eff_trials"] == 3 and not report["publishable"]
+    assert "近似" in report["notice"]
+    assert client.get(path, headers=_cookies("bob")).status_code >= 400
+    assert db.execute("SELECT eff_trials FROM rl_training_run").fetchone()[0] == 3
+    assert (
+        db.execute(
+            "SELECT usage FROM research_campaign WHERE campaign_id=%s", (campaign,)
+        ).fetchone()[0]["trials"]
+        == 3
+    )
+
+
+def test_paper_comparison_does_not_promote(client, db):
+    from quant.portfolio.paper import PaperSettings, paper_cost_model
+
+    for table in (
+        "paper_portfolio",
+        "paper_portfolio_nav",
+        "paper_portfolio_trade",
+        "next_day_confirm",
+    ):
+        db.execute(f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL)")
+    ids = [_seed_strategy(db, name, ALICE["user_id"]) for name in ("对照", "候选")]
+    db.execute(
+        "INSERT INTO trade_calendar(cal_date,is_open) VALUES "
+        "('2026-01-05',true), ('2026-01-06',true) ON CONFLICT DO NOTHING"
+    )
+    for i, sid in enumerate(ids):
+        model = paper_cost_model(PaperSettings(slippage=0.001 * i))
+        db.execute(
+            "INSERT INTO paper_portfolio(portfolio_id,strategy_id,name,params) "
+            "VALUES (%s,%s,'test',%s)",
+            (i + 1, sid, Jsonb({"cost_model": model})),
+        )
+        db.execute(
+            "INSERT INTO paper_portfolio_nav(portfolio_id,trade_date,nav) "
+            "VALUES (%s,'2026-01-05',100),(%s,'2026-01-06',%s)",
+            (i + 1, i + 1, 100 + 3 * i),
+        )
+    for index in range(4):
+        db.execute(
+            "INSERT INTO strategy_signal(strategy_id,trade_date,symbol,score) "
+            "VALUES (%s,'2026-01-05',%s,%s)",
+            (ids[0], str(index), index),
+        )
+        realized = {
+            "next_date": "2026-01-06" if index < 3 else "2026-01-07",
+            "next_return": -index / 100,
+        }
+        db.execute(
+            "INSERT INTO next_day_confirm(strategy_id,trade_date,symbol,realized) "
+            "VALUES (%s,'2026-01-05',%s,%s)",
+            (ids[0], str(index), Jsonb(realized)),
+        )
+    params = {"baseline": ids[0], "candidate": ids[1]}
+    result = client.get("/api/lab/shadow", params=params, headers=_cookies("alice"))
+    assert result.status_code == 200, result.text
+    report = result.json()
+    assert report["daily"][-1]["alert"]
+    assert report["buckets"] == {"above": 1, "below": 0, "within": 0, "unavailable": 1}
+    assert report["daily"][0]["baseline"]["ic"] is None
+    assert report["daily"][-1]["baseline"]["ic"] == pytest.approx(-1)
+    assert report["daily"][-1]["baseline"]["ic_n"] == 3
+    assert report["cost_parameters"][0] != report["cost_parameters"][1]
+    assert not report["promotion"]["eligible"]
+    assert client.get("/api/lab/shadow", params=params, headers=_cookies("bob")).status_code >= 400
+
+
+def test_bandit_enters_normal_trial(client, db):
+    strategy = _seed_strategy(db, "策略-alice", ALICE["user_id"])
+    campaign = _create_campaign(client).json()["campaign_id"]
+    assert _start(client, campaign).status_code == 200
+    snapshot = _seed_snapshot(db, campaign, strategy)
+    result = client.post(
+        "/api/lab/autotune/bandit",
+        headers=_cookies("alice"),
+        json={
+            "campaign_id": campaign,
+            "snapshot_id": snapshot,
+            "chosen": BASE_CONFIG["factors"][0]["name"],
+            "reward": 0.8,
+            "turnover": 0.1,
+            "idempotency_key": "example-key",
+        },
+    )
+    assert result.status_code == 200, result.text
+    config = db.execute(
+        "SELECT resolved_config FROM research_trial WHERE trial_id=%s", (result.json()["trial_id"],)
+    ).fetchone()[0]
+    assert config["selection"]["weighting"] == "bandit"
+    assert config["factors"][0]["weight"] > BASE_CONFIG["factors"][0]["weight"]
+
+
+def test_risk_version_roundtrip(client, db, tmp_path, monkeypatch):
+    import numpy as np
+    import pandas as pd
+
+    from quant.risk.model import STYLES
+    from quant.risk.store import load, save
+    from scripts.estimate_risk import fit
+
+    for table in ("risk_model_version", "risk_model_artifact"):
+        db.execute(f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL)")
+    rng = np.random.default_rng(7)
+    panel = pd.DataFrame(rng.normal(size=(90, 10)), columns=list(STYLES))
+    panel["industry"] = ["A", "B"] * 45
+    panel["float_cap"] = np.exp(panel["size"])
+    panel["symbol"] = [str(i) for i in range(30)] * 3
+    panel["trade_date"] = pd.date_range("2026-01-05", periods=3).repeat(30)
+    panel["visible_date"] = panel["trade_date"] - pd.Timedelta(days=1)
+    panel["return"] = rng.normal(size=90) / 100
+    day = date(2026, 1, 7)
+    model = fit(panel, day)
+    version = save(db, tmp_path, model, day, "test", "test", "alice")
+    assert load(db, tmp_path, version, day).digest() == model.digest()
+    with pytest.raises(ValueError, match="尚不可见"):
+        load(db, tmp_path, version, day - timedelta(days=1))
+    result = client.get("/api/lab/risk-model", headers=_cookies("alice"))
+    assert result.json()["versions"][0]["status"] == "degraded"
+    from quant.pipeline.backend import DefaultBackend
+
+    monkeypatch.setattr(
+        "quant.api.routers.lab.get_settings",
+        lambda: SimpleNamespace(data_dir=tmp_path, research_ai_enabled=True),
+    )
+    db.execute(
+        "INSERT INTO trade_calendar(cal_date,is_open) VALUES "
+        "('2026-01-07',true),('2026-01-08',true),('2026-01-09',true) ON CONFLICT DO NOTHING"
+    )
+    sid = _seed_strategy(db, "归因测试", 101)
+    db.execute(
+        "INSERT INTO strategy_signal(trade_date,strategy_id,symbol,weight) VALUES "
+        "('2026-01-07',%s,'0',1),('2026-01-08',%s,'1',1)",
+        (sid, sid),
+    )
+    bars = panel[["symbol"]].copy()
+    bars["trade_date"] = pd.date_range(day, periods=3).repeat(30)
+    bars["close"] = np.repeat([100.0, 110.0, 99.0], 30)
+    monkeypatch.setattr(DefaultBackend, "price_bars", lambda *args: bars)
+    url = f"/api/lab/risk-model/{version}/attribution?strategy_id={sid}&day=2026-01-08"
+    single = client.get(url, headers=_cookies("alice"))
+    assert single.status_code == 200, single.text
+    assert single.json()["specific_volatility_ratio"] is None
+    url += "&end=2026-01-09"
+    assert client.get(url, headers=_cookies("bob")).is_error
+    report = client.get(url, headers=_cookies("alice")).json()
+    assert len(report["daily"]) == 2
+    parts = report["contributions"]
+    assert parts["total"] == pytest.approx(-0.01)
+    assert sum(parts[k] for k in ("style_and_country", "industry", "specific")) == pytest.approx(
+        parts["total"]
+    )
+    assert report["specific_volatility_ratio"] < 0.3
+    db.execute("DELETE FROM strategy_signal WHERE trade_date='2026-01-08'")
+    assert client.get(url, headers=_cookies("alice")).is_error
+    next((tmp_path / "risk").glob("*.json")).write_text("{}")
+    with pytest.raises(ValueError, match="哈希"):
+        load(db, tmp_path, version, day)
+
+
+def test_autotune_freezes_and_waits(client: TestClient, db: psycopg.Connection) -> None:
+    pytest.importorskip("optuna")
+    from pathlib import Path
+
+    from quant.research_ai.autotune import search_monitor
+    from quant.research_ai.orchestrator import diagnostics
+
+    db.execute(
+        Path("scripts/migrate_research_search.sql")
+        .read_text()
+        .replace("CREATE TABLE IF NOT EXISTS", "CREATE TEMP TABLE")
+        .replace(" REFERENCES research_campaign(campaign_id)", "")
+    )
+    strategy = _seed_strategy(db, "策略-alice", ALICE["user_id"])
+    campaign = _create_campaign(client).json()["campaign_id"]
+    assert _start(client, campaign).status_code == 200
+    body = {
+        "campaign_id": campaign,
+        "snapshot_id": _seed_snapshot(db, campaign, strategy),
+        "space": {"selection.top_n": {"kind": "int", "low": TOP_N + 1, "high": TOP_N + 3}},
+        "limit": 2,
+    }
+    url = "/api/lab/autotune/search"
+    first = client.post(url, json=body, headers=_cookies("alice"))
+    assert first.status_code == 200, first.text
+    assert len(first.json()["proposals"]) == 1
+    repeat = client.post(url, json=body, headers=_cookies("alice"))
+    assert repeat.json()["state"] == "waiting_or_unscored"
+    assert repeat.json()["proposals"] == first.json()["proposals"]
+    changed = client.post(url, json={**body, "seed": 5}, headers=_cookies("alice"))
+    assert changed.json()["detail"]["code"] == "SEARCH_SPACE_FROZEN"
+    current = first.json()
+    for count in (1, 2):
+        trial = current["proposals"][-1]["trial_id"]
+        monitor = search_monitor(
+            db, {"action_type": "patch_config", "campaign_id": campaign, "trial_id": trial}
+        )
+        assert monitor is not None
+        for step in range(1, 61):
+            monitor.observe(step, 100 + step)
+        assert len(monitor.path) == 3
+        db.execute("UPDATE research_trial SET status='scored' WHERE trial_id=%s", (trial,))
+        db.execute(
+            "INSERT INTO research_metric(trial_id,window_name,metrics,psr) "
+            "VALUES (%s,'research',%s,0.6)",
+            (
+                trial,
+                Jsonb(
+                    {
+                        "n_trades": 5,
+                        "total_return": 0.2,
+                        "max_drawdown": -0.1,
+                        "sharpe_ratio": 1,
+                        "search_path": monitor.path,
+                    }
+                ),
+            ),
+        )
+        assert diagnostics(db, campaign)["n_trial"] == count
+        assert (
+            db.execute(
+                "SELECT usage FROM research_campaign WHERE campaign_id=%s", (campaign,)
+            ).fetchone()[0]["trials"]
+            == count
+        )
+        current = client.post(url, json=body, headers=_cookies("alice")).json()
+    assert current["state"] == "stopped"
+    assert current["proposals"][0]["score"] == pytest.approx(0.2)
+    assert len(current["proposals"]) == 2
 
 
 def test_actions_flow_noop_and_error_codes(client: TestClient, db: psycopg.Connection) -> None:
@@ -615,6 +869,10 @@ def test_backfill_endpoint_progress_and_coverage(
     assert payload["coverage"]["expected_days"] == 3
     assert payload["coverage"]["available_days"] == 0
     assert len(payload["coverage"]["missing_dates"]) == 3
+    path = f"/api/lab/factors/mom_20/backfill/{job['job_id']}"
+    assert client.post(f"{path}/pause", headers=_cookies("bob")).status_code == 404
+    assert client.post(f"{path}/pause", headers=_cookies("alice")).json()["status"] == "paused"
+    assert client.post(f"{path}/resume", headers=_cookies("alice")).json()["status"] == "queued"
 
     running = client.post("/api/lab/factors/mom_20/backfill", json=body, headers=_cookies("alice"))
     assert running.status_code == 409
@@ -688,3 +946,12 @@ def test_disabled_switch_returns_503_without_side_effects(
         assert int(cur.fetchone()[0]) == 0
         cur.execute("SELECT count(*) FROM research_action")
         assert int(cur.fetchone()[0]) == 0
+
+
+def test_publish_list_reads_registered_ai_factor_by_name(client, db):
+    db.execute("CREATE TEMP TABLE publish_record (LIKE public.publish_record INCLUDING ALL)")
+    db.execute("CREATE TEMP TABLE factor_registry(name text, source_type text)")
+    db.execute("INSERT INTO factor_registry VALUES ('example_factor', 'ai')")
+    response = client.get("/api/lab/publish", headers=_cookies("alice"))
+    assert response.status_code == 200, response.text
+    assert response.json()["total"] == 0

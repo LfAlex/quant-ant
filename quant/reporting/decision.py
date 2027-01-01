@@ -18,6 +18,7 @@ from psycopg.connection import Connection
 
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.core.version import code_version
 from quant.data.events import EventConflict, classify_coverage, list_conflicts
 from quant.data.lhb_scope import reason_scope
@@ -343,7 +344,7 @@ def _build_card(
         source_refs.append(f"stock_status:{symbol}@{trade_date.isoformat()}")
         if int(status.get("is_st") or 0):
             risks.append(_risk("ST", "标的状态为 ST", RISK_HIGH, [f"stock_status:{symbol}@#is_st"]))
-        if int(status.get("tradestatus") if status.get("tradestatus") is not None else 1) == 0:
+        if int(status["tradestatus"] if status.get("tradestatus") is not None else 1) == 0:
             risks.append(
                 _risk(
                     "SUSPENDED",
@@ -517,7 +518,7 @@ def _build_card(
 def _trend(bars: pd.DataFrame | None, rules: DecisionSettings) -> tuple[str, float | None]:
     if bars is None or bars.empty:
         return TREND_UNKNOWN, None
-    closes = pd.to_numeric(bars["close"], errors="coerce")
+    closes = numeric_series(bars["close"])
     if closes.isna().any():
         return TREND_UNKNOWN, None
     close = float(closes.iloc[-1])
@@ -543,7 +544,7 @@ def _levels(
     entry = _num(row.get("entry_price"))
     low: float | None = None
     if bars is not None and len(bars) >= rules.level_lookback and "low" in bars.columns:
-        lows = pd.to_numeric(bars["low"].tail(rules.level_lookback), errors="coerce").dropna()
+        lows = numeric_series(bars["low"].tail(rules.level_lookback)).dropna()
         if not lows.empty:
             low = float(lows.min())
     if entry is None:
@@ -984,7 +985,7 @@ def _factor_percentiles(
         if frame.empty:
             continue
         # 落盘分区读回来是 DatetimeIndex；直接拿 date 做成员判断会永远 False（静默丢分位）
-        frame.index = pd.to_datetime(frame.index).date
+        frame.index = pd.Index(pd.DatetimeIndex(frame.index).to_series().dt.date)
         if trade_date not in frame.index:
             continue
         series = frame.loc[trade_date].dropna()

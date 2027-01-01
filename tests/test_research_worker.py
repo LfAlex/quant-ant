@@ -309,6 +309,31 @@ def test_timeout_fails_without_running(env: dict[str, Any]) -> None:
         assert cur.fetchone()[0] == 0
 
 
+def test_pruned_trial_does_not_cancel_batch(env):
+    from quant.research_ai.autotune import SearchPruned
+
+    task_id = _enqueue(env, env["trial_ids"])
+    attempts = iter([True, False])
+
+    def runner(*args, **kwargs):
+        if next(attempts):
+            raise SearchPruned("第 60 个交易日剪枝")
+        return GOOD_RESULT
+
+    execute_research_trial(
+        task_service=env["task_service"],
+        task_id=task_id,
+        connect_fn=env["connect_fn"],
+        data_dir=env["data_dir"],
+        runner=runner,
+        params={"campaign_id": env["campaign_id"], "generation_id": env["generation_id"]},
+    )
+    assert env["task_service"].get(task_id)["status"] == "succeeded"
+    _, work, trials = _statuses(env, task_id)
+    assert work == ["skipped", "succeeded"]
+    assert trials == ["cancelled", "scored"]
+
+
 def test_partial_failure_still_processes_other_candidates(env: dict[str, Any]) -> None:
     task_id = _enqueue(env, env["trial_ids"])
     calls = {"n": 0}

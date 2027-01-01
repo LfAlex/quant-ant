@@ -161,7 +161,7 @@ function registerBackendIndicators() {
               align: "center",
               baseline: "middle",
             },
-            styles: { color: "#ffffff", size: 12, weight: "bold" },
+            styles: { color: "#ffffff", size: 12, weight: "bold", backgroundColor: "transparent" },
           },
         ];
       }
@@ -184,7 +184,7 @@ function registerBackendIndicators() {
             align: "center",
             baseline: "middle",
           },
-          styles: { color: "#ffffff", size: 12, weight: "bold" },
+          styles: { color: "#ffffff", size: 12, weight: "bold", backgroundColor: "transparent" },
         },
       ];
       const exitLabel = isBuy ? null : EXIT_REASON_TEXT[overlay.extendData.exitReason];
@@ -199,7 +199,7 @@ function registerBackendIndicators() {
             align: "left",
             baseline: "middle",
           },
-          styles: { color: DOWN, size: 10 },
+          styles: { color: DOWN, size: 11, backgroundColor: "#edfff7" },
         });
       }
       const entryText = isBuy ? ENTRY_REASON_TEXT[overlay.extendData.entryReason] : null;
@@ -220,7 +220,7 @@ function registerBackendIndicators() {
             align: "left",
             baseline: "middle",
           },
-          styles: { color: UP, size: 10 },
+          styles: { color: UP, size: 11, backgroundColor: "#fff1f0" },
         });
       }
       return figures;
@@ -279,7 +279,7 @@ function registerBackendIndicators() {
             align: "left",
             baseline: "bottom",
           },
-          styles: { color, size: 12 },
+          styles: { color, size: 12, backgroundColor: "#fffbeb" },
         },
       ];
     },
@@ -311,7 +311,7 @@ function registerBackendIndicators() {
             align: "right",
             baseline: "bottom",
           },
-          styles: { color, size: 12 },
+          styles: { color, size: 12, backgroundColor: "#fffbeb" },
         },
       ];
     },
@@ -585,6 +585,22 @@ export function buildTradeOverlays(markers = EMPTY_MARKERS, bars = []) {
   });
 }
 
+// 分页会在左侧补入历史 K 线，重置时按时间重新定位成交，避免沿用旧下标。
+function fitTrades(chart, range) {
+  if (!range) return false;
+  const data = chart.getDataList();
+  const first = data.findIndex((bar) => bar.timestamp === range.first);
+  const last = data.findIndex((bar) => bar.timestamp === range.last);
+  const width = chart.getSize("candle_pane", "main")?.width;
+  if (first < 0 || last < first || !width) return false;
+  const span = last - first + 1;
+  const space = Math.max(1, Math.min(12, width / (span + 16)));
+  chart.setBarSpace(space);
+  const padding = Math.floor((width / space - span) / 2);
+  chart.scrollToDataIndex(Math.min(data.length - 1 + 5, last + Math.max(0, padding)), 0);
+  return true;
+}
+
 function buyCostTotal(marker) {
   const price = Number(marker.price);
   const quantity = Number(marker.quantity);
@@ -687,7 +703,7 @@ export default function KLineChartView({
   collapsed = {}, onCollapsedChange, dataVersion, increment = null,
   formatTime, formatTooltip, markers = EMPTY_MARKERS, toolbar = null,
   loadData = null, training = null, latestClose, onCrosshairChange, chipDistribution = null,
-  maWindows = DEFAULT_MA_WINDOWS, fitTrainingRange = false,
+  maWindows = DEFAULT_MA_WINDOWS, fitTrainingRange = false, tradeRange = null,
   positionCost = null, showCostSegments = false, baseHeight = 390,
   enableDrawing = false, drawingScope = "", savedDrawings = null, savedDrawingsScope = null,
   onDrawingsChange = null, fillHeight = false, overlay = null,
@@ -981,6 +997,26 @@ export default function KLineChartView({
     }
   }, [markers, bars, trainingKey, costKey, showCostSegments]);
 
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart || !tradeRange) return undefined;
+    // 等待 applyNewData 完成布局，只定位一次，之后保留用户的缩放和拖动。
+    let frame;
+    const fit = () => {
+      if (fitTrades(chart, tradeRange)) chart.unsubscribeAction("onDataReady", schedule);
+    };
+    function schedule() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fit);
+    }
+    chart.subscribeAction("onDataReady", schedule);
+    schedule();
+    return () => {
+      cancelAnimationFrame(frame);
+      chart.unsubscribeAction("onDataReady", schedule);
+    };
+  }, [tradeRange, dataVersion]);
+
   const handleZoom = (scale) => {
     const chart = chartRef.current;
     if (!chart || !bars.length) return;
@@ -997,6 +1033,7 @@ export default function KLineChartView({
   const resetZoom = () => {
     const chart = chartRef.current;
     if (!chart) return;
+    if (fitTrades(chart, tradeRange)) return;
     chart.setBarSpace(8);
     chart.scrollToRealTime(100);
   };

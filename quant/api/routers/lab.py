@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, LiteralString
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -20,15 +20,17 @@ from pydantic import BaseModel, Field, ValidationError
 
 from quant.api.auth import owner_scope
 from quant.core.config import get_settings
-from quant.core.db import get_conn
+from quant.core.db import get_conn, require_row
 from quant.factor.values import (
     FactorValueError,
     coverage,
     get_backfill_job,
     start_backfill,
 )
+from quant.research_ai import rollout
 from quant.research_ai.actions import ActionName, validate_payload
 from quant.research_ai.agent import provider, validate_protocol
+from quant.research_ai.autotune import Search, exp3, objective_score, suggest
 from quant.research_ai.compiler import CompiledAction, compile_action
 from quant.research_ai.errors import ActionError
 from quant.research_ai.evidence import next_day, rows
@@ -61,6 +63,7 @@ from quant.research_ai.publish import (
     rollback as rollback_strategy,
 )
 from quant.research_ai.resolver import ResolverError
+from quant.research_ai.shadow import compare_paper
 from quant.research_ai.snapshot import SnapshotError, create_snapshot
 from quant.research_ai.worker import enqueue_research_trials
 from quant.strategy.config import StrategyConfig, StrategyConfigError, known_factor_names
@@ -102,6 +105,11 @@ def _actor(user: dict[str, Any]) -> str:
 
 
 _STATUS_BY_CODE = {
+    "ROLLOUT_DISABLED": 403,
+    "ROLLOUT_FORBIDDEN": 403,
+    "ROLLOUT_NOT_FOUND": 404,
+    "ROLLOUT_ITEM_STALE": 409,
+    "ROLLOUT_STATUS": 409,
     "BASELINE_NOT_FOUND": 404,
     "CAMPAIGN_NOT_FOUND": 404,
     "TRIAL_NOT_FOUND": 404,
@@ -403,7 +411,7 @@ def list_lab_campaigns(
             f"SELECT count(*) AS n FROM research_campaign c {clause}",
             tuple(params),
         )
-        total = int(cur.fetchone()["n"])
+        total = int(require_row(cur.fetchone())["n"])
         cur.execute(
             f"""
             SELECT {_CAMPAIGN_COLUMNS},
@@ -647,7 +655,7 @@ def _snapshot_for_action(
             "FROM research_snapshot WHERE snapshot_id = %s",
             (ref.snapshot_id,),
         )
-        return dict(cur.fetchone())
+        return dict(require_row(cur.fetchone()))
 
 
 def _open_generation_id(conn: Connection, campaign_id: int) -> int | None:
@@ -842,7 +850,7 @@ def list_lab_trials(
         raise _error("INVALID_VALUE", f"未知试验状态：{status}", {"status": status})
     user = _user(request)
     owner = _owner(user)
-    where: list[str] = []
+    where: list[LiteralString] = []
     params: list[Any] = []
     if owner is not None:
         where.append("(c.owner_id = %s OR (c.owner_id IS NULL AND c.created_by = %s))")
@@ -863,7 +871,7 @@ def list_lab_trials(
             f"JOIN research_campaign c ON c.campaign_id = t.campaign_id {clause}",
             tuple(params),
         )
-        total = int(cur.fetchone()["n"])
+        total = int(require_row(cur.fetchone())["n"])
         cur.execute(
             f"""
             SELECT {_TRIAL_COLUMNS}, c.name AS campaign_name,
@@ -1170,7 +1178,7 @@ def get_lab_usage(
                 "WHERE campaign_id = %s",
                 (campaign_id,),
             )
-            return _usage_item(dict(cur.fetchone()))
+            return _usage_item(dict(require_row(cur.fetchone())))
     owner = _owner(user)
     where = ""
     params: list[Any] = []
@@ -1274,6 +1282,27 @@ def start_factor_backfill(
     }
 
 
+@router.post("/factors/{factor_name}/backfill/{job_id}/{operation}")
+def control_backfill(
+    factor_name: str,
+    job_id: int,
+    operation: Literal["pause", "resume"],
+    request: Request,
+    conn: Annotated[Connection, Depends(lab_conn)],
+) -> dict[str, Any]:
+    user = _user(request)
+    target = "paused" if operation == "pause" else "queued"
+    allowed = ["queued", "running"] if operation == "pause" else ["paused"]
+    updated = conn.execute(
+        "UPDATE factor_backfill_job SET status=%s WHERE job_id=%s AND factor_name=%s "
+        "AND status=ANY(%s) AND (created_by=%s OR %s) RETURNING job_id",
+        (target, job_id, factor_name, allowed, _actor(user), bool(user.get("is_super"))),
+    ).fetchone()
+    if not updated:
+        raise _error("BACKFILL_NOT_FOUND", "作业不可操作或状态已变化")
+    return {"job_id": job_id, "status": target}
+
+
 @router.get("/factors/{factor_name}/backfill")
 def get_factor_backfill(
     factor_name: str,
@@ -1291,7 +1320,7 @@ def get_factor_backfill(
             raise _error("BACKFILL_NOT_FOUND", f"回填作业不存在：{job_id}", {"job_id": job_id})
         jobs = [job]
     else:
-        where = ["factor_name = %s"]
+        where: list[LiteralString] = ["factor_name = %s"]
         params: list[Any] = [factor_name]
         if version is not None:
             where.append("version = %s")
@@ -1319,8 +1348,19 @@ def get_factor_backfill(
             date_from=cov_from,
             date_to=cov_to,
         )
+    drift = []
+    if report is not None:
+        drift = [
+            row[0]
+            for row in conn.execute(
+                "SELECT trade_date FROM factor_value_manifest WHERE factor_name=%s AND version=%s "
+                "AND status='drift' AND trade_date BETWEEN %s AND %s ORDER BY trade_date",
+                (factor_name, cov_version, cov_from, cov_to),
+            )
+        ]
     return {
         "factor_name": factor_name,
+        "drift_dates": drift,
         "jobs": [_job_payload(job) for job in jobs],
         "coverage": _coverage_payload(report) if report is not None else None,
     }
@@ -1519,7 +1559,7 @@ def create_publish_approval(
                 approval_mode,
             ),
         )
-        approval = dict(cur.fetchone())
+        approval = dict(require_row(cur.fetchone()))
     approval.update(_strategy_badge(conn, int(approval["strategy_id"])))
     _audit(
         conn,
@@ -1544,6 +1584,10 @@ def execute_lab_publish(
     conn: Annotated[Connection, Depends(lab_conn)],
 ) -> dict[str, Any]:
     user = _user(request)
+    if not get_settings().research_publish_enabled:
+        raise HTTPException(
+            status_code=403, detail={"code": "PUBLISH_DISABLED", "message": "发布已关闭"}
+        )
     approval = _load_approval(conn, body.approval_id)
     if int(approval["snapshot_id"]) != body.snapshot_id or approval["trial_id"] != body.trial_id:
         raise _error(
@@ -1679,7 +1723,7 @@ def list_lab_publishes(
 ) -> dict[str, Any]:
     user = _user(request)
     owner = _owner(user)
-    where: list[str] = []
+    where: list[LiteralString] = []
     params: list[Any] = []
     if owner is not None:
         where.append("sc.owner_id = %s")
@@ -1707,7 +1751,7 @@ def list_lab_publishes(
             f"LEFT JOIN research_snapshot rs ON rs.snapshot_id = pr.snapshot_id {clause}",
             tuple(params),
         )
-        total = int(cur.fetchone()["n"])
+        total = int(require_row(cur.fetchone())["n"])
         cur.execute(
             f"""
             SELECT pr.publish_id, pr.snapshot_id, pr.trial_id, pr.strategy_id,
@@ -1728,7 +1772,7 @@ def list_lab_publishes(
         )
         rows = [dict(row) for row in cur.fetchall()]
         cur.execute("SELECT name FROM factor_registry WHERE source_type = 'ai'")
-        ai_names = {str(row[0]) for row in cur.fetchall()}
+        ai_names = {str(row["name"]) for row in cur.fetchall()}
     items = []
     for row in rows:
         config = row.pop("config") or {}
@@ -1851,7 +1895,7 @@ def access_lab_lockbox(
                 supersedes,
             ),
         )
-        access = dict(cur.fetchone())
+        access = dict(require_row(cur.fetchone()))
     _audit(
         conn,
         user,
@@ -1871,6 +1915,293 @@ def access_lab_lockbox(
     access["repeat"] = repeat
     access["invalidated_access_id"] = supersedes
     return access
+
+
+class BanditProposal(BaseModel):
+    campaign_id: int = Field(gt=0)
+    snapshot_id: int = Field(gt=0)
+    chosen: str = Field(min_length=1, max_length=64)
+    reward: float = Field(ge=-1, le=1, allow_inf_nan=False)
+    turnover: float = Field(ge=0, allow_inf_nan=False)
+    idempotency_key: str = Field(min_length=8, max_length=140)
+
+
+@router.post("/autotune/bandit")
+def bandit_step(
+    body: BanditProposal, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict:
+    user = _user(request)
+    campaign = _load_campaign(conn, body.campaign_id, user)
+    snapshot = _snapshot_for_action(conn, campaign, body.snapshot_id, user)
+    factors = snapshot["config"]["factors"]
+    weights = {item["name"]: float(item["weight"]) for item in factors}
+    try:
+        proposed = exp3(weights, body.chosen, body.reward, body.turnover)
+    except (ValueError, PublishError) as exc:
+        raise _error("INVALID_VALUE", str(exc)) from exc
+    updated = [{**item, "weight": proposed[item["name"]]} for item in factors]
+    submission = ActionRequest(
+        action=ActionName.PATCH_CONFIG,
+        snapshot_id=body.snapshot_id,
+        reason=f"EXP3 人工输入 {body.chosen} reward={body.reward} turnover={body.turnover}",
+        payload={
+            "ops": [
+                {"op": "set", "path": "factors", "value": updated},
+                {"op": "set", "path": "selection.weighting", "value": "bandit"},
+            ]
+        },
+        idempotency_key=f"bandit:{body.idempotency_key}",
+    )
+    return submit_lab_action(body.campaign_id, submission, request, conn)
+
+
+@router.get("/autotune/{search_id}")
+def search_detail(
+    search_id: int, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute("SELECT * FROM research_search WHERE search_id=%s", (search_id,))
+        search = cur.fetchone()
+        if not search:
+            raise _error("CAMPAIGN_NOT_FOUND", "搜索不存在")
+        _load_campaign(conn, search["campaign_id"], _user(request))
+        for item in search["proposals"]:
+            cur.execute(
+                """SELECT t.status,t.error_code,t.error_detail,m.metrics,m.verdict,m.psr
+                FROM research_trial t
+                LEFT JOIN research_metric m ON t.trial_id=m.trial_id AND m.window_name='research'
+                WHERE t.trial_id=%s AND t.campaign_id=%s""",
+                (item["trial_id"], search["campaign_id"]),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise _error("INVALID_VALUE", "搜索试验已缺失")
+            score = None
+            if row["status"] in {"scored", "succeeded"} and row["verdict"] == "ok":
+                if search["spec"].get("objective", "psr") == "psr":
+                    score = float(row["psr"]) if row["psr"] is not None else None
+                else:
+                    score = objective_score(row["metrics"] or {})
+            pruned = row["error_code"] == "SEARCH_PRUNED"
+            item.update(
+                status="pruned" if pruned else row["status"],
+                score=score,
+                reason=row["error_detail"] if pruned else None,
+            )
+        return search
+
+
+@router.post("/autotune/search")
+def search_step(
+    body: Search, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict:
+    user = _user(request)
+    campaign = _load_campaign(conn, body.campaign_id, user)
+    spec = body.model_dump(mode="json")
+    conn.execute(
+        "INSERT INTO research_search(campaign_id,spec) VALUES(%s,%s) ON CONFLICT DO NOTHING",
+        (body.campaign_id, Jsonb(spec)),
+    )
+    row = conn.execute(
+        "SELECT search_id,spec FROM research_search WHERE campaign_id=%s FOR UPDATE",
+        (body.campaign_id,),
+    ).fetchone()
+    # Searches registered before objective versioning always used PSR.
+    if row and "objective" not in row[1] and "objective" not in body.model_fields_set:
+        spec["objective"] = "psr"
+    if not row or {"objective": "psr", **row[1]} != spec:
+        raise _error("SEARCH_SPACE_FROZEN", "项目搜索空间已冻结")
+    search = search_detail(row[0], request, conn)
+    history = search["proposals"]
+    if any(item["score"] is None and item["status"] != "pruned" for item in history):
+        return {**search, "state": "waiting_or_unscored"}
+    snapshot = _snapshot_for_action(conn, campaign, body.snapshot_id, user)
+    baseline = {}
+    for key in body.space:
+        value = snapshot["config"]
+        for part in key.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        baseline[key] = value
+    proposal = _exec(suggest, body, history, baseline)
+    if proposal is None:
+        return {**search, "state": "stopped"}
+    submission = ActionRequest(
+        action=ActionName.PATCH_CONFIG,
+        snapshot_id=body.snapshot_id,
+        payload={
+            "ops": [{"op": "set", "path": key, "value": value} for key, value in proposal.items()]
+        },
+        idempotency_key=f"autotune:{row[0]}:{len(history)}",
+    )
+    result = submit_lab_action(body.campaign_id, submission, request, conn)
+    if result.get("trial_id") is None:
+        raise _error("INVALID_VALUE", "搜索未产生有效试验")
+    conn.execute(
+        "UPDATE research_search SET proposals=proposals || %s WHERE search_id=%s",
+        (Jsonb([{"params": proposal, "trial_id": result["trial_id"]}]), row[0]),
+    )
+    return search_detail(row[0], request, conn)
+
+
+@router.get("/risk-model")
+def risk_models(conn: Annotated[Connection, Depends(lab_conn)]) -> dict:
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            "SELECT v.*,a.n_stock,a.exposure_hash,a.cov_hash FROM risk_model_version v "
+            "JOIN risk_model_artifact a USING(version_id) WHERE a.trade_date=v.effective_date "
+            "ORDER BY effective_date DESC,version_id DESC LIMIT 100"
+        )
+        return {"versions": cursor.fetchall()}
+
+
+@router.get("/risk-model/{version}/attribution")
+def risk_attribution(
+    version: int,
+    day: date,
+    strategy_id: int,
+    request: Request,
+    conn: Annotated[Connection, Depends(lab_conn)],
+    end: date | None = None,
+) -> dict:
+    import pandas as pd
+
+    from quant.pipeline.backend import DefaultBackend
+    from quant.risk.model import attribution, cross_section
+    from quant.risk.store import load
+
+    owner = _owner(_user(request))
+    strategy = get_strategy(conn, strategy_id)
+    if not strategy or (owner is not None and strategy.owner_id != owner):
+        raise _error("BASELINE_NOT_FOUND", "策略不可用")
+    previous = conn.execute(
+        "SELECT max(cal_date) FROM trade_calendar WHERE is_open AND cal_date<%s", (day,)
+    ).fetchone()
+    if not previous or not previous[0]:
+        raise _error("INVALID_VALUE", "缺少前一交易日")
+    prior = previous[0]
+    end = end or day
+    sessions = [
+        row[0]
+        for row in conn.execute(
+            "SELECT cal_date FROM trade_calendar WHERE is_open AND cal_date BETWEEN %s AND %s "
+            "ORDER BY cal_date LIMIT 253",
+            (day, end),
+        ).fetchall()
+    ]
+    if not sessions or sessions[0] != day or sessions[-1] != end or len(sessions) > 252:
+        raise _error("INVALID_VALUE", "起止日必须为交易日，区间最多 252 个交易日")
+    signals = {}
+    for signal_day, symbol, weight in conn.execute(
+        "SELECT trade_date,symbol,weight FROM strategy_signal WHERE strategy_id=%s "
+        "AND trade_date >= %s AND trade_date < %s",
+        (strategy_id, prior, end),
+    ).fetchall():
+        signals.setdefault(signal_day, {})[symbol] = weight
+    root = get_settings().data_dir
+    daily = []
+    cumulative = dict.fromkeys(("style_and_country", "industry", "specific", "total"), 0.0)
+    try:
+        model = load(conn, root, version, prior)
+        bars = DefaultBackend(conn, root).price_bars(list(model.design.index), prior, end)
+        prices = bars.pivot(index="trade_date", columns="symbol", values="close")
+        prices.index = pd.Index([pd.Timestamp(value).date() for value in prices.index])
+        cap = pd.Series(1.0, index=model.design.index)
+        for current in sessions:
+            if not signals.get(prior):
+                raise ValueError(f"{prior} 无信号权重")
+            if current not in prices.index or prior not in prices.index:
+                raise ValueError(f"{current} 缺少当日或前一交易日行情")
+            returns = prices.loc[current].astype(float) / prices.loc[prior].astype(float) - 1
+            factors, _ = cross_section(model.design, returns, cap)
+            result = attribution(model, pd.Series(signals[prior], dtype=float), factors, returns)
+            daily.append({"day": current, **result})
+            wealth = 1 + cumulative["total"]
+            for key in cumulative:
+                cumulative[key] += wealth * result[key]
+            prior = current
+    except (ValueError, KeyError, FileNotFoundError) as exc:
+        raise _error("INVALID_VALUE", str(exc)) from exc
+    series = pd.DataFrame(daily)
+    volatility = series["total"].std()
+    ratio = float(series["specific"].std() / volatility) if volatility > 0 else None
+    return {
+        "version": version,
+        "day": day,
+        "end": end,
+        "source": "signal_close_to_close",
+        "regression": "equal_weight",
+        "degraded": model.degraded,
+        "contributions": cumulative,
+        "daily": daily,
+        "specific_volatility_ratio": ratio,
+    }
+
+
+@router.get("/campaigns/{campaign_id}/position-runs")
+def position_runs(
+    campaign_id: int, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict:
+    _load_campaign(conn, campaign_id, _user(request))
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """SELECT run_id,algo,env_version,state_dim,action_dim,seed,n_episode,n_step,
+                      eff_trials::float8,bc_r2::float8,status,finished_at,checkpoint_hash,
+                      reward_spec->>'notice' AS notice,reward_spec->'test_reward' AS test_reward,
+                      false AS publishable
+               FROM rl_training_run WHERE campaign_id=%s ORDER BY run_id DESC LIMIT 100""",
+            (campaign_id,),
+        )
+        return {"runs": cur.fetchall(), "mode": "shadow"}
+
+
+@router.get("/shadow")
+def shadow_report(
+    baseline: int, candidate: int, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict:
+    return _exec(compare_paper, conn, baseline, candidate, _owner(_user(request)))
+
+
+class RolloutPreview(BaseModel):
+    factor: str = Field(min_length=1, max_length=64)
+    source: int = Field(gt=0)
+    target: int = Field(gt=0)
+    mode: Literal["partial", "all_or_nothing"] = "partial"
+    cross_owner: bool = False
+
+
+class RolloutAction(BaseModel):
+    note: str = Field(default="", max_length=2000)
+    confirm: bool = False
+
+
+@router.post("/rollouts/preview")
+def preview_rollout(
+    body: RolloutPreview, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict:
+    user = _user(request)
+    return _exec(rollout.preview, conn, actor=_actor(user), owner=_owner(user), **body.model_dump())
+
+
+@router.get("/rollouts/{batch_id}")
+def rollout_detail(
+    batch_id: int, request: Request, conn: Annotated[Connection, Depends(lab_conn)]
+) -> dict:
+    user = _user(request)
+    return _exec(rollout.detail, conn, batch_id, _actor(user), _owner(user))
+
+
+@router.post("/rollouts/{batch_id}/{operation}")
+def rollout_action(
+    batch_id: int,
+    operation: Literal["approvals", "commit", "rollback"],
+    body: RolloutAction,
+    request: Request,
+    conn: Annotated[Connection, Depends(lab_conn)],
+) -> dict:
+    user = _user(request)
+    return _exec(
+        rollout.action, conn, batch_id, _actor(user), _owner(user), operation, **body.model_dump()
+    )
 
 
 __all__ = ["router", "lab_conn", "require_research_enabled"]

@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
 
 ROLE_USER = "user"
@@ -103,7 +104,7 @@ class PgAgentSessionStore:
                 """,
                 (session.session_id, session.title, session.model),
             )
-            row = cur.fetchone()
+            row = require_row(cur.fetchone())
         session.created_at = _iso(row[0])
         session.updated_at = _iso(row[1])
         return session
@@ -196,7 +197,7 @@ class PgAgentSessionStore:
                     turn.tokens,
                 ),
             )
-            row = cur.fetchone()
+            row = require_row(cur.fetchone())
             cur.execute(
                 "UPDATE agent_session SET updated_at = now() WHERE session_id = %s",
                 (session_id,),

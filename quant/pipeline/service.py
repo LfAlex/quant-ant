@@ -322,10 +322,10 @@ class PipelineRunService:
         on_alt_work_item: Callable[[str, str, int | None, str | None], None] | None = None
         if task_id is not None and tasks is not None:
 
-            def on_ingest_progress(message: str) -> None:
+            def report_ingest_progress(message: str) -> None:
                 tasks.progress(task_id, 0, total=12, message=message)
 
-            def on_alt_work_item(
+            def report_alt_work_item(
                 channel: str, status: str, row_count: int | None, error: str | None
             ) -> None:
                 tasks.record_work_item(
@@ -336,6 +336,9 @@ class PipelineRunService:
                     row_count=row_count,
                     error=error,
                 )
+
+            on_ingest_progress = report_ingest_progress
+            on_alt_work_item = report_alt_work_item
 
         try:
             from quant.notify import build_router

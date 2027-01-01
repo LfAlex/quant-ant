@@ -125,6 +125,32 @@ export default function WatchlistPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [groupOpen, setGroupOpen] = useState(false);
   const [importText, setImportText] = useState("");
+  const [previewing, setPreviewing] = useState(false);
+  const previewFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (file.size > 4000000) return message.error("文件不能超过 4 MB");
+    setPreviewing(true);
+    setImportText("");
+    setImportResult(null);
+    try {
+      const encoded = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(",")[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      const kind = file.name.toLowerCase().split(".").pop().replace(/^jpg$/, "jpeg");
+      const result = await api.post("/api/watchlist/import/preview", { kind, encoded });
+      setImportText(result.text);
+      message.info("请逐项核对候选，点击确认后才会导入。");
+    } catch (error) {
+      message.error(errorText(error));
+    } finally {
+      setPreviewing(false);
+    }
+  };
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState(null);
   const [newGroupName, setNewGroupName] = useState("");
@@ -354,7 +380,12 @@ export default function WatchlistPage() {
         open={importOpen}
         onCancel={() => setImportOpen(false)}
         onOk={submitImport}
-        okText="导入"
+        okText="确认导入"
+        okButtonProps={{ disabled: previewing || !importText.trim() }}
+        cancelButtonProps={{ disabled: previewing }}
+        closable={!previewing}
+        maskClosable={!previewing}
+        keyboard={!previewing}
         confirmLoading={importing}
         width={620}
       >
@@ -362,7 +393,11 @@ export default function WatchlistPage() {
           <Typography.Text type="secondary">
             支持代码、中文名或别名；重名需改用代码。导入目标为当前选中的分组。
           </Typography.Text>
+          <input type="file" aria-label="预览 Excel 或截图" accept=".xlsx,.png,.jpg,.jpeg"
+            disabled={previewing || importing} onChange={previewFile} />
+          {previewing && <Typography.Text>正在解析候选…</Typography.Text>}
           <Input.TextArea
+            disabled={previewing}
             rows={8}
             value={importText}
             onChange={(event) => setImportText(event.target.value)}

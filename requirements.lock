@@ -33,7 +33,10 @@ hdf5plugin==7.1.0
 highspy==1.15.1
 html5lib==1.1
 httpcore==1.0.9
+httpcore2==2.18.4
 httpx==0.28.1
+httpx2==2.18.4
+truststore==0.10.5
 identify==2.6.20
 idna==3.20
 iniconfig==2.3.1
@@ -51,7 +54,7 @@ matplotlib==3.11.2
 methodtools==0.4.7
 narwhals==2.27.1
 nodeenv==1.11.0
-numpy==2.5.4
+numpy==2.4.6
 openpyxl==3.1.5
 opentelemetry-api==1.45.1
 osqp==1.1.3

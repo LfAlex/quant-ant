@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from quant.core.logger import logger
+from quant.risk.model import RiskEstimate
 
 METHODS = ("ic_weight", "mean_variance", "risk_parity")
 Optimizer = Literal["ic_weight", "mean_variance", "risk_parity"]
@@ -37,7 +38,7 @@ class PortfolioConstraints:
     turnover_cap: float | None = None
     industry_max_weight: float | None = None
     industry_max_deviation: float | None = None
-    risk_aversion: float = 1.0
+    risk_aversion: float | None = None
     covariance_lookback_days: int = 60
 
     def validate(self, n_assets: int, *, require_full_investment: bool = False) -> None:
@@ -57,7 +58,9 @@ class PortfolioConstraints:
             raise OptimizerError(
                 f"行业偏离上限必须在 [0, 1] 内，当前 {self.industry_max_deviation}"
             )
-        if self.risk_aversion <= 0:
+        if self.risk_aversion is not None and (
+            self.risk_aversion <= 0 or not np.isfinite(self.risk_aversion)
+        ):
             raise OptimizerError("风险厌恶系数必须为正")
 
 
@@ -93,6 +96,9 @@ def solve_portfolio(
     benchmark_industry_weights: Mapping[str, float] | None = None,
     previous_weights: Mapping[str, float] | None = None,
     constraints: PortfolioConstraints | None = None,
+    risk_model: RiskEstimate | None = None,
+    sigma_target: float | None = None,
+    exposure_limits: Mapping[str, float] | None = None,
 ) -> PortfolioSolution:
     """按指定方法求解目标权重。
 
@@ -104,6 +110,20 @@ def solve_portfolio(
     if method not in METHODS:
         raise OptimizerError(f"未知优化器 {method!r}，可选：{list(METHODS)}")
     cons = constraints or PortfolioConstraints()
+    if sigma_target is not None and (sigma_target <= 0 or not np.isfinite(sigma_target)):
+        raise OptimizerError("sigma_target 必须为正")
+    if sigma_target is not None and cons.risk_aversion is not None:
+        raise OptimizerError("sigma_target 与显式 risk_aversion 不能同时使用")
+    if (sigma_target is not None or exposure_limits) and risk_model is None:
+        raise OptimizerError("风险约束需要指定模型版本")
+    if risk_model is not None:
+        if risk_model.degraded:
+            raise OptimizerError("RISK_MODEL_DEGRADED")
+        if method != "mean_variance" or not cvxpy_available():
+            raise OptimizerError("风险约束要求 mean_variance 和 cvxpy")
+        for style, limit in (exposure_limits or {}).items():
+            if style not in risk_model.design.columns or not np.isfinite(limit) or limit < 0:
+                raise OptimizerError("无效的风格暴露上限")
     cons.validate(len(names), require_full_investment=method != "ic_weight")
     if not names:
         return PortfolioSolution(method=method, weights={})
@@ -134,7 +154,11 @@ def solve_portfolio(
             cons,
         )
 
-    cov = _covariance(names, returns, cons.covariance_lookback_days)
+    cov = (
+        risk_model.asset_covariance(names)
+        if risk_model is not None
+        else _covariance(names, returns, cons.covariance_lookback_days)
+    )
     if not cvxpy_available():
         logger.warning("cvxpy 缺失：{} 回退等权", method)
         return PortfolioSolution(
@@ -159,6 +183,9 @@ def solve_portfolio(
             benchmark_industry_weights,
             previous,
             cons,
+            risk_model,
+            sigma_target,
+            exposure_limits,
         )
     return _solve_risk_parity(
         names,
@@ -325,17 +352,26 @@ def _solve_mean_variance(
     benchmark: Mapping[str, float] | None,
     previous: Mapping[str, float],
     cons: PortfolioConstraints,
+    risk_model: RiskEstimate | None,
+    sigma_target: float | None,
+    exposure_limits: Mapping[str, float] | None,
 ) -> PortfolioSolution:
     import cvxpy as cp
 
     mu = _standardized_scores(names, scores)
     w = cp.Variable(len(names), nonneg=True)
+    variance = cp.quad_form(w, cp.psd_wrap(covariance))
     objective = cp.Maximize(
-        mu @ w - cons.risk_aversion / 2 * cp.quad_form(w, cp.psd_wrap(covariance))
+        mu @ w if sigma_target is not None else mu @ w - (cons.risk_aversion or 1.0) / 2 * variance
     )
     constraints = _apply_common_constraints(
         cp, w, names, industries, benchmark or {}, previous, cons
     )
+    if sigma_target is not None:
+        constraints.append(252 * variance <= sigma_target**2)
+    if risk_model is not None:
+        for style, limit in (exposure_limits or {}).items():
+            constraints.append(cp.abs(risk_model.design.loc[names, style].to_numpy() @ w) <= limit)
     problem = cp.Problem(objective, constraints)
     _solve(cp, problem)
     weights = _finalize(names, w.value)
@@ -347,7 +383,10 @@ def _solve_mean_variance(
     return PortfolioSolution(
         method="mean_variance",
         weights=weights,
-        diagnostics={"risk_aversion": cons.risk_aversion, "portfolio_risk": risk},
+        diagnostics={
+            "risk_aversion": None if sigma_target is not None else cons.risk_aversion or 1.0,
+            "portfolio_risk": risk,
+        },
     )
 
 

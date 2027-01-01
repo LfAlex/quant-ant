@@ -15,13 +15,15 @@ import time
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
+from quant.core.numeric import numeric_series
 from quant.data.etf_share import CORE_ETFS, load_etf_shares
 from quant.data.fund_flow import load_fund_flow
 from quant.data.lhb_scope import reason_scope
@@ -81,7 +83,7 @@ def limit_up_review(conn: Connection, trade_date: date, *, window: int = 20) -> 
     collected: set[date] = set()
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('task_work_item')")
-        has_work_items = cur.fetchone()[0] is not None
+        has_work_items = require_row(cur.fetchone())[0] is not None
         if has_work_items:
             cur.execute(
                 """
@@ -634,7 +636,7 @@ def _slice_frame(frame: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
     if frame.empty:
         return frame.copy()
     dates = pd.to_datetime(frame["date"]).dt.date
-    return frame[(dates >= start) & (dates <= end)].copy()
+    return cast(pd.DataFrame, frame[(dates >= start) & (dates <= end)]).copy()
 
 
 def load_recent_daily(data_dir: Path | str, start: date, end: date) -> pd.DataFrame:
@@ -700,7 +702,7 @@ def _scan_daily(root: Path, start: date, end: date) -> pd.DataFrame:
             if frame.empty:
                 continue
             dates = pd.to_datetime(frame["date"]).dt.date
-            window = frame[(dates >= start) & (dates <= end)].copy()
+            window = cast(pd.DataFrame, frame[(dates >= start) & (dates <= end)]).copy()
             if window.empty:
                 continue
             window["symbol"] = path.stem.replace("symbol=", "")
@@ -752,25 +754,28 @@ def volume_review(
     latest["amount_ratio_5"] = latest["amount"] / amount_mean.reindex(latest.index)
     latest["turnover_ratio_5"] = latest["turnover_rate"] / turnover_mean.reindex(latest.index)
     latest["turnover_valid_days"] = turnover_days.reindex(latest.index).fillna(0)
-    pct = pd.to_numeric(latest["pct_change"], errors="coerce")
+    pct = numeric_series(latest["pct_change"])
     latest["score"] = (latest["vol_ratio_5"] * pct).where(pct.notna())
 
-    valid = latest[np.isfinite(latest["vol_ratio_5"])].copy()
+    valid = cast(pd.DataFrame, latest[np.isfinite(latest["vol_ratio_5"])]).copy()
     # 入榜名单仍按各自规则的主指标取前 N，只在名单内按「入榜规则优先级」重排展示，
     # 不改变哪些股票入榜。优先级从高到低：核心门槛达标 → 价格方向配合 → 主指标强度。
     burst = (
-        valid[valid["score"].notna()]
+        cast(pd.DataFrame, valid[valid["score"].notna()])
         .sort_values("score", ascending=False)
         .head(top)
         .reset_index()
         .rename(columns={"index": "symbol"})
     )
     # 换手榜要求绝对换手率不过低，且近 5 日有足够有效样本，避免停牌/空数据放大倍数虚高
-    turnover_valid = valid[
-        np.isfinite(valid["turnover_ratio_5"])
-        & (valid["turnover_rate"] >= min_turnover_rate)
-        & (valid["turnover_valid_days"] >= min_history_days)
-    ]
+    turnover_valid = cast(
+        pd.DataFrame,
+        valid[
+            np.isfinite(valid["turnover_ratio_5"])
+            & (valid["turnover_rate"] >= min_turnover_rate)
+            & (valid["turnover_valid_days"] >= min_history_days)
+        ],
+    )
     turnover = (
         turnover_valid.sort_values("turnover_ratio_5", ascending=False)
         .head(top)
@@ -779,7 +784,7 @@ def volume_review(
     )
 
     # 爆量榜优先级：量比达标(≥阈值)且放量上涨 > 量比达标 > 温和放量(量比未达标) > 其他
-    burst["_pct"] = pd.to_numeric(burst["pct_change"], errors="coerce")
+    burst["_pct"] = numeric_series(burst["pct_change"])
     burst_vol_ok = burst["vol_ratio_5"] >= ratio_threshold
     burst_up = burst["_pct"] > 0
     burst["priority"] = np.select(
@@ -794,7 +799,7 @@ def volume_review(
     ).reset_index(drop=True)
 
     # 换手异常榜优先级：换手比达标(≥阈值)且上涨 > 换手比达标 > 换手偏高(未达放大倍数)
-    turnover["_pct"] = pd.to_numeric(turnover["pct_change"], errors="coerce")
+    turnover["_pct"] = numeric_series(turnover["pct_change"])
     turnover_ratio_ok = turnover["turnover_ratio_5"] >= ratio_threshold
     turnover_up = turnover["_pct"] > 0
     turnover["priority"] = np.select(
@@ -888,7 +893,7 @@ def market_volume(
 
     frame = frame.copy()
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.date
-    frame["amount"] = pd.to_numeric(frame["amount"], errors="coerce").fillna(0.0)
+    frame["amount"] = numeric_series(frame["amount"]).fillna(0.0)
     frame = frame.dropna(subset=["date"])
 
     pieces: list[pd.DataFrame] = []
@@ -907,7 +912,7 @@ def market_volume(
             groups.append("创业板")
         if board == "科创板":
             groups.append("科创板")
-        daily = part.groupby("date")["amount"].sum() / 1e8
+        daily = cast(pd.Series, part.groupby("date")["amount"].sum()) / 1e8
         pieces.append(pd.DataFrame({group: daily for group in groups}))
 
     if not pieces:
@@ -921,7 +926,7 @@ def market_volume(
             }
         )
     totals = pd.concat(pieces).groupby(level=0).sum().fillna(0).round(2).sort_index()
-    dates = [day.isoformat() for day in totals.index]
+    dates = [cast(date, day).isoformat() for day in totals.index]
     series = {
         group: [float(value) for value in totals[group].tolist()] for group in MARKET_VOLUME_GROUPS
     }
@@ -1042,7 +1047,7 @@ def _breadth_from_frame(frame: pd.DataFrame) -> dict[str, Any]:
             "avg_pct": None,
             "total_amount": None,
         }
-    pct = pd.to_numeric(frame["pct_change"], errors="coerce").dropna()
+    pct = numeric_series(frame["pct_change"]).dropna()
     up = int((pct > 0).sum())
     down = int((pct < 0).sum())
     flat = int((pct == 0).sum())
@@ -1054,7 +1059,7 @@ def _breadth_from_frame(frame: pd.DataFrame) -> dict[str, Any]:
         "limit_down": int((pct <= -9.5).sum()),
         "up_ratio": _round(up / (up + down)) if up + down else None,
         "avg_pct": _round(pct.mean()) if len(pct) else None,
-        "total_amount": _float(pd.to_numeric(frame["amount"], errors="coerce").sum()),
+        "total_amount": _float(numeric_series(frame["amount"]).sum()),
     }
 
 
@@ -1133,10 +1138,10 @@ def _industry_heat(conn: Connection, frame: pd.DataFrame) -> list[dict[str, Any]
     if not mapping or frame.empty:
         return []
     frame["symbol"] = frame["symbol"].astype(str)
-    frame = frame[frame["symbol"].isin(mapping)]
-    frame["industry"] = frame["symbol"].map(mapping)
-    frame["pct_change"] = pd.to_numeric(frame["pct_change"], errors="coerce")
-    frame["amount"] = pd.to_numeric(frame["amount"], errors="coerce")
+    frame = cast(pd.DataFrame, frame[frame["symbol"].isin(mapping)])
+    frame["industry"] = cast(pd.Series, frame["symbol"]).map(mapping)
+    frame["pct_change"] = numeric_series(frame["pct_change"])
+    frame["amount"] = numeric_series(frame["amount"])
     grouped = frame.groupby("industry")
     rows = []
     for industry, group in grouped:
@@ -1199,24 +1204,29 @@ def _aggregate_industry_fund_flow(
 
     expected_total = len(mapping)
     if frame is None or frame.empty:
-        frame = pd.DataFrame(columns=["trade_date", "symbol", "main_net_amount", "source"])
+        frame = pd.DataFrame(
+            columns=pd.Index(["trade_date", "symbol", "main_net_amount", "source"])
+        )
     else:
         frame = frame.copy()
         frame["trade_date"] = pd.to_datetime(frame["trade_date"]).dt.date
         frame["symbol"] = frame["symbol"].astype(str)
-        frame["main_net_amount"] = pd.to_numeric(frame["main_net_amount"], errors="coerce")
-        frame = frame[
-            frame["trade_date"].isin(days)
-            & frame["symbol"].isin(mapping)
-            & frame["main_net_amount"].notna()
-        ]
+        frame["main_net_amount"] = numeric_series(frame["main_net_amount"])
+        frame = cast(
+            pd.DataFrame,
+            frame[
+                frame["trade_date"].isin(days)
+                & frame["symbol"].isin(mapping)
+                & frame["main_net_amount"].notna()
+            ],
+        )
 
     sources = sorted(str(value) for value in frame["source"].dropna().unique())
     result["source"] = sources[0] if len(sources) == 1 else None
     day_ready: dict[date, bool] = {}
     day_frames: dict[date, pd.DataFrame] = {}
     for day in days:
-        day_frame = frame[frame["trade_date"] == day]
+        day_frame = cast(pd.DataFrame, frame[frame["trade_date"] == day])
         day_frames[day] = day_frame
         day_sources = sorted(str(value) for value in day_frame["source"].dropna().unique())
         covered = int(day_frame["symbol"].nunique())
@@ -1254,7 +1264,9 @@ def _aggregate_industry_fund_flow(
         amounts = []
         item_ready = result["status"] == "ready"
         for day in days:
-            industry_frame = day_frames[day][day_frames[day]["symbol"].isin(symbols)]
+            industry_frame = cast(
+                pd.DataFrame, day_frames[day][day_frames[day]["symbol"].isin(list(symbols))]
+            )
             covered = int(industry_frame["symbol"].nunique())
             coverage = covered / expected if expected else 0.0
             amount = _float(industry_frame["main_net_amount"].sum()) if covered else None
@@ -1332,18 +1344,20 @@ def _aggregate_etf_subscription_proxy(
         return result
     if frame is None or frame.empty:
         frame = pd.DataFrame(
-            columns=["trade_date", "symbol", "name", "shares", "reference_price", "source"]
+            columns=pd.Index(
+                ["trade_date", "symbol", "name", "shares", "reference_price", "source"]
+            )
         )
     else:
         frame = frame.copy()
         frame["trade_date"] = pd.to_datetime(frame["trade_date"]).dt.date
         frame["symbol"] = frame["symbol"].astype(str)
-        frame["shares"] = pd.to_numeric(frame["shares"], errors="coerce")
-        frame["reference_price"] = pd.to_numeric(frame["reference_price"], errors="coerce")
-        frame = frame[frame["symbol"].isin(etfs)]
+        frame["shares"] = numeric_series(frame["shares"])
+        frame["reference_price"] = numeric_series(frame["reference_price"])
+        frame = cast(pd.DataFrame, frame[frame["symbol"].isin(etfs)])
 
     def row_at(symbol: str, day: date) -> pd.DataFrame:
-        return frame[(frame["symbol"] == symbol) & (frame["trade_date"] == day)]
+        return cast(pd.DataFrame, frame[(frame["symbol"] == symbol) & (frame["trade_date"] == day)])
 
     items = []
     for symbol, name in etfs.items():
@@ -1420,15 +1434,19 @@ def _index_snapshot(data_dir: Path | str, trade_date: date) -> list[dict[str, An
         return []
     frame = pd.read_parquet(path)
     frame["trade_date"] = pd.to_datetime(frame["trade_date"]).dt.date
-    frame = frame[frame["trade_date"] <= trade_date].sort_values("trade_date").tail(20)
+    frame = (
+        cast(pd.DataFrame, frame[frame["trade_date"] <= trade_date])
+        .sort_values("trade_date")
+        .tail(20)
+    )
     if frame.empty:
         return []
-    close = pd.to_numeric(frame["close"], errors="coerce")
+    close = numeric_series(frame["close"])
     last = frame.iloc[-1]
     prev = frame.iloc[-2] if len(frame) > 1 else last
     pct = (float(last["close"]) / float(prev["close"]) - 1) if float(prev["close"]) else None
     history = [
-        {"trade_date": row["trade_date"].isoformat(), "close": _float(row["close"])}
+        {"trade_date": cast(date, row["trade_date"]).isoformat(), "close": _float(row["close"])}
         for _, row in frame.iterrows()
     ]
     return [

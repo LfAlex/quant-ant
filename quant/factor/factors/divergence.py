@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -160,10 +160,10 @@ def price_low_volume_shrink(data: FactorData, params: dict[str, Any]) -> pd.Data
     close, volume = data.hfq_close, data.volume
     if close.empty or volume.empty:
         return pd.DataFrame()
-    low_floor = close.rolling(window, min_periods=window).min()
+    low_floor = cast(pd.DataFrame, close.rolling(window, min_periods=window).min())
     new_low = close <= low_floor
-    recent = volume.rolling(volume_window, min_periods=volume_window).mean()
-    prior_peak = recent.shift(1).rolling(window, min_periods=min_history).max()
+    recent = cast(pd.DataFrame, volume.rolling(volume_window, min_periods=volume_window).mean())
+    prior_peak = cast(pd.DataFrame, recent.shift(1).rolling(window, min_periods=min_history).max())
     shrunk = recent < (1 - shrink) * prior_peak
     valid = low_floor.notna() & recent.notna() & prior_peak.notna()
     return (new_low & shrunk).astype(float).where(valid)  # type: ignore[return-value]

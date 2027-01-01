@@ -28,6 +28,7 @@ from quant.backtest.validation import (
 )
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.core.version import code_version
 from quant.data.index_members import (
     CSI300,
@@ -265,7 +266,7 @@ def run_m2_cli(
         (benchmark_frame["trade_date"] >= start) & (benchmark_frame["trade_date"] <= end)
     ]
     benchmark = pd.Series(
-        pd.to_numeric(benchmark_window["close"], errors="coerce").to_numpy(),
+        numeric_series(benchmark_window["close"]).to_numpy(),
         index=pd.to_datetime(benchmark_window["trade_date"]),
         name="benchmark",
         dtype=float,

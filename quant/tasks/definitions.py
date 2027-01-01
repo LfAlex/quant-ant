@@ -14,7 +14,7 @@ from psycopg.connection import Connection
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from quant.core.db import connect
+from quant.core.db import connect, require_row
 from quant.core.jsonutil import jsonable
 from quant.data.calendar import resolve_trade_date
 from quant.pipeline.daily import normalize_fund_flow_backfill_days
@@ -136,7 +136,7 @@ class TaskDefinitionService:
                     next_run_at,
                 ),
             )
-            definition = dict(cur.fetchone())
+            definition = dict(require_row(cur.fetchone()))
             definition_id = int(definition["definition_id"])
             _replace_dependencies(conn, definition_id, dependency_ids)
             tasks: list[dict[str, Any]] = []

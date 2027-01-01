@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
@@ -68,7 +68,7 @@ def load_news(
 
     给 `symbol` 时同时带上市场级新闻（`symbol IS NULL`），因为个股卡也需要大盘消息。
     """
-    clauses: list[str] = ["1=1"]
+    clauses: list[LiteralString] = ["1=1"]
     params: list[Any] = []
     if symbol:
         clauses.append("(symbol = %s OR symbol IS NULL)")
@@ -128,7 +128,7 @@ def load_news_by_symbols(
     """
     if not symbols:
         return {}
-    clauses = ["(symbol = ANY(%s) OR symbol IS NULL)"]
+    clauses: list[LiteralString] = ["(symbol = ANY(%s) OR symbol IS NULL)"]
     params: list[Any] = [list(dict.fromkeys(symbols))]
     if since is not None:
         clauses.append("published_at >= %s")
@@ -232,7 +232,7 @@ def load_attempts(
     `until_ts` 是窗口右开边界（次日 00:00），所以用 `(start, end]` 而不是 `[start, end)`；
     用后者的直接后果是当日所有尝试都查不到，`--resume` 与门禁会天天报「没抓过」。
     """
-    clauses: list[str] = ["1=1"]
+    clauses: list[LiteralString] = ["1=1"]
     params: list[Any] = []
     if trade_date is not None:
         start, end = day_window(trade_date)

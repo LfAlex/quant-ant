@@ -426,7 +426,7 @@ def append_index_daily(
         fresh_idx = fresh.set_index("trade_date")
         old_idx = existing.set_index("trade_date")
         patched = fresh_idx.combine_first(old_idx.reindex(fresh_idx.index))
-        merged = pd.concat([old_idx.drop(index=fresh_idx.index, errors="ignore"), patched])
+        merged = pd.concat([old_idx.loc[~old_idx.index.isin(fresh_idx.index), :], patched])
         merged = merged.sort_index().reset_index()
         sources = {str(item) for item in merged["source"].dropna().unique()}
         meta_source = source if sources == {source} else "mixed"

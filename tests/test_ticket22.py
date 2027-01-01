@@ -377,8 +377,8 @@ def test_hit_rate_ignores_pending(tmp_path: Path):
     pending = rows.iloc[[0]].copy()
     pending["horizon"] = 10
     pending["status"] = "pending"
-    pending["hit"] = None
-    pending["excess"] = None
+    pending["hit"] = pd.Series(pd.NA, index=pending.index, dtype="boolean")
+    pending["excess"] = float("nan")
     store_hit_tracking(tmp_path, pd.concat([rows, pending], ignore_index=True))
 
     series = hit_rate_timeseries(tmp_path, 1)

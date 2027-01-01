@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, Response, WebS
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.websockets import WebSocketDisconnect
+from psycopg import Connection
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -134,6 +136,7 @@ from quant.api.schemas import (
     WatchlistGroupRequest,
     WatchlistImportRequest,
     WatchlistImportResponse,
+    WatchlistPreviewRequest,
     WatchlistResponse,
 )
 from quant.data.boards import STEPS as BOARD_STEPS
@@ -158,6 +161,7 @@ from quant.stock_detail import StockNotFoundError
 from quant.strategy.config import StrategyConfigError, validate_strategy_config
 from quant.strategy.feasibility import ThresholdInfeasible
 from quant.strategy.store import VALID_STATUSES
+from quant.tasks.anchor import execute_anchor, normalize_anchor_params
 from quant.tasks.boards import execute_board_refresh, normalize_board_params
 from quant.tasks.definitions import PERIODIC_SCHEDULES, TaskDefinitionService
 from quant.tasks.dispatcher import TaskDispatcher
@@ -246,8 +250,9 @@ def create_app(
     dispatcher: TaskDispatcher | None = None
     definition_service: TaskDefinitionService | None = None
     repository_vars = getattr(repository, "__dict__", {})
-    connect_fn = repository_vars.get("_connect") if isinstance(repository_vars, dict) else None
-    if task_service is not None and callable(connect_fn):
+    connector = repository_vars.get("_connect") if isinstance(repository_vars, dict) else None
+    if task_service is not None and callable(connector):
+        connect_fn = cast(Callable[[], Connection], connector)
         definition_service = TaskDefinitionService(task_service, connect_fn=connect_fn)
 
         def run_backtest_task(task: dict[str, Any]) -> None:
@@ -258,10 +263,9 @@ def create_app(
             overrides.pop("confirm", None)
             # 定义里存的是创建时的版本 id；执行时解析到当前 active 版本，
             # 避免策略更新后定时回测一直跑旧版本。
-            strategy_id = cast(Any, repository).resolve_strategy_version(
-                request.strategy_id,
-                owner,
-            )
+            strategy_id = request.strategy_id
+            if request.cost_source_run_id is None:
+                strategy_id = cast(Any, repository).resolve_strategy_version(strategy_id, owner)
             cast(Any, repository).submit_backtest(
                 strategy_id,
                 overrides,
@@ -275,6 +279,9 @@ def create_app(
         research_trial_timeout = get_settings().research_trial_timeout_seconds
 
         def run_research_trial_task(task: dict[str, Any]) -> None:
+            if not get_settings().research_ai_enabled:
+                task_service.fail(int(task["task_id"]), "RESEARCH_DISABLED", {})
+                return
             execute_research_trial(
                 task_service=task_service,
                 task_id=int(task["task_id"]),
@@ -325,6 +332,13 @@ def create_app(
                     task_service=task_service,
                     task_id=int(task["task_id"]),
                     connect_fn=connect_fn,
+                    params=task["params"],
+                ),
+                "anchor_check": lambda task: execute_anchor(
+                    task_service=task_service,
+                    task_id=int(task["task_id"]),
+                    connect_fn=connect_fn,
+                    data_dir=Path(_repository_data_dir(repository) or data_dir or "data"),
                     params=task["params"],
                 ),
                 "index_refresh": lambda task: execute_index_refresh(
@@ -747,11 +761,8 @@ def _register_routes(
     )
     def submit_backtest(request: Request, payload: BacktestRunRequest) -> BacktestSubmitResponse:
         if task_service is not None:
-            task_owner = getattr(request.state, "user", None) or {}
             task_params = payload.model_dump(exclude_none=True)
-            if task_owner and not task_owner.get("is_super"):
-                task_params["owner"] = int(task_owner["user_id"])
-            task, _ = _create_task("strategy_backtest", task_params)
+            task, _ = _create_task("strategy_backtest", task_params, task_owner_id=_owner(request))
             return BacktestSubmitResponse(status=task["status"], task_id=task["task_id"])
         # 无任务表的测试/兼容仓储保留原直接提交行为；生产环境统一走队列。
         overrides = payload.model_dump(exclude={"strategy_id"}, exclude_none=True)
@@ -800,6 +811,12 @@ def _register_routes(
                 **filters,
             )
         ]
+
+    @app.get("/api/strategy-templates")
+    def strategy_templates() -> list[dict]:
+        from quant.strategy.templates import templates
+
+        return templates(_known_factor_names(repo))
 
     @app.get("/api/strategy-library", response_model=StrategyLibraryResponse)
     def get_strategy_library() -> StrategyLibraryResponse:
@@ -889,7 +906,7 @@ def _register_routes(
     def get_calendar_latest_trade_date(
         on_or_before: Annotated[date | None, Query()] = None,
     ) -> dict[str, str]:
-        connect_fn = getattr(repo, "_connect", None)
+        connect_fn: Callable[[], Connection] | None = getattr(repo, "_connect", None)
         if not callable(connect_fn):
             raise HTTPException(status_code=503, detail="交易日历服务未初始化")
         conn = connect_fn()
@@ -1094,6 +1111,9 @@ def _register_routes(
             normalized = normalize_board_params(params)
             name = f"板块归属刷新（{normalized['snap_date']}）"
             progress_total = len(BOARD_STEPS)
+        elif template == "anchor_check":
+            normalized = normalize_anchor_params(params)
+            name = f"沪深300等权锚点（{normalized['trade_date']}）"
         elif template == "index_refresh":
             normalized = normalize_index_params(params)
             name = f"大盘指数刷新（{normalized['trade_date']}）"
@@ -1125,13 +1145,19 @@ def _register_routes(
         run_at: datetime | None = None,
         idempotency_key: str | None = None,
         parent_task_id: int | None = None,
+        task_owner_id: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         tasks = _tasks()
+        if task_owner_id is not None and idempotency_key:
+            digest = hashlib.sha256(idempotency_key.encode()).hexdigest()
+            idempotency_key = f"backtest:{task_owner_id}:{digest}"
         existing = tasks.find_idempotent(idempotency_key)
         if existing is not None:
             return existing, False
         scheduled_at = _run_at(run_at)
         normalized, name, progress_total = _normalize_task(template, params)
+        if task_owner_id is not None:
+            normalized["owner"] = task_owner_id
         task = tasks.create(
             name=name,
             kind=template,
@@ -1320,22 +1346,31 @@ def _register_routes(
         ]
 
     @app.post("/api/tasks", response_model=TaskRunResponse, status_code=202)
-    def create_task(request: TaskCreateRequest) -> TaskRunResponse:
+    def create_task(request: TaskCreateRequest, http_request: Request) -> TaskRunResponse:
         return _task_http(
             request.template,
             request.params,
             run_at=request.run_at,
             idempotency_key=request.idempotency_key,
+            task_owner_id=_owner(http_request) if request.template == "strategy_backtest" else None,
         )
 
     @app.post("/api/tasks/backtest", response_model=TaskBatchResponse, status_code=202)
-    def create_backtest_tasks(request: BacktestBatchCreateRequest) -> TaskBatchResponse:
+    def create_backtest_tasks(
+        request: BacktestBatchCreateRequest, http_request: Request
+    ) -> TaskBatchResponse:
         try:
-            strategies = (
-                repo.list_strategies("active")
-                if request.all_strategies
-                else [{"strategy_id": request.strategy_id}]
-            )
+            owner = _owner(http_request)
+            if request.all_strategies:
+                strategies = (
+                    repo.list_strategies("active", owner_id=owner)
+                    if owner is not None
+                    else repo.list_strategies("active")
+                )
+            elif request.strategy_id is not None:
+                strategies = [{"strategy_id": request.strategy_id}]
+            else:
+                raise ValueError("缺少策略 ID")
             if not strategies:
                 raise ValueError("没有可回测的策略")
             common = request.model_dump(
@@ -1354,6 +1389,7 @@ def _register_routes(
                     {"strategy_id": strategy_id, **common},
                     run_at=request.run_at,
                     idempotency_key=key,
+                    task_owner_id=owner,
                 )
                 created += int(was_created)
                 tasks.append(TaskRunResponse(**task))
@@ -1563,12 +1599,14 @@ def _register_routes(
         session_id: UUID,
         period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
     ) -> KlineDrawingsResponse:
-        return KlineDrawingsResponse(
-            drawings=repo.get_kline_training_drawings(
-                str(session_id),
-                period,
-                owner_key=_personal_key(http_request),
-            )
+        return KlineDrawingsResponse.model_validate(
+            {
+                "drawings": repo.get_kline_training_drawings(
+                    str(session_id),
+                    period,
+                    owner_key=_personal_key(http_request),
+                )
+            }
         )
 
     @app.put(
@@ -1581,13 +1619,15 @@ def _register_routes(
         request: KlineDrawingsRequest,
         period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
     ) -> KlineDrawingsResponse:
-        return KlineDrawingsResponse(
-            drawings=repo.save_kline_training_drawings(
-                str(session_id),
-                period,
-                [item.model_dump() for item in request.drawings],
-                owner_key=_personal_key(http_request),
-            )
+        return KlineDrawingsResponse.model_validate(
+            {
+                "drawings": repo.save_kline_training_drawings(
+                    str(session_id),
+                    period,
+                    [item.model_dump() for item in request.drawings],
+                    owner_key=_personal_key(http_request),
+                )
+            }
         )
 
     @app.post(
@@ -1780,13 +1820,15 @@ def _register_routes(
         period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
         adjust: Annotated[Literal["qfq", "hfq", "raw"], Query()] = "qfq",
     ) -> KlineDrawingsResponse:
-        return KlineDrawingsResponse(
-            drawings=repo.get_stock_drawings(
-                symbol,
-                period,
-                adjust,
-                owner_key=_personal_key(http_request),
-            )
+        return KlineDrawingsResponse.model_validate(
+            {
+                "drawings": repo.get_stock_drawings(
+                    symbol,
+                    period,
+                    adjust,
+                    owner_key=_personal_key(http_request),
+                )
+            }
         )
 
     @app.put("/api/stocks/{symbol}/drawings", response_model=KlineDrawingsResponse)
@@ -1797,14 +1839,16 @@ def _register_routes(
         period: Annotated[str, Query(min_length=1, max_length=8)] = "day",
         adjust: Annotated[Literal["qfq", "hfq", "raw"], Query()] = "qfq",
     ) -> KlineDrawingsResponse:
-        return KlineDrawingsResponse(
-            drawings=repo.save_stock_drawings(
-                symbol,
-                period,
-                adjust,
-                [item.model_dump() for item in request.drawings],
-                owner_key=_personal_key(http_request),
-            )
+        return KlineDrawingsResponse.model_validate(
+            {
+                "drawings": repo.save_stock_drawings(
+                    symbol,
+                    period,
+                    adjust,
+                    [item.model_dump() for item in request.drawings],
+                    owner_key=_personal_key(http_request),
+                )
+            }
         )
 
     @app.get("/api/stocks/{symbol}/intraday")
@@ -1901,6 +1945,17 @@ def _register_routes(
             )
         except NotFound as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/watchlist/import/preview")
+    def preview_watchlist(request: WatchlistPreviewRequest) -> dict[str, str]:
+        from quant.watchlist.preview import preview
+
+        try:
+            return {"text": preview(request.kind, request.encoded)}
+        except ImportError as exc:
+            raise HTTPException(503, "缺少可选导入依赖") from exc
+        except Exception as exc:
+            raise HTTPException(422, "文件解析失败，请检查文件内容及本地识别配置") from exc
 
     @app.post("/api/watchlist/import", response_model=WatchlistImportResponse)
     def import_watchlist(
@@ -2200,6 +2255,25 @@ def _register_routes(
         except AgentNotFound as exc:
             raise HTTPException(status_code=404, detail=f"会话不存在：{exc}") from exc
 
+    @app.post("/api/agent/sessions/{session_id}/push")
+    def push_agent_session(session_id: str, confirm: bool = False) -> dict:
+        if not confirm:
+            raise HTTPException(422, "请确认推送会话")
+        text = session_markdown(agent_session(session_id))
+        return _router().send(NotifyMessage(kind="report", title="问股会话", text=text)).to_dict()
+
+    def session_markdown(session: dict) -> str:
+        parts = ["# " + (session.get("title") or "问股会话")]
+        for turn in session.get("turns", []):
+            if turn["role"] in ("user", "assistant") and turn.get("content"):
+                role = "提问" if turn["role"] == "user" else "回答"
+                parts.append(f"## {role}\n{turn['content']}")
+        return "\n\n".join(parts)
+
+    @app.get("/api/agent/sessions/{session_id}/markdown")
+    def export_agent_session(session_id: str) -> dict[str, str]:
+        return {"markdown": session_markdown(agent_session(session_id))}
+
     @app.delete("/api/agent/sessions/{session_id}")
     def close_agent_session(session_id: str) -> dict[str, Any]:
         try:
@@ -2302,7 +2376,7 @@ def _exit_rule_value_errors(payload: Mapping[str, Any]) -> list[str]:
 def _known_factor_names(repository: Any) -> set[str] | None:
     """策略保存校验的因子清单：优先数据库 active 注册表，测试替身则退回代码包扫描。"""
     getter = getattr(repository, "active_factor_names", None)
-    return getter() if callable(getter) else None
+    return cast(Callable[[], set[str] | None], getter)() if callable(getter) else None
 
 
 def _check_status(status: str | None) -> None:

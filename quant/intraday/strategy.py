@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from enum import StrEnum
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -101,19 +101,23 @@ def frame_to_snapshots(frame: pd.DataFrame) -> list[IntradaySnapshot]:
         return []
     ordered = frame.sort_values(["symbol", "datetime"])
     snapshots: list[IntradaySnapshot] = []
-    for row in ordered.itertuples(index=False):
-        moment = pd.Timestamp(row.datetime)
+    for stamp, symbol, opening, high, low, close, volume, amount in ordered[
+        MINUTE_COLUMNS
+    ].itertuples(index=False, name=None):
+        if pd.isna(stamp):
+            raise ValueError("分钟线时间缺失")
+        moment = cast(pd.Timestamp, pd.Timestamp(stamp))
         naive = moment.tz_localize(None) if moment.tzinfo is not None else moment
         snapshots.append(
             IntradaySnapshot(
-                symbol=str(row.symbol).upper(),
+                symbol=str(symbol).upper(),
                 datetime=naive.to_pydatetime(),
-                open=float(row.open),
-                high=float(row.high),
-                low=float(row.low),
-                close=float(row.close),
-                volume=float(row.volume),
-                amount=float(row.amount),
+                open=float(opening),
+                high=float(high),
+                low=float(low),
+                close=float(close),
+                volume=float(volume),
+                amount=float(amount),
             )
         )
     return snapshots
@@ -136,7 +140,7 @@ def resample_bars(frame: pd.DataFrame, frequency: IntradayFrequency) -> pd.DataF
                 "amount": "sum",
             }
         )
-        bars = bars.dropna(subset=["close"]).reset_index()
+        bars = cast(pd.DataFrame, bars).dropna(subset=["close"]).reset_index()
         bars["symbol"] = str(symbol)
         aggregated.append(bars.loc[:, MINUTE_COLUMNS])
     if not aggregated:

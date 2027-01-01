@@ -11,6 +11,7 @@ from datetime import date
 import pandas as pd
 import requests
 
+from quant.core.numeric import numeric_series
 from quant.data.ingestion.base import RateLimiter, call_with_backoff, check_turnover_fraction
 
 _KLINE_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
@@ -71,14 +72,14 @@ def normalize_tencent_daily(
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame["volume"] = (frame["volume_shares"] / 100).round(0).astype("Int64")
     if "turnover_pct" in frame:
-        turnover_pct = pd.to_numeric(frame["turnover_pct"], errors="coerce")
+        turnover_pct = numeric_series(frame["turnover_pct"])
     else:
         turnover_pct = pd.Series(pd.NA, index=frame.index, dtype="Float64")
     frame["turnover_rate"] = check_turnover_fraction(
         turnover_pct / 100, source="tencent", symbol=symbol
     )
     if "amount_wan" in frame:
-        frame["amount"] = pd.to_numeric(frame["amount_wan"], errors="coerce") * 10000
+        frame["amount"] = numeric_series(frame["amount_wan"]) * 10000
     else:
         frame["amount"] = pd.NA
 

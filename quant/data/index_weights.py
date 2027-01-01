@@ -15,9 +15,12 @@ akshare 口径是比率、baostock 入库口径曾被写成百分数）在快照
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import date
+from typing import Any, cast
 
 import pandas as pd
+
+from quant.core.numeric import numeric_series
 
 WEIGHT_LOOKBACK_DAYS = 20
 WEIGHT_COLUMNS = ["snap_date", "symbol", "weight"]
@@ -63,15 +66,13 @@ def _snapshot_audit(snap: pd.Timestamp, member_symbols: list[str], last: pd.Data
         buckets = pd.Series(dtype=object)
     else:
         indexed = last.set_index("symbol")
-        turnover = (
-            pd.to_numeric(indexed["turnover_rate"], errors="coerce").abs().reindex(member_symbols)
-        )
+        turnover = numeric_series(indexed["turnover_rate"]).abs().reindex(member_symbols)
         buckets = indexed["src"].reindex(member_symbols)
 
     medians: dict[str, float] = {}
     counts: dict[str, int] = {}
     for bucket in SOURCE_BUCKETS:
-        picked = turnover[(buckets == bucket) & turnover.notna()]
+        picked = cast(pd.Series, turnover[(buckets == bucket) & turnover.notna()])
         medians[bucket] = float(picked.median()) if len(picked) else float("nan")
         counts[bucket] = int(len(picked))
     ak, bs = medians["akshare"], medians["baostock"]
@@ -122,14 +123,14 @@ def derive_float_cap_weights(
     frame["date"] = pd.to_datetime(frame["date"])
     frame["symbol"] = frame["symbol"].astype(str)
     frame["src"] = frame["source"].map(_source_bucket) if "source" in frame.columns else "other"
-    frame["turnover_rate"] = pd.to_numeric(frame["turnover_rate"], errors="coerce")
-    frame["mv"] = pd.to_numeric(frame["amount"], errors="coerce") / frame["turnover_rate"]
+    frame["turnover_rate"] = numeric_series(frame["turnover_rate"])
+    frame["mv"] = numeric_series(frame["amount"]) / frame["turnover_rate"]
     frame = frame[frame["mv"].notna() & (frame["mv"] > 0)]
 
     weight_rows: list[dict[str, Any]] = []
     audit_rows: list[dict[str, Any]] = []
     for snap, group in members.groupby("snap_date", sort=True):
-        snap_ts = pd.Timestamp(snap)
+        snap_ts = cast(pd.Timestamp, pd.Timestamp(cast(date, snap)))
         cutoff = snap_ts.normalize() - pd.to_timedelta(lookback_days, unit="D")
         member_symbols = sorted(set(group["symbol"].astype(str)))
         window = frame[(frame["date"] <= snap_ts) & (frame["date"] >= cutoff)]

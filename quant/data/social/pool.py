@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 
@@ -37,7 +37,7 @@ def _table_exists(conn: Connection, table: str) -> bool:
     return bool(row and row[0] is not None)
 
 
-def _optional_symbols(conn: Connection, table: str, sql: str, params: tuple) -> list[str]:
+def _optional_symbols(conn: Connection, table: str, sql: LiteralString, params: tuple) -> list[str]:
     """可选表来源：表缺失（老库/测试 schema）时返回空，不让整个股票池失败。"""
     if not _table_exists(conn, table):
         return []

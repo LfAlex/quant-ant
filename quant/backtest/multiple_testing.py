@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -279,8 +279,8 @@ def legacy_deflated_sharpe(
 
 
 def _column_sharpes(returns: pd.DataFrame) -> np.ndarray:
-    mean = returns.mean(axis=0).to_numpy(dtype=float)
-    std = returns.std(axis=0, ddof=1).to_numpy(dtype=float)
+    mean = cast(pd.Series, returns.mean(axis=0)).to_numpy(dtype=float)
+    std = cast(pd.Series, returns.std(axis=0, ddof=1)).to_numpy(dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
         values = np.where(std > 0, mean / std * math.sqrt(252.0), 0.0)
     return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
@@ -596,7 +596,8 @@ def spa_test(
         benchmark = benchmark.fillna(0.0)
     excess = frame.sub(benchmark, axis=0)
     count = len(excess)
-    means = excess.mean(axis=0).to_numpy(dtype=float)
+    averages = cast(pd.Series, excess.mean(axis=0))
+    means = averages.to_numpy(dtype=float)
     statistic = float(np.max(math.sqrt(count) * means))
     bootstraps = int(n_bootstrap)
     if bootstraps <= 0:
@@ -614,7 +615,7 @@ def spa_test(
         centered = math.sqrt(count) * (sampled_means - means)
         values[index] = float(np.max(centered))
     p_value = (1.0 + float((values >= statistic).sum())) / (bootstraps + 1.0)
-    best = str(excess.mean(axis=0).idxmax())
+    best = str(averages.idxmax())
     return StatResult(
         p_value,
         "ok",

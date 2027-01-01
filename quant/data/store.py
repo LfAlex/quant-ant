@@ -14,6 +14,7 @@ import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.data.bazi import compute_bazi
 
 DAILY_COLUMNS = [
@@ -156,7 +157,7 @@ def last_close_before(
     earlier = bars[pd.to_datetime(bars["date"], errors="coerce").dt.date < day]
     if earlier.empty:
         return None
-    value = pd.to_numeric(earlier["close"], errors="coerce").iloc[-1]
+    value = numeric_series(earlier["close"]).iloc[-1]
     return None if pd.isna(value) or value <= 0 else float(value)
 
 

@@ -31,6 +31,8 @@ import {
   RollbackOutlined,
 } from "@ant-design/icons";
 import OriginBadge from "../components/OriginBadge.jsx";
+import RiskReport from "./RiskReport.jsx";
+import ShadowReport from "./ShadowReport.jsx";
 import {
   errorText,
   labCampaignReport,
@@ -99,6 +101,7 @@ export function PublishDiff({ changes }) {
   if (!screens.md) {
     return (
       <Collapse
+        className="publish-diff"
         size="small"
         items={changes.map((item) => ({
           key: item.path,
@@ -791,6 +794,8 @@ export default function LabPublishPage() {
         />
       </Card>
 
+      <Collapse items={[{ key: "shadow", label: "影子对比", children: <ShadowReport /> },
+        { key: "risk", label: "风险归因", children: <RiskReport /> }]} />
       <Modal
         title="生成审批单"
         open={approvalOpen}

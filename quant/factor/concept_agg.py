@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
+from typing import cast
 
 import numpy as np
 import pandas as pd
+
+from quant.core.numeric import normalized_dates
 
 
 def normalize_members(frame: pd.DataFrame) -> pd.DataFrame:
@@ -25,7 +28,7 @@ def normalize_members(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def date_index(dates: Iterable) -> pd.DatetimeIndex:
-    return pd.DatetimeIndex(pd.to_datetime(list(dates))).normalize()
+    return normalized_dates(pd.to_datetime(list(dates)))
 
 
 def snapshot_blocks(
@@ -47,7 +50,7 @@ def snapshot_blocks(
     positions = snap_dates.searchsorted(dates.to_numpy(), side="right") - 1
     for position in sorted({int(p) for p in positions if p >= 0}):
         rows = np.where(positions == position)[0]
-        block = members[members["snap_date"] == snap_dates[position]]
+        block = cast(pd.DataFrame, members[members["snap_date"] == snap_dates[position]])
         yield rows, block
 
 
@@ -85,7 +88,7 @@ def concept_aggregate(
                 values = sub.max(axis=1)
             else:
                 raise ValueError(f"未知聚合方式 {how!r}")
-            out.iloc[rows, out.columns.get_loc(concept)] = values.to_numpy()
+            out.iloc[rows, out.columns.get_loc(concept)] = np.asarray(values)
     return out
 
 
@@ -151,10 +154,11 @@ def map_concepts_to_stocks(
             if not cols:
                 continue
             arr = values.iloc[:, column].to_numpy()[:, None]
-            current = matrix[np.ix_(rows, cols)]
+            indexer = np.ix_(np.asarray(rows, dtype=np.intp), np.asarray(cols, dtype=np.intp))
+            current = matrix[indexer]
             if how != "max":
                 raise ValueError(f"未知映射方式 {how!r}")
-            matrix[np.ix_(rows, cols)] = np.where(np.isnan(current), arr, np.fmax(current, arr))
+            matrix[indexer] = np.where(np.isnan(current), arr, np.fmax(current, arr))
     return pd.DataFrame(matrix, index=dates, columns=pd.Index(symbols))
 
 
@@ -163,7 +167,7 @@ def zscore_rows(frame: pd.DataFrame) -> pd.DataFrame:
     if frame.empty:
         return frame
     mean = frame.mean(axis=1)
-    std = frame.std(axis=1).replace(0, np.nan)
+    std = cast(pd.Series, frame.std(axis=1)).replace(0, np.nan)
     return frame.sub(mean, axis=0).div(std, axis=0)
 
 
@@ -177,7 +181,7 @@ def limit_up_flags(data) -> pd.DataFrame:
     flags = pd.DataFrame(0.0, index=dates, columns=pd.Index(close.columns.astype(str)))
     zt = pool[pool["pool_type"].astype(str) == "zt"]
     for _, row in zt.iterrows():
-        stamp = pd.Timestamp(row["trade_date"]).normalize()
+        stamp = cast(pd.Timestamp, pd.Timestamp(row["trade_date"])).normalize()
         symbol = str(row["symbol"])
         if stamp in flags.index and symbol in flags.columns:
             flags.at[stamp, symbol] = 1.0

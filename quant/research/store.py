@@ -10,10 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import date
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 from psycopg.rows import dict_row
+
+from quant.core.db import require_row
 
 ARCHIVE_TYPES = {
     "decision": "决策报告",
@@ -23,7 +25,15 @@ ARCHIVE_TYPES = {
     "stock": "个股快照",
 }
 
-_NOTE_FIELDS = ("title", "body", "tags", "archive_id", "trade_date", "strategy_id", "symbol")
+_NOTE_FIELDS: tuple[LiteralString, ...] = (
+    "title",
+    "body",
+    "tags",
+    "archive_id",
+    "trade_date",
+    "strategy_id",
+    "symbol",
+)
 
 
 def _table_exists(conn: Connection, name: str) -> bool:
@@ -169,7 +179,7 @@ def archive_payload(
         if row is None:
             cur.execute("SELECT * FROM research_archive WHERE dedupe_key = %s", (key,))
             row = cur.fetchone()
-    return _archive_item(row), created
+    return _archive_item(require_row(row)), created
 
 
 def archive_decision(
@@ -225,7 +235,7 @@ def list_archives(
 ) -> dict[str, Any]:
     if not _table_exists(conn, "research_archive"):
         return {"items": [], "count": 0, "types": ARCHIVE_TYPES}
-    clauses: list[str] = []
+    clauses: list[LiteralString] = []
     params: list[Any] = []
     if archive_type:
         clauses.append("archive_type = %s")
@@ -296,7 +306,7 @@ def list_notes(
 ) -> dict[str, Any]:
     if not _table_exists(conn, "research_note"):
         return {"items": [], "count": 0}
-    clauses: list[str] = []
+    clauses: list[LiteralString] = []
     params: list[Any] = []
     # owner_id=None 表示系统口径（超管/脚本），按全部归属查看。
     if owner_id is not None:
@@ -353,7 +363,7 @@ def get_note(
             params,
         )
         row = cur.fetchone()
-    return _note_row(dict(row)) if row is not None else None
+    return _note_row(dict(require_row(row))) if row is not None else None
 
 
 def _link_from_archive(
@@ -412,7 +422,7 @@ def create_note(
             ),
         )
         row = cur.fetchone()
-    return _note_row(dict(row))
+    return _note_row(dict(require_row(row)))
 
 
 def update_note(
@@ -421,7 +431,9 @@ def update_note(
     updates: dict[str, Any],
     owner_id: int | None = None,
 ) -> dict[str, Any] | None:
-    payload = {key: updates[key] for key in _NOTE_FIELDS if key in updates}
+    payload: dict[LiteralString, Any] = {
+        key: updates[key] for key in _NOTE_FIELDS if key in updates
+    }
     if "title" in payload:
         payload["title"] = str(payload["title"] or "").strip()[:200]
         if not payload["title"]:
@@ -453,7 +465,7 @@ def update_note(
             (*payload.values(), note_id, *owner_params),
         )
         row = cur.fetchone()
-    return _note_row(dict(row)) if row is not None else None
+    return _note_row(dict(require_row(row))) if row is not None else None
 
 
 def delete_note(conn: Connection, note_id: int, owner_id: int | None = None) -> bool:

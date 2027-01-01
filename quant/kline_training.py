@@ -8,10 +8,11 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pandas as pd
 
+from quant.core.numeric import numeric_series
 from quant.data.adjust import CorporateEvent
 from quant.data.minute_store import normalize_minute_frame
 from quant.data.minutes import aggregate_minute_bars
@@ -126,14 +127,14 @@ def _valid_daily(raw: pd.DataFrame) -> pd.DataFrame:
     frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.date
     for column in ("open", "high", "low", "close", "volume", "amount"):
         if column in frame:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+            frame[column] = numeric_series(frame[column])
     frame = frame.dropna(subset=["date", "open", "high", "low", "close", "volume"])
     valid = (frame[["open", "high", "low", "close"]] > 0).all(axis=1)
     valid &= frame["volume"] >= 0
     valid &= frame["high"] >= frame[["open", "close", "low"]].max(axis=1)
     valid &= frame["low"] <= frame[["open", "close", "high"]].min(axis=1)
     if "tradestatus" in frame:
-        valid &= pd.to_numeric(frame["tradestatus"], errors="coerce").fillna(0) == 1
+        valid &= numeric_series(frame["tradestatus"]).fillna(0) == 1
     return (
         frame.loc[valid]
         .sort_values("date")
@@ -151,7 +152,7 @@ def _validate_period(period: str) -> TrainingPeriod:
 def _period_key(value: Any, period: TrainingPeriod) -> Any:
     if period == "day":
         return value
-    timestamp = pd.Timestamp(value)
+    timestamp = cast(pd.Timestamp, pd.Timestamp(value))
     return timestamp.to_period("W-FRI" if period == "week" else "M")
 
 
@@ -256,7 +257,7 @@ def _minute_rows(frame: pd.DataFrame, ma_windows: object = None) -> list[dict[st
     windows = normalize_ma_windows(ma_windows)
     rows: list[dict[str, Any]] = []
     for item in frame.to_dict(orient="records"):
-        stamp = pd.Timestamp(item["datetime"])
+        stamp = cast(pd.Timestamp, pd.Timestamp(item["datetime"]))
         rows.append(
             {
                 "datetime": stamp.isoformat(),
@@ -294,7 +295,10 @@ def _minute_rows(frame: pd.DataFrame, ma_windows: object = None) -> list[dict[st
 def _with_ma(bars: list[dict[str, Any]], ma_windows: tuple[int, ...]) -> list[dict[str, Any]]:
     """按请求周期重算日线均线；快照只预存默认 5/10/20/60。"""
     close = pd.Series([bar["close"] for bar in bars], dtype=float)
-    series = {window: close.rolling(window, min_periods=window).mean() for window in ma_windows}
+    series = {
+        window: cast(pd.Series, close.rolling(window, min_periods=window).mean())
+        for window in ma_windows
+    }
     return [
         {
             **bar,
@@ -541,9 +545,10 @@ class TrainingSession:
         end_cursors: list[int] = []
         position = 0
         for stamp in aggregated["datetime"]:
-            target = pd.Timestamp(stamp)
+            target = cast(pd.Timestamp, pd.Timestamp(stamp))
             while (
-                position + 1 < len(bars) and pd.Timestamp(bars[position + 1]["datetime"]) <= target
+                position + 1 < len(bars)
+                and cast(pd.Timestamp, pd.Timestamp(bars[position + 1]["datetime"])) <= target
             ):
                 position += 1
             end_cursors.append(position)

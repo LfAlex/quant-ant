@@ -12,6 +12,8 @@ from typing import Any
 
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
+
 DEFAULT_GROUP_NAME = "默认分组"
 
 
@@ -266,7 +268,7 @@ def add_item(
             """,
             (resolved, symbol, note, note is not None),
         )
-        row = cur.fetchone()
+        row = require_row(cur.fetchone())
     item = get_item(conn, symbol, resolved, owner_id) or {
         "symbol": symbol,
         "name": "",

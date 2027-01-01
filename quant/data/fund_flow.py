@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from typing import cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -58,7 +59,7 @@ def records_from_frame(frame: pd.DataFrame) -> list[FundFlowRecord]:
         return []
     return [
         FundFlowRecord(
-            trade_date=row["trade_date"],
+            trade_date=cast(date, row["trade_date"]),
             symbol=str(row["symbol"]),
             main_net_amount=float(row["main_net_amount"]),
             source=str(row["source"]),

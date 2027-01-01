@@ -111,7 +111,7 @@ def monthly_metrics(ic_series: pd.Series) -> list[MonthlyMetric]:
         return []
     index = pd.to_datetime(valid.index)
     frame = pd.DataFrame({"ic": valid.to_numpy(dtype=float)}, index=index)
-    periods = frame.index.to_period("M")
+    periods = pd.DatetimeIndex(frame.index).to_period("M")
     grouped = frame.groupby(periods)["ic"]
     by_month = {str(period): series for period, series in grouped}
     span = pd.period_range(periods.min(), periods.max(), freq="M")

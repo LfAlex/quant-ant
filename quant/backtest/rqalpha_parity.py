@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -741,13 +742,16 @@ def _run_rqalpha_engine(
 ) -> tuple[list[dict[str, Any]], bool]:
     global _ACTIVE_RUN
     from rqalpha import main as rqalpha_main
+    from rqalpha.utils.logger import user_system_log
 
     config = _rqalpha_config(start_date, end_date, initial_cash)
     benchmark_configured = getattr(config.base, "benchmark", None) is not None
     active = _ActiveRun(data_source=LocalBarDataSource(bars, events))
     _ACTIVE_RUN = active
     try:
-        rqalpha_main.run(config, source_code=_rqalpha_source_code(signals))
+        # RQAlpha 6.4.1 仍调用 Logbook 已弃用的 warn，保留原级别和拒单原因。
+        with patch.object(user_system_log, "warn", user_system_log.warning):
+            rqalpha_main.run(config, source_code=_rqalpha_source_code(signals))
     finally:
         _ACTIVE_RUN = None
     return active.trades, benchmark_configured

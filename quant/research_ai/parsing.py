@@ -256,13 +256,12 @@ def validate_semantics(action: ActionName, payload: dict[str, Any], ctx: Request
                 )
             _check_path(op["path"], ctx)
 
-    elif action == ActionName.DROP_FACTOR:
-        if payload["factor_name"] not in ctx.base_weights:
-            raise ActionError(
-                Code.FACTOR_NOT_IN_CONFIG,
-                path="payload.factor_name",
-                detail="配置中没有该因子",
-            )
+    elif action == ActionName.DROP_FACTOR and payload["factor_name"] not in ctx.base_weights:
+        raise ActionError(
+            Code.FACTOR_NOT_IN_CONFIG,
+            path="payload.factor_name",
+            detail="配置中没有该因子",
+        )
 
     return info
 
@@ -361,7 +360,9 @@ def spec_hash(action: ActionName | str, payload: dict[str, Any]) -> str:
 # ------------------------------------------------------------- 7. pipeline
 
 
-def _reject(err: ActionError, *, repaired: bool, method: str, action: str | None) -> ActionReceipt:
+def _reject(
+    err: ActionError, *, repaired: bool, method: str | None, action: str | None
+) -> ActionReceipt:
     return ActionReceipt(
         accepted=False,
         code=err.code.value,

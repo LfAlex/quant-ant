@@ -13,6 +13,7 @@ from psycopg.connection import Connection
 from psycopg.rows import dict_row
 
 from quant.alerts.store import AlertEvent, emit_alert
+from quant.core.db import require_row
 from quant.data.calendar import latest_trade_date
 from quant.notify.router import NotifyRouter
 
@@ -213,7 +214,7 @@ def _stale_data(conn: Connection, rule: dict[str, Any], today: date | None) -> l
             "WHERE is_open AND cal_date > %s AND cal_date <= %s",
             (run_date, calendar_day),
         )
-        lag = int(cur.fetchone()[0] or 0)
+        lag = int(require_row(cur.fetchone())[0] or 0)
     if lag <= max_lag:
         return []
     event = AlertEvent(
@@ -235,13 +236,13 @@ def _social_surges(conn: Connection, rule: dict[str, Any]) -> list[tuple]:
     min_posts = int(rule["params"].get("min_posts") or 5)
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('social_stock_daily')")
-        if cur.fetchone()[0] is None:
+        if require_row(cur.fetchone())[0] is None:
             return []
         cur.execute(
             "SELECT max(trade_date) FROM social_stock_daily WHERE surge AND posts >= %s",
             (min_posts,),
         )
-        day = cur.fetchone()[0]
+        day = require_row(cur.fetchone())[0]
         if day is None:
             return []
         cur.execute(

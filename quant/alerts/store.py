@@ -13,6 +13,7 @@ from typing import Any
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.notify.base import NotifyMessage
@@ -113,7 +114,7 @@ def _subscription_channels(conn: Connection, kind: str) -> list[str] | None:
     """该告警类型的外部订阅；None 表示未配置，沿用默认路由。"""
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('alert_subscription')")
-        if cur.fetchone()[0] is None:
+        if require_row(cur.fetchone())[0] is None:
             return None
         cur.execute(
             "SELECT channel, enabled FROM alert_subscription WHERE kind = %s",

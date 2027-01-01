@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from datetime import date
 from io import StringIO
-from typing import Any
+from typing import Any, cast
 
 import akshare as ak
 import pandas as pd
@@ -133,7 +133,7 @@ def _etf_symbol(value: object, exchange: str) -> str:
 
 
 def _optional_float(value: object) -> float | None:
-    if value is None or pd.isna(value):
+    if value is None or bool(pd.isna(value)):
         return None
     try:
         return float(str(value).replace(",", ""))
@@ -146,7 +146,7 @@ def _normalize_company_profile(
     columns: dict[str, tuple[str, ...]],
 ) -> dict[str, str | None]:
     """把公司资料源字段映射为固定字段，空值与冗余空白统一为 None/单空格。"""
-    normalized = dict.fromkeys(COMPANY_PROFILE_FIELDS)
+    normalized: dict[str, str | None] = dict.fromkeys(COMPANY_PROFILE_FIELDS)
     if frame is None or frame.empty:
         return normalized
     row = frame.iloc[0]
@@ -155,7 +155,7 @@ def _normalize_company_profile(
             if alias not in frame.columns:
                 continue
             value = row[alias]
-            if value is None or pd.isna(value):
+            if value is None or bool(pd.isna(value)):
                 continue
             text = " ".join(str(value).split())
             if text:
@@ -243,7 +243,7 @@ def _normalize_daily(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
     out["volume"] = (out["volume"] / 100).round(0).astype(int)  # 股→手
     # 新浪 turnover 本来就是小数（0.0096 = 0.96%），这里只守口径，不换算（票 56）
     out["turnover_rate"] = check_turnover_fraction(
-        out["turnover_rate"], source="akshare", symbol=symbol
+        cast(pd.Series, out["turnover_rate"]), source="akshare", symbol=symbol
     )
     # 计算衍生字段
     prev_close = out["close"].shift(1)  # type: ignore[union-attr]
@@ -323,7 +323,7 @@ class AkShareAdapter:
     def fetch_company_profile(self, symbol: str) -> dict[str, Any]:
         """合并巨潮公司概况与同花顺主营介绍，单源失败不影响另一来源。"""
         code = symbol.split(".")[0]
-        payload = dict.fromkeys(COMPANY_PROFILE_FIELDS)
+        payload: dict[str, str | None] = dict.fromkeys(COMPANY_PROFILE_FIELDS)
         sources: list[str] = []
         warnings: list[str] = []
         requests = (
@@ -371,7 +371,7 @@ class AkShareAdapter:
                 "pb": pd.to_numeric(df["市净率"], errors="coerce"),
             }
         )
-        out = out[(out["trade_date"] >= start) & (out["trade_date"] <= end)]
+        out = cast(pd.DataFrame, out[(out["trade_date"] >= start) & (out["trade_date"] <= end)])
         return out.sort_values("trade_date").reset_index(drop=True)
 
     def fetch_sw_industry(self) -> pd.DataFrame:
@@ -558,7 +558,7 @@ class AkShareAdapter:
         if not rows:
             raise RuntimeError("东财数据中心资金流快照为空")
         frame = pd.DataFrame(rows)
-        return frame[["trade_date", "symbol", "main_net_amount", "source"]]
+        return cast(pd.DataFrame, frame[["trade_date", "symbol", "main_net_amount", "source"]])
 
     def fetch_concept_members(
         self,

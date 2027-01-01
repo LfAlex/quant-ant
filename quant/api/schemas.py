@@ -31,6 +31,7 @@ class BacktestRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     strategy_id: int = Field(gt=0)
+    cost_source_run_id: int | None = Field(default=None, gt=0)
     start: date | None = None
     end: date | None = None
     rebalance: Literal["daily", "weekly", "monthly"] = "monthly"
@@ -74,6 +75,17 @@ class BacktestRunRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_scope(self):
+        if self.cost_source_run_id and any(
+            value is not None
+            for value in (
+                self.fee,
+                self.stamp,
+                self.slippage,
+                self.participation_cap,
+                self.dividend_tax_rate,
+            )
+        ):
+            raise ValueError("引用历史成本版本时不能同时覆盖费用、滑点、参与率或分红税")
         if self.symbols and self.all_market:
             raise ValueError("symbols 与 all_market 不能同时指定")
         if self.universe_index and self.symbols:
@@ -361,6 +373,7 @@ class BacktestRunsResponse(BaseModel):
 
 
 class BacktestSubmitResponse(BaseModel):
+    cost_budget: dict[str, Any] | None = None
     run_id: int | None = None
     status: str
     task_id: int | None = None
@@ -608,6 +621,7 @@ class TaskCreateRequest(BaseModel):
         "replay_ingest",
         "board_refresh",
         "index_refresh",
+        "anchor_check",
         "social_ingest",
         "social_watch",
         "walk_forward",
@@ -625,6 +639,8 @@ class BacktestBatchCreateRequest(BacktestRunRequest):
 
     @model_validator(mode="after")
     def validate_strategies(self):
+        if self.all_strategies and self.cost_source_run_id is not None:
+            raise ValueError("成本快照仅可复跑原策略")
         if self.all_strategies == (self.strategy_id is not None):
             raise ValueError("请指定 strategy_id，或设置 all_strategies=true")
         if self.all_strategies and not self.confirm:
@@ -644,6 +660,7 @@ class TaskDefinitionCreateRequest(BaseModel):
         "replay_ingest",
         "board_refresh",
         "index_refresh",
+        "anchor_check",
         "social_ingest",
         "social_watch",
         "walk_forward",
@@ -921,6 +938,11 @@ class WatchlistAddRequest(BaseModel):
     symbol: str = Field(min_length=1, max_length=32)
     note: str | None = Field(default=None, max_length=200)
     group_id: int | None = Field(default=None, gt=0)
+
+
+class WatchlistPreviewRequest(BaseModel):
+    kind: Literal["xlsx", "png", "jpeg"]
+    encoded: str = Field(min_length=1, max_length=5_333_336)
 
 
 class WatchlistImportRequest(BaseModel):

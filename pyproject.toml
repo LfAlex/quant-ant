@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "A股量化研究与复盘工具（个人自用）"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "numpy>=2.0",
+    # pandas 2.3 在 NumPy 2.5 上触发无单位 timedelta 弃用警告。升级 pandas 后复核。
+    "numpy>=2.0,<2.5",
     "pandas>=2.2,<4.0",
     "pyarrow>=16",
     "duckdb>=1.0",
@@ -29,6 +30,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+autotune = ["optuna>=4,<5"]
+mcp = ["mcp>=1.12,<2"]
+imports = ["openpyxl>=3.1", "defusedxml>=0.7"]
 optimizer = [
     "cvxpy>=1.5",
 ]
@@ -46,6 +50,7 @@ dev = [
     "pyright>=1.1.380",
     # pre-commit>=4 需要 git>=2.31（ls-files --deduplicate）；本机 WSL Ubuntu 20.04 为 git 2.25
     "pre-commit>=3.7,<4",
+    "httpx2>=2.18.4",
 ]
 
 [tool.setuptools.packages.find]

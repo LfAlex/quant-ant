@@ -174,7 +174,7 @@ def register_delisted_stocks(
 
     返回无法建档的 symbol（缺上市日期或代码无法识别板块），调用方须显式处理。
     """
-    rows: list[tuple[str, str, str, str, date, str, str]] = []
+    rows: list[tuple[str, str, str, str, date, str | None, str | None]] = []
     unresolvable: list[str] = []
     no_list_date: list[str] = []
     no_board: list[str] = []

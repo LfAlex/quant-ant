@@ -22,8 +22,10 @@ from typing import Any, Protocol
 import pandas as pd
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.data.events import (
     COVERAGE_BLIND_SPOT,
     COVERAGE_CONFIRMED_NONE,
@@ -321,7 +323,7 @@ def _trading_days_between(conn: Connection, lo: date, hi: date) -> int | None:
         return 0
     with conn.cursor() as cur:
         cur.execute("SELECT max(cal_date) FROM trade_calendar WHERE is_open = true")
-        top = cur.fetchone()[0]
+        top = require_row(cur.fetchone())[0]
         if top is None or _as_date(top) < hi:
             return None
         cur.execute(
@@ -329,7 +331,7 @@ def _trading_days_between(conn: Connection, lo: date, hi: date) -> int | None:
             "WHERE is_open = true AND cal_date > %s AND cal_date <= %s",
             (lo, hi),
         )
-        return int(cur.fetchone()[0])
+        return int(require_row(cur.fetchone())[0])
 
 
 def _as_date(value: Any) -> date:
@@ -573,7 +575,7 @@ def _bars_window(
         day = pd.to_datetime(frame["date"], errors="coerce").dt.date
         frames.append(frame.assign(day=day).loc[(day >= start) & (day <= end)])
     if not frames:
-        return pd.DataFrame(columns=["day", "close"])
+        return pd.DataFrame(columns=pd.Index(["day", "close"]))
     out = pd.concat(frames, ignore_index=True).sort_values("day")
     return out.drop_duplicates(subset="day", keep="last")
 
@@ -596,7 +598,7 @@ def scan_dividend_gaps(
             "WHERE is_open = true AND cal_date <= %s ORDER BY cal_date DESC LIMIT %s) t",
             (trade_date, lookback + 2),
         )
-        raw_start = cur.fetchone()[0]
+        raw_start = require_row(cur.fetchone())[0]
         if raw_start is None:
             return GapAudit(window=None, symbols=len(universe), gaps=0, backed=0)
         start = _as_date(raw_start)
@@ -616,7 +618,7 @@ def scan_dividend_gaps(
         bars = _bars_window(root, symbol, start, trade_date)
         if len(bars) < 2:
             continue
-        closes = pd.to_numeric(bars["close"], errors="coerce").to_numpy()
+        closes = numeric_series(bars["close"]).to_numpy()
         days = list(bars["day"])
         local = 0
         for index in range(1, len(closes)):

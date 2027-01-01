@@ -130,6 +130,33 @@ def _row_count(conn: psycopg.Connection, factor_name: str, version: int) -> int:
         return cur.fetchone()[0]
 
 
+def test_versioned_history_uses_open_days_and_never_falls_back(conn, tmp_path):
+    from quant.pipeline.backend import DefaultBackend
+    from quant.strategy.config import StrategyConfig
+
+    config = StrategyConfig.from_dict(
+        {"name": "版本隔离", "factors": [{"name": "mom_20", "weight": 1.0}]},
+        known_factors={"mom_20"},
+    )
+    backend = DefaultBackend(conn, tmp_path)
+    days = [DAY1, DAY2, DAY3, DAY4]
+    panel = _panel(days, [[1.0, 2.0]] * len(days))
+    for day in days:
+        materialize(
+            conn, factor_name="mom_20", version=3, trade_date=day, panel=panel, data_dir=tmp_path
+        )
+
+    def load():
+        return backend._load_panels(
+            config, DAY1, date(2024, 1, 7), versions={"mom_20": 3}, historical=True
+        )
+
+    assert len(load()["mom_20"]) == 4
+    conn.execute("UPDATE factor_value_manifest SET status='drift' WHERE trade_date=%s", (DAY2,))
+    with pytest.raises(BackfillIncomplete):
+        load()
+
+
 def test_materialize_roundtrip_and_version_isolation(conn: psycopg.Connection, tmp_path) -> None:
     panel = _panel([DAY1, DAY2], [[1.0, 2.0], [1.5, 2.5]])
     first = materialize(

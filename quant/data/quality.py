@@ -10,10 +10,11 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString
 
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.data.calendar import latest_trade_date
@@ -38,7 +39,7 @@ CATEGORY_LABELS = {
 }
 
 # (表名, 日期列, 名称, 允许落后交易日)：两融属于 T+1 发布，允许 1 天。
-AUX_DATASETS = (
+AUX_DATASETS: tuple[tuple[LiteralString, LiteralString, str, int], ...] = (
     ("limit_pool", "trade_date", "涨跌停榜", 0),
     ("fund_flow", "trade_date", "资金流", 0),
     ("margin_trading_detail", "trade_date", "融资融券", 1),
@@ -147,7 +148,7 @@ def _check(
 def _table_exists(conn: Connection, name: str) -> bool:
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass(%s)", (name,))
-        return cur.fetchone()[0] is not None
+        return require_row(cur.fetchone())[0] is not None
 
 
 def _calendar_check(conn: Connection, latest: date, reference: date) -> dict[str, Any]:
@@ -325,13 +326,13 @@ def _social_check(conn: Connection, latest: date, current: datetime) -> dict[str
         return _check("social", "社区舆情", "content", "skip", "舆情表不存在，先跑迁移")
     with conn.cursor() as cur:
         cur.execute("SELECT max(crawled_at) FROM social_post")
-        crawled = cur.fetchone()[0]
+        crawled = require_row(cur.fetchone())[0]
         cur.execute(
             "SELECT count(*) FILTER (WHERE status = 'failed'), count(*) "
             "FROM social_fetch_attempt WHERE attempted_at >= %s",
             (current - timedelta(hours=24),),
         )
-        failed, total = cur.fetchone()
+        failed, total = require_row(cur.fetchone())
     failed, total = int(failed or 0), int(total or 0)
     if crawled is None:
         return _check("social", "社区舆情", "content", "fail", "social_post 没有任何抓取记录")
@@ -378,12 +379,12 @@ def _task_check(conn: Connection, current: datetime) -> dict[str, Any]:
             "SELECT count(*) FROM task_run WHERE status = 'failed' AND created_at >= %s",
             (current - timedelta(hours=24),),
         )
-        failed = int(cur.fetchone()[0] or 0)
+        failed = int(require_row(cur.fetchone())[0] or 0)
         cur.execute(
             "SELECT count(*) FROM task_run WHERE status = 'running' AND started_at < %s",
             (current - timedelta(hours=2),),
         )
-        stuck = int(cur.fetchone()[0] or 0)
+        stuck = int(require_row(cur.fetchone())[0] or 0)
     if failed >= 3:
         status = "fail"
     elif failed or stuck:
@@ -408,7 +409,7 @@ def _pipeline_check(conn: Connection, latest: date) -> dict[str, Any]:
             "SELECT max(trade_date) FROM pipeline_run "
             "WHERE status IN ('done', 'degraded', 'running')"
         )
-        data_day = cur.fetchone()[0]
+        data_day = require_row(cur.fetchone())[0]
     if row is None:
         return _check("pipeline", "日终链路", "ops", "warn", "尚无链路运行记录")
     _run_id, trade_day, status = row

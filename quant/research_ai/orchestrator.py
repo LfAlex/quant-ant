@@ -20,6 +20,7 @@ from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
 from quant.backtest.multiple_testing import expected_max_sharpe, psr_from_moments
+from quant.core.db import require_row
 from quant.research_ai.snapshot import canonical_hash
 
 BUDGET_DIMENSIONS = (
@@ -436,7 +437,7 @@ def create_campaign(
                 owner_id,
             ),
         )
-        return int(cur.fetchone()[0])
+        return int(require_row(cur.fetchone())[0])
 
 
 def transition_campaign(
@@ -507,13 +508,13 @@ def open_generation(conn: Connection, campaign_id: int) -> int:
                 "WHERE campaign_id = %s",
                 (campaign_id,),
             )
-            generation_no = int(cur.fetchone()[0])
+            generation_no = int(require_row(cur.fetchone())[0])
             cur.execute(
                 "INSERT INTO research_generation (campaign_id, generation_no) "
                 "VALUES (%s, %s) RETURNING generation_id",
                 (campaign_id, generation_no),
             )
-            return int(cur.fetchone()[0])
+            return int(require_row(cur.fetchone())[0])
 
 
 def _open_generation_locked(conn: Connection, campaign_id: int, generation_id: int) -> None:
@@ -755,7 +756,7 @@ def _submit(
                                     list(submission.defaulted_fields),
                                 ),
                             )
-                            trial_id = int(cur.fetchone()[0])
+                            trial_id = int(require_row(cur.fetchone())[0])
                     else:
                         trial_id = None
                         usage = campaign.usage
@@ -1022,7 +1023,7 @@ def close_generation(
                 "SELECT count(*) FROM research_trial WHERE campaign_id = %s AND generation_id = %s",
                 (campaign_id, generation_id),
             )
-            n_trial = int(cur.fetchone()[0])
+            n_trial = int(require_row(cur.fetchone())[0])
         final_eff = float(n_eff) if n_eff is not None else float(n_trial)
         ranking: tuple[CandidateRank, ...] = ()
         if metrics_by_trial is not None:

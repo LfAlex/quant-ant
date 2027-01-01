@@ -16,6 +16,7 @@ from typing import Any
 from psycopg import sql
 from psycopg.connection import Connection
 
+from quant.core.db import require_row
 from quant.core.jsonutil import jsonable
 from quant.data.social.store import day_window
 
@@ -222,7 +223,7 @@ def load_stock_signals(
     with conn.cursor() as cur:
         if day is None:
             cur.execute("SELECT max(trade_date) FROM social_stock_daily")
-            day = cur.fetchone()[0]
+            day = require_row(cur.fetchone())[0]
         if day is None:
             return {"date": None, "items": [], "count": 0}
         clauses = [sql.SQL("trade_date = %s")]

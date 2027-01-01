@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -23,7 +23,7 @@ def smma(values: pd.Series, window: int) -> pd.Series:
     seeded = series.copy()
     seeded.loc[:seed_index] = np.nan
     seeded.loc[seed_index] = valid.iloc[:window].mean()
-    return seeded.ewm(alpha=1 / window, adjust=False, ignore_na=True).mean()
+    return cast(pd.Series, seeded.ewm(alpha=1 / window, adjust=False, ignore_na=True).mean())
 
 
 def atr_panel(
@@ -47,7 +47,7 @@ def atr_panel(
         index=close.index,
         columns=close.columns,
     )
-    return tr.apply(lambda col: smma(col, window), axis=0)
+    return cast(pd.DataFrame, tr.apply(lambda col: smma(col, window), axis=0))
 
 
 @register_factor_decorator(

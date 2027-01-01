@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -59,7 +59,7 @@ def _rolling_pct(values: pd.Series, window: int, min_obs: int) -> pd.Series:
         last = window_values[-1]
         return float((valid < last).mean() + 0.5 * (valid == last).mean())
 
-    return values.rolling(window, min_periods=1).apply(rank, raw=True)
+    return cast(pd.Series, values.rolling(window, min_periods=1).apply(rank, raw=True))
 
 
 def _first_board_success(heights: pd.DataFrame, ret: pd.DataFrame, window: int = 20) -> pd.Series:

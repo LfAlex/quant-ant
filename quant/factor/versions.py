@@ -15,6 +15,7 @@ from typing import Any
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.core.db import require_row
 from quant.factor.registry import FactorSpec
 from quant.lineage import compute_dict_hash
 
@@ -374,7 +375,7 @@ def resolve_known_factors(
     if conn is not None:
         with conn.cursor() as cur:
             cur.execute("SELECT to_regclass('factor_version')")
-            has_versions = cur.fetchone()[0] is not None
+            has_versions = require_row(cur.fetchone())[0] is not None
             if has_versions:
                 statuses = FACTOR_STATUSES if include_staging else _LOADABLE_STATUSES
                 cur.execute(

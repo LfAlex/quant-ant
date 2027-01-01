@@ -464,7 +464,7 @@ class ThsProvider:
             symbol = ticker_to_symbol(str(entry.get("code") or ""))
             if not symbol:
                 continue
-            tag = entry.get("tag") if isinstance(entry.get("tag"), Mapping) else {}
+            tag = value if isinstance(value := entry.get("tag"), Mapping) else {}
             concepts = tuple(str(c) for c in (tag.get("concept_tag") or []) if c)
             ranks.append(
                 StockRank(
@@ -550,17 +550,17 @@ class ThsProvider:
         for position, entry in enumerate(feed, start=1):
             if not isinstance(entry, Mapping):
                 continue
-            info = entry.get("info") if isinstance(entry.get("info"), Mapping) else {}
-            author = entry.get("author") if isinstance(entry.get("author"), Mapping) else {}
-            stat = entry.get("stat") if isinstance(entry.get("stat"), Mapping) else {}
-            abstract = entry.get("abstract") if isinstance(entry.get("abstract"), Mapping) else {}
+            info = value if isinstance(value := entry.get("info"), Mapping) else {}
+            author = value if isinstance(value := entry.get("author"), Mapping) else {}
+            stat = value if isinstance(value := entry.get("stat"), Mapping) else {}
+            abstract = value if isinstance(value := entry.get("abstract"), Mapping) else {}
             post_id = str(info.get("id") or "").strip()
             author_id = str(author.get("id") or "").strip()
             published = _epoch_dt(info.get("ctime"), scale=1000)
             if not post_id or not author_id or published is None:
                 continue
             body, fallback_title = _body_and_title(abstract.get("content"))
-            explicit = entry.get("title") if isinstance(entry.get("title"), Mapping) else {}
+            explicit = value if isinstance(value := entry.get("title"), Mapping) else {}
             title = clean_text(explicit.get("content")) or fallback_title
             posts.append(
                 SocialPost(
@@ -718,7 +718,7 @@ class ThsProvider:
         for entry in entries:
             if not isinstance(entry, Mapping):
                 continue
-            user = entry.get("from_user") if isinstance(entry.get("from_user"), Mapping) else {}
+            user = value if isinstance(value := entry.get("from_user"), Mapping) else {}
             author_id = str(user.get("uid") or entry.get("uid") or "").strip()
             content = str(entry.get("content") or "")
             if not author_id or not clean_text(content):
@@ -756,6 +756,8 @@ class ThsProvider:
             headers={**THS_API_HEADERS, "Referer": referer},
             timeout=self.timeout,
         )
+        if not isinstance(raw, (bytes, bytearray)):
+            raise ParseError("同花顺接口响应格式异常")
         try:
             data = json.loads(raw.decode("utf-8", errors="replace"))
         except json.JSONDecodeError as exc:
@@ -864,11 +866,11 @@ class ThsProvider:
     def _timeline_post(
         self, entry: Mapping, *, author_id: str, author_name: str, profile_url: str
     ) -> SocialPost | None:
-        info = entry.get("info") if isinstance(entry.get("info"), Mapping) else {}
-        abstract = entry.get("abstract") if isinstance(entry.get("abstract"), Mapping) else {}
-        stat = entry.get("stat") if isinstance(entry.get("stat"), Mapping) else {}
-        image = entry.get("image") if isinstance(entry.get("image"), Mapping) else {}
-        tag = entry.get("tag") if isinstance(entry.get("tag"), Mapping) else {}
+        info = value if isinstance(value := entry.get("info"), Mapping) else {}
+        abstract = value if isinstance(value := entry.get("abstract"), Mapping) else {}
+        stat = value if isinstance(value := entry.get("stat"), Mapping) else {}
+        image = value if isinstance(value := entry.get("image"), Mapping) else {}
+        tag = value if isinstance(value := entry.get("tag"), Mapping) else {}
         post_id = str(info.get("id") or "").strip()
         published = _epoch_dt(info.get("ctime"), scale=1000)
         if not post_id or published is None:

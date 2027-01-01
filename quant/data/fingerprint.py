@@ -8,17 +8,19 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString, cast
 
 import pandas as pd
 import pyarrow.dataset as ds
+from pandas.util import hash_pandas_object
 from psycopg.connection import Connection
 from psycopg.types.json import Jsonb
 
+from quant.core.db import require_row
 from quant.core.logger import logger
 from quant.data.index_members import MEMBER_COLUMNS
 from quant.data.store import DAILY_COLUMNS
@@ -31,9 +33,9 @@ _MASK64 = (1 << 64) - 1
 @dataclass(frozen=True)
 class _SqlScope:
     scope: str
-    table: str
-    date_expr: str
-    exclude: tuple[str, ...] = ()
+    table: LiteralString
+    date_expr: LiteralString
+    exclude: tuple[LiteralString, ...] = ()
 
 
 _SQL_SCOPES = (
@@ -95,7 +97,9 @@ def _combine(row_count: int, hash_sum: int) -> str:
 def _hash_rows(frame: pd.DataFrame) -> tuple[int, int]:
     if frame.empty:
         return 0, 0
-    hashes = pd.util.hash_pandas_object(frame, index=False).to_numpy(dtype="uint64")
+    # pandas.util exposes this function through a dynamic import.
+    hash_rows = cast(Callable[[pd.DataFrame, bool], pd.Series], hash_pandas_object)
+    hashes = hash_rows(frame, False).to_numpy(dtype="uint64")
     return len(frame), int(hashes.sum(dtype="uint64"))
 
 
@@ -126,7 +130,7 @@ def _daily_bar_parts(data_dir: Path, start: date, end: date) -> dict[date, list[
         valid = days.notna()
         if not valid.all():
             frame = frame.loc[valid].reset_index(drop=True)
-            days = days[valid].reset_index(drop=True)
+            days = cast(pd.Series, days[valid]).reset_index(drop=True)
         if frame.empty:
             continue
         for day, chunk in frame.groupby(days.dt.date, sort=False):
@@ -156,7 +160,7 @@ def _index_member_parts(data_dir: Path, start: date, end: date) -> dict[date, li
             continue
         frame = frame.loc[valid].reset_index(drop=True)
         frame = frame.reindex(columns=MEMBER_COLUMNS)
-        day_keys = pd.to_datetime(days[valid].reset_index(drop=True)).dt.date
+        day_keys = pd.to_datetime(cast(pd.Series, days[valid]).reset_index(drop=True)).dt.date
         in_range = day_keys.map(lambda day: start <= day <= end)
         if not in_range.any():
             continue
@@ -181,7 +185,7 @@ def _sql_parts(conn: Connection, spec: _SqlScope, start: date, end: date) -> dic
         cur.execute(sql, (start, end))
         for day, row_count, hash_sum in cur.fetchall():
             if not isinstance(day, date):
-                day = pd.Timestamp(day).date()
+                day = cast(pd.Timestamp, pd.Timestamp(day)).date()
             _accumulate(parts, day, int(row_count), int(hash_sum))
     return parts
 
@@ -407,7 +411,7 @@ def record_daily_fingerprints(
         cur.execute(
             "SELECT to_regclass('data_fingerprint'), to_regclass('data_fingerprint_revision')"
         )
-        main_table, revision_table = cur.fetchone()
+        main_table, revision_table = require_row(cur.fetchone())
     if main_table is None or revision_table is None:
         return {"status": "skipped", "reason": "指纹表未迁移"}
     return update_fingerprints(conn, data_dir, start, end, **kwargs)

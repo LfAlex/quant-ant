@@ -24,7 +24,10 @@ def load_close_after(data_dir: Path, symbol: str, since: date) -> pd.Series:
     if not files:
         return pd.Series(dtype="float64")
     try:
-        frame = pd.read_parquet(files, columns=["date", "close"])
+        frame = pd.concat(
+            [pd.read_parquet(path, columns=["date", "close"]) for path in files],
+            ignore_index=True,
+        )
     except Exception:  # noqa: BLE001 - 单只股票读取失败按无数据分析
         return pd.Series(dtype="float64")
     dates = pd.to_datetime(frame["date"], errors="coerce")

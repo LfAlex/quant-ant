@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from quant.core.logger import logger
-from quant.llm.client import ChatClient
+from quant.llm.routing import RoutedChat, providers
 
 DISCLAIMER = "AI 生成，仅供参考"
 EXPLAIN_KINDS = ("selection", "backtest", "market")
@@ -89,10 +89,10 @@ class Explainer:
         template = _template(kind, data)
         if not self.enabled:
             return Explanation(kind, template, "template", reason="disabled")
-        if not self.api_key:
+        if not self.api_key and not providers():
             return Explanation(kind, template, "template", reason="no_api_key")
 
-        key = _cache_key(kind, data, self.model)
+        key = _cache_key(kind, data, self.model + ",".join(providers()))
         cached = self._read_cache(key)
         if cached is not None:
             return Explanation(kind, cached, "llm", cached=True)
@@ -119,7 +119,7 @@ class Explainer:
         return self._post_deepseek(prompt)
 
     def _post_deepseek(self, prompt: str) -> str:
-        result = ChatClient(
+        result = RoutedChat(
             api_key=self.api_key or "",
             base_url=self.base_url,
             model=self.model,
@@ -216,8 +216,8 @@ def _selection_template(payload: Mapping[str, Any]) -> str:
 
 
 def _backtest_template(payload: Mapping[str, Any]) -> str:
-    metrics = payload.get("metrics") if isinstance(payload.get("metrics"), Mapping) else payload
-    period = payload.get("period") if isinstance(payload.get("period"), Mapping) else {}
+    metrics = value if isinstance(value := payload.get("metrics"), Mapping) else payload
+    period = value if isinstance(value := payload.get("period"), Mapping) else {}
     start = period.get("start") or payload.get("start") or "区间起点"
     end = period.get("end") or payload.get("end") or "区间终点"
     sentences = [
@@ -244,11 +244,9 @@ def _backtest_template(payload: Mapping[str, Any]) -> str:
 
 
 def _market_template(payload: Mapping[str, Any]) -> str:
-    breadth = payload.get("breadth") if isinstance(payload.get("breadth"), Mapping) else {}
-    limit_stats = (
-        payload.get("limit_stats") if isinstance(payload.get("limit_stats"), Mapping) else {}
-    )
-    sentiment = payload.get("sentiment") if isinstance(payload.get("sentiment"), Mapping) else {}
+    breadth = value if isinstance(value := payload.get("breadth"), Mapping) else {}
+    limit_stats = value if isinstance(value := payload.get("limit_stats"), Mapping) else {}
+    sentiment = value if isinstance(value := payload.get("sentiment"), Mapping) else {}
     day = payload.get("trade_date") or payload.get("date") or "当日"
     return (
         f"{day} 上涨 {_fmt(breadth.get('up'))} 家、下跌 {_fmt(breadth.get('down'))} 家，"

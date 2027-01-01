@@ -53,7 +53,7 @@ def _normalize_frame(frame: pd.DataFrame) -> pd.DataFrame:
     if frame.empty:
         return frame
     out = frame.copy()
-    out.index = pd.to_datetime(pd.Index(out.index), errors="coerce").date
+    out.index = pd.Index(pd.to_datetime(out.index.to_series(), errors="coerce").dt.date)
     out.columns = pd.Index([str(column) for column in out.columns])
     out = out[~out.index.duplicated(keep="last")].sort_index()
     columns = {column: pd.to_numeric(out[column], errors="coerce") for column in out.columns}

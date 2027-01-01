@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
+  Button,
   Card,
   Col,
   Descriptions,
@@ -207,6 +208,19 @@ const COLUMNS = [
 ];
 
 export default function StrategyLibraryPage() {
+  const [templates, setTemplates] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [draftName, setDraftName] = useState("");
+  const createDraft = async () => {
+    try {
+      await api.post("/api/strategies?status=draft", { ...selected.config, name: draftName.trim() });
+      message.success("已创建策略草稿");
+      setSelected(null);
+      setDraftName("");
+    } catch (error) {
+      message.error(errorText(error));
+    }
+  };
   const [payload, setPayload] = useState(null);
   const [params, setParams] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -215,6 +229,7 @@ export default function StrategyLibraryPage() {
   const [query, setQuery] = useState("");
 
   useEffect(() => {
+    api.get("/api/strategy-templates").then(setTemplates).catch((error) => message.error(errorText(error)));
     setLoading(true);
     Promise.all([api.get("/api/strategy-library"), api.get("/api/strategy/params")])
       .then(([library, paramRows]) => {
@@ -234,6 +249,23 @@ export default function StrategyLibraryPage() {
 
   return (
     <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+      <Card title="从模板创建策略">
+        <Space wrap>
+          <Select placeholder="选择模板" style={{ width: 240 }} value={selected?.name}
+            options={templates.map(item => ({
+              value: item.name,
+              label: item.name + (item.missing.length ? " · 待新增 " + item.missing.join("、") : " · " + item.style),
+              disabled: !item.config,
+            }))}
+            onChange={name => {
+              const item = templates.find(entry => entry.name === name);
+              setSelected(item);
+              setDraftName(item.config.name);
+            }} />
+          <Input placeholder="新策略名称" value={draftName} onChange={event => setDraftName(event.target.value)} />
+          <Button disabled={!selected?.config || !draftName.trim()} onClick={createDraft}>创建草稿</Button>
+        </Space>
+      </Card>
       <Card>
         <Row gutter={16}>
           <Col span={4}>

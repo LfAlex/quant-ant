@@ -140,7 +140,11 @@ def next_day(conn, strategy_id, cutoff, *, start=None):
         """
         SELECT trade_date,symbol,realized,candidate_reason FROM next_day_confirm
         WHERE strategy_id=%s AND trade_date<%s AND trade_date>=%s AND realized IS NOT NULL
-        AND (realized->>'next_date')::date<=%s
+        AND EXISTS (
+            SELECT 1 FROM trade_calendar d
+            WHERE d.is_open AND d.cal_date>trade_date AND d.cal_date<=%s
+              AND realized->>'next_date'=to_char(d.cal_date,'YYYY-MM-DD')
+        )
         ORDER BY trade_date DESC,symbol LIMIT 100
         """,
         (strategy_id, cutoff, start or date.min, cutoff),

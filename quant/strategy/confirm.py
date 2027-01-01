@@ -14,13 +14,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from itertools import product
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 from psycopg.connection import Connection
 
 from quant.core.jsonutil import jsonable
+from quant.core.numeric import numeric_series
 from quant.strategy.config import ConfirmRules, StrategyConfig
 from quant.strategy.engine import Signal
 
@@ -79,9 +80,9 @@ def derive_conditions(
             f"历史候选样本 {len(frame)} 条，少于最小样本 {rules.min_history_samples}"
         )
 
-    gap = _numeric(frame["open_gap"])
-    money = _numeric(frame["money_rate"])
-    returns = _numeric(frame["next_return"])
+    gap = numeric_series(frame["open_gap"])
+    money = numeric_series(frame["money_rate"])
+    returns = numeric_series(frame["next_return"])
     hold = frame["intraday_hold"].fillna(False).astype(bool)
 
     gap_low, gap_high = rules.open_gap_bounds
@@ -115,7 +116,7 @@ def derive_conditions(
         _, condition, mask = best
         meets_min = True
 
-    selected = returns[mask]
+    selected = cast(pd.Series, returns.loc[mask])
     sample_n = int(mask.sum())
     hit_rate = float((selected > 0).mean()) if sample_n else float("nan")
     stats: dict[str, Any] = {
@@ -140,8 +141,8 @@ def derive_conditions(
 def condition_mask(frame: pd.DataFrame, conditions: Mapping[str, Any]) -> pd.Series:
     """按已存条件计算通过掩码；缺字段按未通过处理。"""
     low, high = (float(value) for value in conditions["open_gap_range"])
-    gap = _numeric(frame["open_gap"])
-    money = _numeric(frame["money_rate"])
+    gap = numeric_series(frame["open_gap"])
+    money = numeric_series(frame["money_rate"])
     mask = gap.between(low, high) & (money >= float(conditions["money_rate_min"]))
     if bool(conditions.get("intraday_confirm", True)):
         mask &= frame["intraday_hold"].fillna(False).astype(bool)
@@ -215,13 +216,12 @@ def next_day_outcomes(
         candidates = by_symbol.get(symbol)
         if candidates is None:
             continue
-        group = group.sort_values("date")
+        group = cast(pd.DataFrame, group).sort_values("date")
         dates = list(group["date"])
-        opens = _numeric(group["hfq_open"]).to_numpy(dtype=float)
-        closes = _numeric(group["hfq_close"]).to_numpy(dtype=float)
-        amounts = _numeric(group["amount"]).to_numpy(dtype=float)
-        for record in candidates.itertuples(index=False):
-            signal_date = record.trade_date
+        opens = numeric_series(group["hfq_open"]).to_numpy(dtype=float)
+        closes = numeric_series(group["hfq_close"]).to_numpy(dtype=float)
+        amounts = numeric_series(group["amount"]).to_numpy(dtype=float)
+        for signal_date in candidates["trade_date"]:
             pos = bisect_right(dates, signal_date) - 1
             if pos < 0 or dates[pos] != signal_date or pos + 1 >= len(dates):
                 continue
@@ -337,13 +337,16 @@ def process_confirm_day(
         signals = _load_signal_history(conn, strategy_id, start, trade_date)
         outcomes = next_day_outcomes(signals, prices)
         outcome_by_key = {
-            (row.trade_date, row.symbol): row._asdict() for row in outcomes.itertuples(index=False)
+            (row["trade_date"], row["symbol"]): row for row in outcomes.to_dict(orient="records")
         }
 
         backfilled[name] = _backfill_pending(conn, strategy_id, start, trade_date, outcome_by_key)
 
         realized = (
-            outcomes[outcomes["next_date"].map(lambda value: value <= trade_date)]
+            cast(
+                pd.DataFrame,
+                outcomes.loc[outcomes["next_date"].map(lambda value: value <= trade_date), :],
+            )
             if not outcomes.empty
             else outcomes
         )
@@ -554,15 +557,11 @@ def _bounded_quantiles(
 
 
 def _history_as_of(frame: pd.DataFrame) -> str | None:
-    if "next_date" in frame.columns and not frame["next_date"].isna().all():
+    if "next_date" in frame.columns and not bool(frame["next_date"].isna().all()):
         return _iso_date(frame["next_date"].max())
-    if "trade_date" in frame.columns and not frame["trade_date"].isna().all():
+    if "trade_date" in frame.columns and not bool(frame["trade_date"].isna().all()):
         return _iso_date(frame["trade_date"].max())
     return None
-
-
-def _numeric(series: Any) -> pd.Series:
-    return pd.to_numeric(series, errors="coerce")
 
 
 def _positive(value: Any) -> bool:

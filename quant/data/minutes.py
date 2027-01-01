@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -204,9 +204,9 @@ def ingest_minute_bars(
             if bars.empty:
                 return symbol, 0, "empty", []
             if lower is not None:
-                bars = bars[bars["datetime"] >= lower]
+                bars = cast(pd.DataFrame, bars[bars["datetime"] >= lower])
             if upper is not None:
-                bars = bars[bars["datetime"] <= upper]
+                bars = cast(pd.DataFrame, bars[bars["datetime"] <= upper])
             if bars.empty:
                 return symbol, 0, "out-of-window", []
             store.write(bars)

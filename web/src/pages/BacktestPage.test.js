@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSymbolStatsFromTrades,
+  costReplayRequest,
   describeExitRules,
   filterBacktestRuns,
   formatExitReasons,
@@ -15,6 +16,26 @@ const runs = [
   { run_id: 2, strategy_id: 61, strategy_name: "策略 B", status: "running" },
   { run_id: 3, strategy_id: 60, strategy_name: "策略 A", status: "failed" },
 ];
+
+describe("历史成本重跑", () => {
+  const params = { cost_model: { version: "v1" }, fee: 1, slippage: 0.02, all_market: true };
+  it("仅传来源编号，保留股票池且不覆盖旧成本", () => {
+    const request = costReplayRequest({ ...runs[0], params });
+    expect(request).toMatchObject({ strategy_id: 60, cost_source_run_id: 1, all_market: true, confirm: true });
+    expect(request).not.toHaveProperty("fee");
+    expect(request).not.toHaveProperty("slippage");
+    for (const scope of [{ symbols: ["600000.SH"] }, { universe_index: "000300.SH" }]) {
+      const scoped = costReplayRequest({ ...runs[0], params: { ...params, ...scope } });
+      expect(scoped).toMatchObject(scope);
+      expect(scoped).not.toHaveProperty("all_market");
+    }
+  });
+  it("不为缺少快照、范围或未完成的记录创建请求", () => {
+    expect(costReplayRequest(runs[0])).toBeNull();
+    expect(costReplayRequest({ ...runs[0], params: { ...params, all_market: false } })).toBeNull();
+    expect(costReplayRequest({ ...runs[1], params })).toBeNull();
+  });
+});
 
 describe("filterBacktestRuns", () => {
   it("returns all runs when no filter is selected", () => {

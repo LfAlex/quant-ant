@@ -12,11 +12,12 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 
+from quant.core.numeric import normalized_dates, numeric_series
 from quant.factor.engine import FactorData, register_factor_decorator
 
 STATE_LABELS = {
@@ -32,7 +33,7 @@ _GROWTH_PREFIXES = ("300", "301", "688", "689")
 
 def _normalize(frame: pd.DataFrame) -> pd.DataFrame:
     out = frame.copy()
-    out.index = pd.DatetimeIndex(pd.to_datetime(out.index)).normalize()
+    out.index = normalized_dates(pd.to_datetime(out.index))
     out.columns = out.columns.astype(str)
     return out.sort_index()
 
@@ -92,7 +93,7 @@ def limit_flags(
     pool = data.limit_pool
     if pool is not None and not pool.empty:
         pool = pool.copy()
-        pool["trade_date"] = pd.DatetimeIndex(pd.to_datetime(pool["trade_date"])).normalize()
+        pool["trade_date"] = normalized_dates(pd.to_datetime(pool["trade_date"]))
         pool["symbol"] = pool["symbol"].astype(str)
         for dt, rows in pool.groupby("trade_date"):
             if dt not in height.index:
@@ -117,15 +118,17 @@ def _state(heights: pd.DataFrame) -> pd.DataFrame:
     return state
 
 
-def _pool_break_rate(data: FactorData, index: pd.DatetimeIndex) -> pd.Series:
+def _pool_break_rate(data: FactorData, index: pd.Index) -> pd.Series:
     pool = data.limit_pool
     if pool is None or pool.empty:
         return pd.Series(np.nan, index=index, dtype=float)
     frame = pool.copy()
-    frame["trade_date"] = pd.DatetimeIndex(pd.to_datetime(frame["trade_date"])).normalize()
-    counts = frame.groupby(["trade_date", "pool_type"]).size().unstack(fill_value=0)
-    zt = counts.get("zt", pd.Series(0, index=counts.index, dtype=float))
-    zb = counts.get("zb", pd.Series(0, index=counts.index, dtype=float))
+    frame["trade_date"] = normalized_dates(pd.to_datetime(frame["trade_date"]))
+    counts = cast(
+        pd.DataFrame, frame.groupby(["trade_date", "pool_type"]).size().unstack(fill_value=0)
+    )
+    counts = counts.reindex(columns=["zt", "zb"], fill_value=0)
+    zt, zb = counts["zt"], counts["zb"]
     total = zt + zb
     rate = (zb / total.replace(0, np.nan)).reindex(index)
     return rate.astype(float)
@@ -167,7 +170,7 @@ def emotion_series(data: FactorData) -> pd.DataFrame:
     pool = data.limit_pool
     if pool is not None and not pool.empty:
         frame = pool.copy()
-        frame["trade_date"] = pd.DatetimeIndex(pd.to_datetime(frame["trade_date"])).normalize()
+        frame["trade_date"] = normalized_dates(pd.to_datetime(frame["trade_date"]))
         for dt, rows in frame.groupby("trade_date"):
             if dt not in index:
                 continue
@@ -176,16 +179,14 @@ def emotion_series(data: FactorData) -> pd.DataFrame:
             zt_count.loc[dt] = float(len(zt_rows))
             zb_count.loc[dt] = float(len(zb_rows))
             if not zt_rows.empty:
-                max_height.loc[dt] = float(
-                    pd.to_numeric(zt_rows["consec_boards"], errors="coerce").max()
-                )
+                max_height.loc[dt] = float(numeric_series(zt_rows["consec_boards"]).max())
 
     def _pct_rank(values: pd.Series) -> pd.Series:
         def rank(window: np.ndarray) -> float:
             last = window[-1]
             return float((window < last).mean() + 0.5 * (window == last).mean())
 
-        return values.rolling(250, min_periods=1).apply(rank, raw=True)
+        return cast(pd.Series, values.rolling(250, min_periods=1).apply(rank, raw=True))
 
     count_pct = _pct_rank(zt_count)
     height_pct = _pct_rank(max_height)
@@ -253,7 +254,7 @@ def limit_up_state(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     if heights.empty:
         return pd.DataFrame()
     state = _state(heights)
-    if not state.notna().any().any():
+    if not state.notna().to_numpy().any():
         return pd.DataFrame()
     return state
 
@@ -329,12 +330,12 @@ def seal_quality(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
         data.extra["seal_quality_degraded"] = True
         return result
 
-    frame = pool[pool["pool_type"] == "zt"].copy()
-    frame["trade_date"] = pd.DatetimeIndex(pd.to_datetime(frame["trade_date"])).normalize()
+    frame = cast(pd.DataFrame, pool.loc[pool["pool_type"] == "zt", :]).copy()
+    frame["trade_date"] = normalized_dates(pd.to_datetime(frame["trade_date"]))
     for column in ("seal_rate", "seal_amount", "circ_mv"):
         if column not in frame.columns:
             frame[column] = np.nan
-    degraded = frame["seal_rate"].isna().all() and frame["seal_amount"].isna().all()
+    degraded = bool(frame[["seal_rate", "seal_amount"]].isna().to_numpy().all())
     for _, row in frame.iterrows():
         dt = row["trade_date"]
         symbol = str(row["symbol"])

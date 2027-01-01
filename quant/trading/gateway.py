@@ -349,18 +349,31 @@ class PaperGateway:
             if column not in df.columns:
                 df[column] = df["close"] if column != "volume" else 0
             df[column] = pd.to_numeric(df[column], errors="coerce")
-        for row in df.itertuples(index=False):
+        columns = [
+            "trade_date",
+            "symbol",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "pre_close",
+            "is_suspended",
+            "is_delisting",
+        ]
+        rows = df.reindex(columns=columns, fill_value=False).itertuples(index=False, name=None)
+        for day, symbol, opening, high, low, close, volume, pre_close, suspended, delisting in rows:
             bar = BarData(
-                trade_date=row.trade_date,
-                symbol=row.symbol,
-                open=_dec(row.open),
-                high=_dec(row.high),
-                low=_dec(row.low),
-                close=_dec(row.close),
-                volume=int(row.volume or 0),
-                pre_close=_dec(row.pre_close),
-                is_suspended=bool(getattr(row, "is_suspended", False)),
-                is_delisting=bool(getattr(row, "is_delisting", False)),
+                trade_date=day,
+                symbol=symbol,
+                open=_dec(opening),
+                high=_dec(high),
+                low=_dec(low),
+                close=_dec(close),
+                volume=int(volume or 0),
+                pre_close=_dec(pre_close),
+                is_suspended=bool(suspended),
+                is_delisting=bool(delisting),
             )
             self._bars[(bar.trade_date, bar.symbol)] = bar
 

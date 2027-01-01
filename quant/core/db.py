@@ -24,3 +24,10 @@ def get_conn() -> Iterator[Connection]:
         raise
     finally:
         conn.close()
+
+
+def require_row[Row](row: Row | None) -> Row:
+    """Enforce the single-row contract for aggregates and INSERT ... RETURNING."""
+    if row is None:
+        raise RuntimeError("数据库未返回预期记录")
+    return row

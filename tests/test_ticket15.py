@@ -526,3 +526,44 @@ def test_deterministic_calculation():
     df2 = pd.DataFrame(data2)
 
     assert compute_dataframe_hash(df1) == compute_dataframe_hash(df2)
+
+
+def test_replay_pins_requested_lineage_and_definition(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from quant.data_correction import replay_with_correction
+
+    day = date(2024, 1, 15)
+    prices = pd.DataFrame({"A": [10.0, 12.0, 15.0]}, index=pd.date_range(end=day, periods=3))
+    expected = prices.pct_change(1, fill_method=None)
+    conn, cursor = _make_mock_conn()
+    cursor.fetchone.return_value = (
+        "momentum_20",
+        1,
+        day,
+        "{}",
+        "{}",
+        compute_dataframe_hash(prices),
+        compute_dataframe_hash(expected),
+        datetime.now(),
+    )
+
+    def version(db, name, number):
+        assert db is conn and name == "momentum_20" and number == 1
+        return SimpleNamespace(
+            spec={"func_name": "quant.factor.factors.momentum.momentum_20", "params": {"window": 1}}
+        )
+
+    monkeypatch.setattr("quant.replay.get_factor_version", version)
+    monkeypatch.setattr(
+        "quant.data_correction.get_settings", lambda: SimpleNamespace(data_dir=tmp_path)
+    )
+    output, consistent = replay_with_correction(conn, "momentum_20", day, prices, target_version=1)
+    assert consistent
+    pd.testing.assert_frame_equal(output, expected)
+    assert 1 in cursor.execute.call_args.args[1]
+    cursor.fetchone.return_value = None
+    with pytest.raises(ValueError, match="v2"):
+        replay_with_correction(conn, "momentum_20", day, prices, target_version=2)

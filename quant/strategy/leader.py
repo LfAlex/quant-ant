@@ -9,8 +9,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
+from typing import cast
 
 import pandas as pd
+
+from quant.core.numeric import normalized_dates
 
 
 @dataclass(frozen=True)
@@ -36,12 +39,12 @@ def _latest_members(members: pd.DataFrame, trade_date: date) -> pd.DataFrame:
     frame["snap_date"] = pd.to_datetime(frame["snap_date"]).dt.normalize()
     frame["symbol"] = frame["symbol"].astype(str)
     frame["concept_name"] = frame["concept_name"].astype(str)
-    target = pd.Timestamp(trade_date).normalize()
-    available = frame[frame["snap_date"] <= target]
+    target = cast(pd.Timestamp, pd.Timestamp(trade_date)).normalize()
+    available = cast(pd.DataFrame, frame.loc[frame["snap_date"] <= target, :])
     if available.empty:
         return frame.iloc[0:0]
     latest = available["snap_date"].max()
-    return available[available["snap_date"] == latest]
+    return cast(pd.DataFrame, available.loc[available["snap_date"] == latest, :])
 
 
 def build_leader_pool(
@@ -65,12 +68,15 @@ def build_leader_pool(
     if snapshot.empty:
         return []
 
-    stamp = pd.Timestamp(trade_date).normalize()
-    dates = pd.DatetimeIndex(pd.to_datetime(list(strength.index))).normalize()
+    stamp = cast(pd.Timestamp, pd.Timestamp(trade_date)).normalize()
+    dates = normalized_dates(pd.to_datetime(list(strength.index)))
     if stamp not in dates:
         return []
-    strength_row = pd.Series(strength.iloc[int(dates.get_loc(stamp))], dtype=float)
-    rank_row = pd.Series(rank.iloc[int(dates.get_loc(stamp))], dtype=float)
+    if not dates.is_unique:
+        raise ValueError("板块强度存在重复交易日")
+    position = int(dates.get_indexer([stamp])[0])
+    strength_row = pd.Series(strength.iloc[position], dtype=float)
+    rank_row = pd.Series(rank.iloc[position], dtype=float)
     strength_row.index = strength_row.index.astype(str)
     rank_row.index = rank_row.index.astype(str)
 
@@ -80,16 +86,17 @@ def build_leader_pool(
         values = strength_row.reindex(group["symbol"]).dropna()
         if values.empty:
             continue
-        sectors.append((concept, float(values.mean())))
+        sectors.append((str(concept), float(values.mean())))
     sectors.sort(key=lambda item: item[1], reverse=True)
 
     for concept, sector_score in sectors[: max(0, top_sectors)]:
         group = snapshot[snapshot["concept_name"] == concept]
         ranked = rank_row.reindex(group["symbol"]).dropna().sort_values(ascending=False)
-        leaders = list(ranked.index[: max(0, leaders_per_sector)])
+        symbols = list(map(str, ranked.index))
+        leaders = symbols[: max(0, leaders_per_sector)]
         for symbol in leaders:
             _keep(candidates, symbol, "leader", concept, sector_score, rank_row)
-        diffusion = [symbol for symbol in ranked.index if symbol not in leaders]
+        diffusion = [symbol for symbol in symbols if symbol not in leaders]
         for symbol in diffusion[: max(0, diffusion_per_sector)]:
             _keep(candidates, symbol, "diffusion", concept, sector_score, rank_row)
 

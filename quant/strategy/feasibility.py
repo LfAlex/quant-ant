@@ -23,6 +23,7 @@ from typing import Any
 
 import pandas as pd
 
+from quant.core.numeric import numeric_series
 from quant.strategy.config import StrategyConfig
 from quant.strategy.filters import apply_filters
 
@@ -365,7 +366,7 @@ def sweep_threshold_feasibility(
         raw = factor_day.get(name)
         if raw is None:
             continue
-        series = pd.to_numeric(raw, errors="coerce").reindex(meta_day.index)
+        series = numeric_series(raw).reindex(meta_day.index)
         observed = series.dropna()
         levels = {round(float(current), 6)}
         levels.update(
@@ -435,7 +436,7 @@ def assess_threshold_feasibility(
 
     for name, op, threshold in specs:
         raw = factor_day.get(name)
-        series = None if raw is None else pd.to_numeric(raw, errors="coerce").reindex(index)
+        series = None if raw is None else numeric_series(raw).reindex(index)
         label = f"{name}{op}{threshold:g}"
         if series is None or not bool(series.notna().any()):
             if series is None:

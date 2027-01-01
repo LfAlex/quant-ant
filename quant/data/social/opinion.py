@@ -14,7 +14,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, LiteralString
 
 from psycopg.connection import Connection
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -336,7 +336,7 @@ def _load_candidates(
     limit: int,
     min_chars: int,
 ) -> list[tuple[str, str, str]]:
-    clauses = [
+    clauses: list[LiteralString] = [
         "detail_status = 'ok'",
         "COALESCE(char_length(body), 0) >= %s",
     ]

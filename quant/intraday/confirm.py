@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -698,7 +698,7 @@ class ConfirmExecutor:
         if bars is None or bars.empty:
             return empty_minute_frame()
         prepared = normalize_minute_frame(bars)
-        prepared = prepared[prepared["datetime"].dt.date == trade_date]
+        prepared = cast(pd.DataFrame, prepared[prepared["datetime"].dt.date == trade_date])
         return resample_bars(prepared, self.params.frequency)
 
 

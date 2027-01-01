@@ -114,6 +114,7 @@ def db(pg: psycopg.Connection) -> Iterator[psycopg.Connection]:
 @pytest.fixture()
 def client(db: psycopg.Connection, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("QUANT_RESEARCH_AI_ENABLED", "true")
+    monkeypatch.setenv("QUANT_RESEARCH_PUBLISH_ENABLED", "true")
     get_settings.cache_clear()
     app = create_app(repo=SimpleNamespace())
 
@@ -313,6 +314,26 @@ def _active(db: psycopg.Connection) -> tuple[int, dict[str, Any], str]:
         row = cur.fetchone()
     assert row is not None
     return int(row[0]), dict(row[1]), str(row[2])
+
+
+def test_switch_drill(db, client, monkeypatch):
+    headers = _headers("alice")
+    monkeypatch.setenv("QUANT_RESEARCH_AI_ENABLED", "false")
+    get_settings.cache_clear()
+    assert client.get("/api/lab/campaigns", headers=headers).status_code == 503
+    monkeypatch.setenv("QUANT_RESEARCH_AI_ENABLED", "true")
+    monkeypatch.setenv("QUANT_RESEARCH_PUBLISH_ENABLED", "false")
+    monkeypatch.setenv("QUANT_RESEARCH_MODEL_ENABLED", "false")
+    get_settings.cache_clear()
+    ids = _setup(db, client)
+    body = {"snapshot_id": ids["snapshot_id"], "trial_id": ids["trial_id"]}
+    assert client.post("/api/lab/publish/preview", headers=headers, json=body).status_code == 200
+    response = client.post("/api/lab/publish", headers=headers, json={**body, "approval_id": 1})
+    assert response.status_code == 403
+    monkeypatch.setenv("QUANT_RESEARCH_AI_ENABLED", "false")
+    get_settings.cache_clear()
+    assert client.get("/api/lab/campaigns", headers=headers).status_code == 503
+    assert db.execute("SELECT count(*) FROM publish_record").fetchone()[0] == 0
 
 
 def test_preview_approval_publish_and_list(db: psycopg.Connection, client: TestClient) -> None:

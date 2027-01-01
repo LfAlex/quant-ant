@@ -51,7 +51,7 @@ export default function MaSettingsButton({ value = DEFAULT_MA_WINDOWS, onChange 
         okText="应用"
         cancelText="取消"
         getContainer={focusModalContainer}
-        destroyOnClose
+        destroyOnHidden
       >
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
           <Typography.Text type="secondary">

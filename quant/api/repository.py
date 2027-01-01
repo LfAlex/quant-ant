@@ -13,10 +13,11 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, LiteralString, Protocol, cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -24,6 +25,8 @@ from psycopg.errors import ForeignKeyViolation, UniqueViolation
 from psycopg.rows import dict_row
 
 from quant.api.review_cache import review_cached, review_version
+from quant.backtest import cost_snapshot
+from quant.backtest.cost_budget import cost_budget
 from quant.backtest.hit_tracking import hit_rate_summary, hit_rate_timeseries
 from quant.backtest.market_rules import load_rule_book
 from quant.backtest.strategy_runner import (
@@ -33,7 +36,7 @@ from quant.backtest.strategy_runner import (
 )
 from quant.brief import build_daily_brief
 from quant.core.config import get_settings
-from quant.core.db import connect
+from quant.core.db import connect, require_row
 from quant.core.jsonutil import jsonable
 from quant.core.logger import logger
 from quant.data.adjust import AdjustModeForbidden
@@ -193,6 +196,7 @@ class Repository(Protocol):
     def list_strategies(
         self,
         status: str | None = None,
+        owner_id: int | None = None,
         *,
         origin: str | None = None,
         last_editor: str | None = None,
@@ -201,27 +205,29 @@ class Repository(Protocol):
 
     def strategy_library(self) -> dict[str, Any]: ...
 
-    def get_strategy(self, strategy_id: int) -> dict[str, Any]: ...
+    def get_strategy(self, strategy_id: int, owner_id: int | None = None) -> dict[str, Any]: ...
 
-    def create_strategy(self, data: Mapping[str, Any], status: str = "draft") -> dict[str, Any]: ...
+    def create_strategy(
+        self, data: Mapping[str, Any], status: str = "draft", owner_id: int | None = None
+    ) -> dict[str, Any]: ...
 
     def save_strategy(
         self,
         strategy_id: int,
         data: Mapping[str, Any],
         status: str | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]: ...
 
     def clone_strategy(
-        self,
-        strategy_id: int,
-        new_name: str,
-        status: str = "draft",
+        self, strategy_id: int, new_name: str, status: str = "draft", owner_id: int | None = None
     ) -> dict[str, Any]: ...
 
-    def update_strategy_status(self, strategy_id: int, status: str) -> dict[str, Any]: ...
+    def update_strategy_status(
+        self, strategy_id: int, status: str, owner_id: int | None = None
+    ) -> dict[str, Any]: ...
 
-    def delete_strategy(self, strategy_id: int) -> None: ...
+    def delete_strategy(self, strategy_id: int, owner_id: int | None = None) -> None: ...
 
     def signals(
         self,
@@ -264,9 +270,7 @@ class Repository(Protocol):
     ) -> dict[str, Any]: ...
 
     def list_backtest_runs(
-        self,
-        strategy_id: int | None = None,
-        limit: int = 50,
+        self, strategy_id: int | None = None, limit: int = 50, owner_id: int | None = None
     ) -> list[dict[str, Any]]: ...
 
     def submit_backtest(
@@ -276,9 +280,10 @@ class Repository(Protocol):
         *,
         parent_task_id: int | None = None,
         existing_task_id: int | None = None,
+        owner_id: int | None = None,
     ) -> dict[str, Any]: ...
 
-    def backtest_report(self, run_id: int) -> dict[str, Any]: ...
+    def backtest_report(self, run_id: int, owner_id: int | None = None) -> dict[str, Any]: ...
 
     def replay(self, trade_date: date) -> dict[str, Any]: ...
 
@@ -389,17 +394,21 @@ class Repository(Protocol):
         owner_id: int | None = None,
     ) -> dict[str, Any]: ...
 
-    def get_kline_training_career(self) -> dict[str, Any]: ...
+    def get_kline_training_career(self, owner_key: str = "local") -> dict[str, Any]: ...
 
     def create_kline_training(
         self,
         period: Literal["day", "week", "month"] = "day",
         total_bars: Literal[60, 90, 150] = 150,
         ma_windows: tuple[int, ...] | None = None,
+        owner_key: str = "local",
     ) -> dict[str, Any]: ...
 
     def list_kline_training(
-        self, status: Literal["active", "finished"] | None = None, limit: int = 50
+        self,
+        status: Literal["active", "finished"] | None = None,
+        limit: int = 50,
+        owner_key: str | None = None,
     ) -> list[dict[str, Any]]: ...
 
     def get_kline_training(
@@ -407,6 +416,7 @@ class Repository(Protocol):
         session_id: str,
         period: TrainingPeriod | None = None,
         ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_kline_training_bars(
@@ -417,6 +427,7 @@ class Repository(Protocol):
         limit: int,
         period: TrainingPeriod | None = None,
         ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_kline_training_chips(
@@ -425,6 +436,7 @@ class Repository(Protocol):
         period: TrainingPeriod,
         cursor: int,
         window: int = 120,
+        owner_key: str | None = None,
     ) -> dict[str, Any]: ...
 
     def act_kline_training(
@@ -435,6 +447,7 @@ class Repository(Protocol):
         period: TrainingPeriod | None = None,
         position: Literal["full", "half", "third", "quarter"] = "full",
         ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
     ) -> dict[str, Any]: ...
 
     def finish_kline_training(
@@ -443,6 +456,7 @@ class Repository(Protocol):
         expected_revision: int,
         period: TrainingPeriod | None = None,
         ma_windows: tuple[int, ...] | None = None,
+        owner_key: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_stock_drawings(
@@ -886,7 +900,7 @@ class PgRepository:
                     """,
                     (str(strategy_id), str(strategy_id)),
                 )
-                if bool(cur.fetchone()[0]):
+                if bool(require_row(cur.fetchone())[0]):
                     raise Conflict(f"策略 {strategy_id} 仍被任务配置或活动回测引用，不能删除")
             try:
                 deleted = delete_strategy(conn, strategy_id)
@@ -1037,7 +1051,7 @@ class PgRepository:
         q: str | None = None,
         origin: str | None = None,
     ) -> list[dict[str, Any]]:
-        conditions: list[str] = []
+        conditions: list[LiteralString] = []
         params: list[Any] = []
         if category:
             conditions.append("category = %s")
@@ -1234,7 +1248,7 @@ class PgRepository:
             "FROM backtest_run r "
             "LEFT JOIN strategy_config s ON s.strategy_id = r.strategy_id "
         )
-        clauses: list[str] = []
+        clauses: list[LiteralString] = []
         params: list[Any] = []
         if strategy_id is not None:
             clauses.append("r.strategy_id = %s")
@@ -1261,6 +1275,7 @@ class PgRepository:
         owner_id: int | None = None,
     ) -> dict[str, Any]:
         payload = dict(overrides or {})
+        cost_source = payload.pop("cost_source_run_id", None)
         rebalance = str(payload.pop("rebalance", "monthly"))
         adjust = payload.pop("adjust", None)
         if adjust not in (None, "hfq"):
@@ -1282,7 +1297,35 @@ class PgRepository:
                 )
             except (TypeError, ValueError) as exc:
                 raise ValueError(str(exc)) from exc
-            rule_book = load_rule_book(conn)
+            if cost_source is not None:
+                if any(payload.get(key) is not None for key in cost_snapshot.FIELDS):
+                    raise ValueError("引用历史成本版本时不能覆盖成本参数")
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT params FROM backtest_run WHERE run_id=%s AND strategy_id=%s "
+                        "AND status='done'",
+                        (cost_source, strategy_id),
+                    )
+                    source = cur.fetchone()
+                if not source:
+                    raise ValueError("该策略版本没有对应的已完成回测")
+                settings = cost_snapshot.restore(
+                    settings, _mapping(source[0]).get("cost_model") or {}
+                )
+                rule_book = settings.rule_book
+                assert rule_book is not None
+            else:
+                rule_book = load_rule_book(conn)
+                settings = replace(settings, rule_book=rule_book)
+            policy = get_settings()
+            budget = cost_budget(
+                settings,
+                rule_book,
+                stored.config.selection.top_n,
+                rebalance,
+                policy.backtest_cost_limit,
+                strict=policy.backtest_cost_strict,
+            )
             run_params = _run_params(
                 settings,
                 rebalance,
@@ -1290,6 +1333,9 @@ class PgRepository:
                 universe_index=universe_index,
                 rule_set_hash=rule_book.hash,
             )
+            run_params["cost_budget"] = budget
+            if cost_source is not None:
+                run_params["cost_source_run_id"] = cost_source
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO backtest_run (strategy_id, params, status) "
@@ -1334,6 +1380,9 @@ class PgRepository:
         if run_id < 0:
             raise RuntimeError("backtest_run 插入未返回 run_id")
         thread_kwargs: dict[str, Any] = {"symbols": symbols}
+        thread_kwargs["budget"] = budget
+        if cost_source is not None:
+            thread_kwargs["cost_source_run_id"] = cost_source
         if universe_index is not None:
             thread_kwargs["universe_index"] = universe_index
         thread = threading.Thread(
@@ -1345,6 +1394,8 @@ class PgRepository:
         )
         thread.start()
         result = {"run_id": run_id, "status": "running"}
+        if budget["exceeded"]:
+            result["cost_budget"] = budget
         if task_id is not None:
             result["task_id"] = task_id
         return result
@@ -1358,9 +1409,15 @@ class PgRepository:
         task_id: int | None = None,
         *,
         symbols: Sequence[str] | None = None,
+        budget: dict[str, Any] | None = None,
+        cost_source_run_id: int | None = None,
         universe_index: str | None = None,
     ) -> None:
         params = _run_params(settings, rebalance, symbols=symbols, universe_index=universe_index)
+        if budget is not None:
+            params["cost_budget"] = budget
+        if cost_source_run_id is not None:
+            params["cost_source_run_id"] = cost_source_run_id
         strategy_name: str | None = None
         try:
             with self._connection() as conn:
@@ -1368,24 +1425,22 @@ class PgRepository:
                 if stored is None:
                     raise NotFound(f"策略 {strategy_id} 不存在")
                 strategy_name = stored.name
-                rule_book = load_rule_book(conn)
+                rule_book = settings.rule_book or load_rule_book(conn)
                 params["rule_set_hash"] = rule_book.hash
+                params["cost_model"] = cost_snapshot.freeze(settings, rule_book)
                 backend = DefaultBackend(conn, self.data_dir)
-                if symbols is None and universe_index is None:
-                    panels, meta, bars, benchmark = backend.backtest_inputs(
-                        stored.config, settings.start, settings.end
-                    )
-                elif symbols is None:
-                    panels, meta, bars, benchmark = backend.backtest_inputs(
-                        stored.config,
-                        settings.start,
-                        settings.end,
-                        universe_index=universe_index,
-                    )
-                else:
-                    panels, meta, bars, benchmark = backend.backtest_inputs(
-                        stored.config, settings.start, settings.end, symbols=symbols
-                    )
+                scope: dict[str, Any] = {}
+                if symbols is not None:
+                    scope["symbols"] = symbols
+                if universe_index is not None:
+                    scope["universe_index"] = universe_index
+                versions = (getattr(stored, "lineage", None) or {}).get("factor_versions") or {}
+                if any(v > 1 for v in versions.values()):
+                    scope["factor_versions"] = versions
+                    params["factor_versions"] = versions
+                panels, meta, bars, benchmark = backend.backtest_inputs(
+                    stored.config, settings.start, settings.end, **scope
+                )
                 _apply_universe_params(params, bars.attrs.get("universe"))
                 strategy = ConfigurableStrategy(
                     stored.config,
@@ -1398,7 +1453,7 @@ class PgRepository:
                         "WHERE strategy_id = %s AND status = 'done'",
                         (strategy_id,),
                     )
-                    prior_trials = int(cur.fetchone()[0])
+                    prior_trials = int(require_row(cur.fetchone())[0])
             should_cancel: Callable[[], bool] | None = None
             on_progress: Callable[[int, int, str], None] | None = None
             if task_id is not None:
@@ -1426,6 +1481,7 @@ class PgRepository:
             )
             payload = cast(dict[str, Any], jsonable(result.to_dict()))
             payload["universe"] = bars.attrs.get("universe")
+            payload["cost_model"] = params["cost_model"]
             n_trials = prior_trials + 1
             if n_trials >= 2:
                 from quant.backtest.multiple_testing import dsr as deflated_sharpe_ratio
@@ -2042,7 +2098,7 @@ class PgRepository:
                 "SELECT owner_key FROM kline_training_session WHERE session_id = %s",
                 (session.session_id,),
             )
-            owner_key = cur.fetchone()[0]
+            owner_key = require_row(cur.fetchone())[0]
             cur.execute(
                 "INSERT INTO kline_training_career_account (owner_key) VALUES (%s) "
                 "ON CONFLICT (owner_key) DO NOTHING",
@@ -2054,7 +2110,7 @@ class PgRepository:
                 (owner_key,),
             )
             account_row = cur.fetchone()
-            balance_before, cycle_no = account_row
+            balance_before, cycle_no = require_row(account_row)
         existing = self._kline_training_settlement(conn, session.session_id)
         if existing is not None:
             return existing
@@ -2143,7 +2199,9 @@ class PgRepository:
         coverage_of = getattr(store, "coverage", None)
         if callable(coverage_of):
             try:
-                coverage = coverage_of(None) or {}
+                coverage = (
+                    cast(Callable[[None], dict[str, tuple[date, date]]], coverage_of)(None) or {}
+                )
             except Exception as exc:  # noqa: BLE001 - 覆盖查询失败退回随机候选
                 logger.warning("分钟缓存覆盖查询失败，按随机候选准备：{}", exc)
                 coverage = {}
@@ -2260,7 +2318,7 @@ class PgRepository:
                 "WHERE owner_key = %s FOR UPDATE",
                 (owner_key,),
             )
-            account_row = cur.fetchone()
+            account_row = require_row(cur.fetchone())
             cur.execute(
                 "SELECT session_id FROM kline_training_session "
                 "WHERE owner_key = %s AND status = 'active' LIMIT 1",
@@ -3055,7 +3113,7 @@ class PgRepository:
                 """,
                 (portfolio_id,),
             )
-            latest_trade_date = cur.fetchone()["latest_trade_date"]
+            latest_trade_date = require_row(cur.fetchone())["latest_trade_date"]
             cur.execute(
                 """
                 SELECT t.symbol,
@@ -3092,8 +3150,8 @@ class PgRepository:
         position_map = {item["symbol"]: item for item in positions}
         symbols: list[dict[str, Any]] = []
         for symbol, stat in stats.items():
-            position = position_map.get(symbol)
-            held = position is not None and int(position["quantity"]) > 0
+            position = position_map.get(symbol, {})
+            held = int(position.get("quantity", 0)) > 0
             realized = float(stat["realized_pnl"] or 0.0)
             open_pnl = None
             if held:
@@ -3200,7 +3258,7 @@ class PgRepository:
                 )
                 if cur.fetchone() is None:
                     raise NotFound(f"模拟组合 {portfolio_id} 不存在")
-            conditions = ["portfolio_id = %s"]
+            conditions: list[LiteralString] = ["portfolio_id = %s"]
             params: list[Any] = [portfolio_id]
             if start_date is not None:
                 conditions.append("trade_date >= %s")
@@ -3303,7 +3361,7 @@ class PgRepository:
         unread: bool = False,
         limit: int = 50,
     ) -> dict[str, Any]:
-        clauses: list[str] = []
+        clauses: list[LiteralString] = []
         params: list[Any] = []
         if kind:
             clauses.append("kind = %s")
@@ -3321,7 +3379,7 @@ class PgRepository:
             )
             rows = cur.fetchall()
             cur.execute("SELECT count(*) AS n FROM alert_event WHERE read_at IS NULL")
-            unread_count = int(cur.fetchone()["n"] or 0)
+            unread_count = int(require_row(cur.fetchone())["n"] or 0)
         return {"items": [_alert_row(dict(row)) for row in rows], "unread": unread_count}
 
     def mark_alert_read(self, alert_id: int) -> dict[str, Any]:
@@ -3344,7 +3402,7 @@ class PgRepository:
 
     def daily_brief(self, today: date | None = None) -> dict[str, Any]:
         with self._connection() as conn:
-            return build_daily_brief(conn, self.data_dir, today=today)
+            return build_daily_brief(conn, str(self.data_dir), today=today)
 
     def data_quality(self, today: date | None = None) -> dict[str, Any]:
         from quant.data.quality import collect_quality_report
@@ -3574,6 +3632,8 @@ def _run_params(
     }
     if rule_set_hash is not None:
         params["rule_set_hash"] = rule_set_hash
+    if settings.rule_book is not None:
+        params["cost_model"] = cost_snapshot.freeze(settings, settings.rule_book)
     return params
 
 
@@ -3808,6 +3868,10 @@ def _backtest_row(row: Sequence[Any]) -> dict[str, Any]:
             created_at.isoformat() if isinstance(created_at, (datetime, date)) else created_at
         ),
     }
+    if isinstance(data["params"].get("cost_model"), dict):
+        data["params"]["cost_model"] = {
+            key: value for key, value in data["params"]["cost_model"].items() if key != "rules"
+        }
     error = row[8] if len(row) > 8 else None
     if isinstance(metrics, Mapping) and metrics.get("error"):
         error = error or metrics["error"]

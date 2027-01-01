@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString, cast
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -136,7 +136,7 @@ def get_signals(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     trade_date = _as_date(args.get("date"))
     if trade_date is None:
         return ToolResult({"error": "date 缺失或不是 YYYY-MM-DD"}, [])
-    clauses = ["trade_date = %s"]
+    clauses: list[LiteralString] = ["trade_date = %s"]
     params: list[Any] = [trade_date]
     if args.get("strategy_id") is not None:
         clauses.append("strategy_id = %s")
@@ -231,7 +231,7 @@ def get_factor(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     ref = f"factor_value@{factor}@{trade_date.isoformat()}"
     if frame.empty:
         return ToolResult(None, [ref])
-    frame.index = pd.to_datetime(frame.index).date
+    frame.index = pd.Index(pd.DatetimeIndex(frame.index).to_series().dt.date)
     if trade_date not in frame.index:
         return ToolResult(None, [ref])
     series = frame.loc[trade_date].dropna()
@@ -274,11 +274,13 @@ def get_factor_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     ref = f"factor_value@{factor}@{end.isoformat()}"
     if frame.empty:
         return ToolResult([], [ref])
-    frame.index = pd.to_datetime(frame.index).date
+    frame.index = pd.Index(pd.DatetimeIndex(frame.index).to_series().dt.date)
     if symbol not in frame.columns:
         return ToolResult([], [ref])
     series = frame[symbol].dropna().tail(days)
-    rows = [{"date": day.isoformat(), "value": _num(value)} for day, value in series.items()]
+    rows = [
+        {"date": cast(date, day).isoformat(), "value": _num(value)} for day, value in series.items()
+    ]
     return ToolResult(rows, [ref], len(series) < days)
 
 
@@ -340,7 +342,9 @@ def get_news(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     },
 )
 def get_hit_stats(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
-    strategy_id = int(args.get("strategy_id"))
+    if args.get("strategy_id") is None:
+        return ToolResult({"error": "缺少策略 ID"}, [])
+    strategy_id = int(args["strategy_id"])
     days = max(1, min(int(args.get("days") or 30), 365))
     end = _as_date(args.get("end")) or latest_trade_date(ctx.conn)
     frame = hit_rate_summary(

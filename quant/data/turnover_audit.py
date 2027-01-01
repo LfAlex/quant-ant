@@ -19,10 +19,12 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
+
+from quant.core.numeric import numeric_series
 
 # 30× 而不是 100×：解禁/增发能真实改变流通股本几倍，但换不到 30 倍；
 # 而单位漂移恰好是 100×，落在判据正中。
@@ -44,9 +46,9 @@ def _series_median_turnover(blocks: list[YearStats]) -> float:
 
 def implied_float_shares(frame: pd.DataFrame) -> pd.Series:
     """反算流通股本（亿股）= 成交额 / (换手率 × 收盘价)。缺值返回 NaN，不外推。"""
-    amount = pd.to_numeric(frame["amount"], errors="coerce")
-    turnover = pd.to_numeric(frame["turnover_rate"], errors="coerce")
-    close = pd.to_numeric(frame["close"], errors="coerce")
+    amount = numeric_series(frame["amount"])
+    turnover = numeric_series(frame["turnover_rate"])
+    close = numeric_series(frame["close"])
     with np.errstate(divide="ignore", invalid="ignore"):
         shares = amount / (turnover * close) / 1e8
     return pd.Series(shares, index=frame.index).replace(0, np.nan)
@@ -59,9 +61,9 @@ def find_ceiling_violations(frame: pd.DataFrame) -> pd.DataFrame:
     """
     if "turnover_rate" not in frame.columns:
         raise ValueError("日线缺 turnover_rate 列，无法校验口径")
-    numeric = pd.to_numeric(frame["turnover_rate"], errors="coerce")
+    numeric = numeric_series(frame["turnover_rate"])
     mask = (numeric < 0) | (numeric > FRACTION_CEILING)
-    return frame[mask]
+    return cast(pd.DataFrame, frame[mask])
 
 
 @dataclass
@@ -89,9 +91,9 @@ def audit_year_frame(symbol: str, year: int, frame: pd.DataFrame) -> YearStats:
     """对一只标的的一年度量：越界行 + 相对本年中位的离群行。"""
     if frame.empty:
         return YearStats(symbol, year, 0, float("nan"), float("nan"), 0, 0, float("nan"))
-    turnover = pd.to_numeric(frame["turnover_rate"], errors="coerce")
+    turnover = numeric_series(frame["turnover_rate"])
     shares = implied_float_shares(frame)
-    valid = shares[np.isfinite(shares)]
+    valid = cast(pd.Series, shares.loc[np.isfinite(shares)])
     anchor = float(valid.median()) if not valid.empty else float("nan")
     rows_outlier = 0
     if np.isfinite(anchor) and anchor > 0 and len(valid) >= MIN_ROWS:
@@ -316,7 +318,7 @@ def repair_targets(
         if not blocks:
             continue
         ranges[symbol] = (
-            min(item.first_date for item in blocks),
-            max(item.last_date for item in blocks),
+            min(item.first_date for item in blocks if item.first_date is not None),
+            max(item.last_date for item in blocks if item.last_date is not None),
         )
     return ranges

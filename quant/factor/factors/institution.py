@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pandas as pd
 
@@ -64,20 +64,20 @@ def roe_stable_8q(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     sampled = panel.reindex(union).sort_index().ffill().reindex(quarter_ends)
 
     single_quarter = sampled.diff()
-    q1 = sampled.index.month == 3
+    q1 = quarter_ends.to_series().dt.month.to_numpy() == 3
     single_quarter.loc[q1] = sampled.loc[q1]
-    ttm = single_quarter.rolling(4, min_periods=4).sum()
+    ttm = cast(pd.DataFrame, single_quarter.rolling(4, min_periods=4).sum())
 
     above = (ttm > threshold).astype(float)
     stable = above.rolling(quarters, min_periods=quarters).sum().eq(quarters)
-    has_history = (
-        ttm.notna().astype(float).rolling(quarters, min_periods=quarters).sum().eq(quarters)
-    )
+    has_history = cast(
+        pd.DataFrame, ttm.notna().astype(float).rolling(quarters, min_periods=quarters).sum()
+    ).eq(quarters)
     quarterly = stable.where(has_history).astype("float64")
 
     mapped = quarterly.reindex(daily_index.union(quarterly.index)).sort_index().ffill()
     result = mapped.reindex(daily_index)
-    if not result.notna().any().any():
+    if not result.notna().to_numpy().any():
         return pd.DataFrame()
     return result.astype(float)
 
@@ -118,7 +118,7 @@ def pe_pct_3y(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
 
     percentile = panel.rolling(window, min_periods=min_periods).rank(pct=True)
     result = (1.0 - percentile).clip(lower=0.0, upper=1.0)
-    if not result.notna().any().any():
+    if not result.notna().to_numpy().any():
         return pd.DataFrame()
     return result
 
@@ -149,11 +149,11 @@ def turnover_low(data: FactorData, params: dict[str, Any]) -> pd.DataFrame:
     panel = turnover.copy()
     panel.index = date_index(panel.index)
     panel.columns = panel.columns.astype(str)
-    averaged = panel.rolling(window, min_periods=min_periods).mean()
+    averaged = cast(pd.DataFrame, panel.rolling(window, min_periods=min_periods).mean())
     # 掩码必须在截面分位之前：min_periods=5 让停牌日拿到窗口陈旧均值，
     # 若只靠引擎事后置 NaN，这一格已经把所有其他标的的分位推偏了（票 54）。
     averaged = averaged.where(panel.notna())
     result = averaged.rank(axis=1, pct=True, ascending=False)
-    if not result.notna().any().any():
+    if not result.notna().to_numpy().any():
         return pd.DataFrame()
     return result

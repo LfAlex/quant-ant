@@ -132,7 +132,7 @@ export function Iterations({ campaign, reload }) {
   const feedback = data.next_day;
   return (
     <Card title="模型迭代与次日反馈">
-      <Table size="small" rowKey="round_no" dataSource={data.turns} pagination={{ pageSize: 5 }}
+      <Table size="small" rowKey="round_no" dataSource={data.turns} pagination={{ defaultPageSize: 5 }}
         scroll={{ x: 560 }} expandable={{ expandedRowRender: (row) => (
           <Descriptions size="small" column={1}>
             <Descriptions.Item label="研究依据">{row.reason || "—"}</Descriptions.Item>
@@ -156,7 +156,7 @@ export function Iterations({ campaign, reload }) {
       {data.notes.slice(0, 3).map((note, index) =>
         <div key={index}><Typography.Text type="secondary">{note.claim}</Typography.Text></div>)}
       <Typography.Title level={5}>策略 #{data.strategy_id} · 次日观察计划</Typography.Title>
-      <Table rowKey="symbol" scroll={{ x: 650 }} size="small" pagination={{ pageSize: 5 }} dataSource={feedback.plan}
+      <Table rowKey="symbol" scroll={{ x: 650 }} size="small" pagination={{ defaultPageSize: 5 }} dataSource={feedback.plan}
         locale={{ emptyText: "最近交易日暂无选股信号" }}
         columns={[
           { title: "信号日", dataIndex: "trade_date" }, { title: "执行日", dataIndex: "target_date" },

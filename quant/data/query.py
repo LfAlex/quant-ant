@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -99,7 +99,7 @@ class LocalQueryAdapter:
                 continue
 
             # 按日期过滤
-            raw = raw[(raw["date"] >= start) & (raw["date"] <= end)].copy()
+            raw = cast(pd.DataFrame, raw[(raw["date"] >= start) & (raw["date"] <= end)]).copy()
             if raw.empty:
                 continue
 
@@ -175,12 +175,12 @@ class LocalQueryAdapter:
         if wide.empty:
             raise KeyError(f"因子 {name} 在 {self.data_dir}/factors/ 下无存储值")
 
-        wide.index = pd.to_datetime(wide.index).date
+        wide.index = pd.Index(pd.DatetimeIndex(wide.index).to_series().dt.date)
         wide = wide.reindex(sorted(set(dates))).dropna(how="all")
         if wide.empty:
             return pd.DataFrame(columns=pd.Index(["factor", "date", "symbol", "value"]))
 
-        long = wide.stack().rename("value").reset_index()
+        long = cast(pd.Series, wide.stack()).rename("value").reset_index()
         long.columns = ["date", "symbol", "value"]
         long.insert(0, "factor", name)
         return long.sort_values(["date", "symbol"]).reset_index(drop=True)

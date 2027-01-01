@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -124,8 +124,8 @@ def compute_ic_stats(ic_series: pd.Series) -> ICStats:
     if valid.empty:
         return ICStats(ic_mean=0.0, ic_std=0.0, ir=0.0, ic_positive_ratio=0.0, n_periods=0)
 
-    ic_mean = valid.mean()
-    ic_std = valid.std()
+    ic_mean = float(valid.mean())
+    ic_std = float(valid.std())
     ir = ic_mean / ic_std if ic_std > 0 else 0.0
     ic_positive_ratio = (valid > 0).sum() / len(valid)
 
@@ -168,7 +168,7 @@ def compute_decile_returns(
         if f.empty or len(f) < 10:
             continue
 
-        deciles = (pd.qcut(f, q=10, labels=False, duplicates="drop") + 1).dropna()
+        deciles = (cast(pd.Series, pd.qcut(f, q=10, labels=False, duplicates="drop")) + 1).dropna()
         if deciles.empty:
             continue
 
@@ -205,7 +205,7 @@ def compute_decile_returns(
     # decile_means 保留首期持有期的口径，避免多持有期互相覆盖。
     primary = holding_periods[0] if holding_periods else None
     return DecileReturns(
-        decile_means=decile_means_by_period.get(primary, {}),
+        decile_means=decile_means_by_period[primary] if primary is not None else {},
         holding_periods=holding_periods,
         decile_means_by_period=decile_means_by_period,
     )
@@ -290,7 +290,7 @@ def compute_rolling_diagnostics(
         ir_3m = rolling_ir.loc[dt, "63"] if "63" in rolling_ir.columns else np.nan
 
         if pd.notna(rank_ic_3m) and pd.notna(ir_3m) and (rank_ic_3m < 0.02 or ir_3m < 0.5):
-            review_flags.append(dt)
+            review_flags.append(cast(pd.Timestamp, dt))
 
     return RollingDiagnostics(
         rolling_ic=rolling_ic,

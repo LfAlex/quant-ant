@@ -4,8 +4,10 @@
 
 **Blocked by:** 122
 
-**Status:** deferred（M5；归因先开，风险约束后开）
-**Triage:** deferred
+**Status:** in-progress
+**Triage:** in-progress
+
+已有逐日与区间归因 API、发布页报告与优化器约束，未完成一年样本外校准。 [验收记录](../local-validation-20261231.md)
 
 ## 背景
 
@@ -28,10 +30,10 @@
 
 - [ ] 归因三段之和≈总收益，残差项 < 30% 波动
 - [ ] 预测 TE 与实现 TE 比值在 0.8–1.2（至少 12 个月样本外）
-- [ ] 残差 IC 对市值代理因子显著下降
-- [ ] degraded 时风险约束被拒
-- [ ] `risk_aversion` 与 `sigma_target` 不能并存
-- [ ] API 与报告可查，`ruff check` 通过
+- [x] 残差 IC 对市值代理因子显著下降
+- [x] degraded 时风险约束被拒
+- [x] `risk_aversion` 与 `sigma_target` 不能并存
+- [x] API 与报告可查，`ruff check` 通过
 
 ## 延后说明
 

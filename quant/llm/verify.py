@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
-from typing import Any
+from typing import Any, LiteralString
 
 import pandas as pd
 from psycopg.connection import Connection
@@ -410,7 +410,7 @@ def _verify_factor(
     frame = load_factor_values(Path(data_dir), name, start=trade_date, end=trade_date)
     if frame.empty:
         return "not_found", None, f"因子 {name} 当日无值"
-    frame.index = pd.to_datetime(frame.index).date
+    frame.index = pd.Index(pd.DatetimeIndex(frame.index).to_series().dt.date)
     if trade_date not in frame.index:
         return "not_found", None, f"因子 {name} 当日无截面"
     series = frame.loc[trade_date].dropna()
@@ -460,7 +460,7 @@ def _signal_row(
     symbol: str,
     strategy_id: Any,
 ) -> dict[str, Any] | None:
-    clauses = ["trade_date = %s", "symbol = %s"]
+    clauses: list[LiteralString] = ["trade_date = %s", "symbol = %s"]
     params: list[Any] = [trade_date, symbol]
     if strategy_id is not None:
         clauses.append("strategy_id = %s")

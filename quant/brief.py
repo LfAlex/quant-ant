@@ -13,6 +13,7 @@ from typing import Any
 from psycopg.connection import Connection
 from psycopg.rows import dict_row
 
+from quant.core.db import require_row
 from quant.market_review import market_overview
 
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
@@ -203,7 +204,7 @@ def _pipeline_section(conn: Connection, trade_date: date) -> dict[str, Any]:
             "SELECT count(*) AS n FROM task_run "
             "WHERE status = 'failed' AND created_at >= now() - interval '24 hours'"
         )
-        failed_tasks = int(cur.fetchone()["n"] or 0)
+        failed_tasks = int(require_row(cur.fetchone())["n"] or 0)
         lag_days = 0
         if row is not None and row["trade_date"] < trade_date:
             cur.execute(
@@ -211,7 +212,7 @@ def _pipeline_section(conn: Connection, trade_date: date) -> dict[str, Any]:
                 "WHERE is_open AND cal_date > %s AND cal_date <= %s",
                 (row["trade_date"], trade_date),
             )
-            lag_days = int(cur.fetchone()["n"] or 0)
+            lag_days = int(require_row(cur.fetchone())["n"] or 0)
     if row is None:
         return {
             "latest": None,
@@ -257,7 +258,7 @@ def _alert_section(conn: Connection) -> dict[str, Any]:
             "count(*) FILTER (WHERE kind <> 'strategy_health') AS other "
             "FROM alert_event WHERE read_at IS NULL"
         )
-        counts = cur.fetchone()
+        counts = require_row(cur.fetchone())
         cur.execute(
             """
             SELECT alert_id, kind, severity, title, created_at

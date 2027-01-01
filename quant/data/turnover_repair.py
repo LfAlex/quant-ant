@@ -21,10 +21,12 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
 
 from quant.core.logger import logger
+from quant.core.numeric import numeric_series
 from quant.data.ingestion.daily_sync import SyncSummary
 from quant.data.ingestion.orchestrator import SourceOrchestrator
 from quant.data.store import store_daily
@@ -69,7 +71,7 @@ def repair_partition(frame: pd.DataFrame) -> tuple[pd.DataFrame, list[pd.DataFra
     """
     if "turnover_rate" not in frame.columns or frame.empty:
         return frame, []
-    numeric = pd.to_numeric(frame["turnover_rate"], errors="coerce")
+    numeric = numeric_series(frame["turnover_rate"])
     mask = numeric > FRACTION_CEILING
     if not mask.any():
         return frame, []
@@ -124,15 +126,17 @@ def repair_fraction_ceiling(
                     continue
                 store_daily(Path(data_dir), symbol, fixed)
                 if handle is not None:
-                    for row in pd.concat(details).itertuples(index=False):
+                    for day, before, after in pd.concat(details)[
+                        ["date", "before", "after"]
+                    ].itertuples(index=False, name=None):
                         handle.write(
                             json.dumps(
                                 {
                                     "symbol": symbol,
                                     "year": year,
-                                    "date": str(row.date),
-                                    "before": float(row.before),
-                                    "after": float(row.after),
+                                    "date": str(day),
+                                    "before": float(before),
+                                    "after": float(after),
                                 },
                                 ensure_ascii=False,
                             )
@@ -233,10 +237,10 @@ def _stored_turnover(data_dir: Path, symbol: str) -> pd.DataFrame:
     for path in sorted((Path(data_dir) / "daily").glob(f"*/symbol={symbol}.parquet")):
         frames.append(pd.read_parquet(path, columns=["date", "turnover_rate"]))
     if not frames:
-        return pd.DataFrame(columns=["date", "turnover_rate"])
+        return pd.DataFrame(columns=pd.Index(["date", "turnover_rate"]))
     out = pd.concat(frames, ignore_index=True)
     out["date"] = pd.to_datetime(out["date"]).dt.date
-    out["turnover_rate"] = pd.to_numeric(out["turnover_rate"], errors="coerce")
+    out["turnover_rate"] = numeric_series(out["turnover_rate"])
     return out.sort_values("date").reset_index(drop=True)
 
 
@@ -258,21 +262,25 @@ def verify_stored_units(
     if stored.empty:
         return result
     start, end = stored["date"].min(), stored["date"].max()
+    if not isinstance(start, date) or not isinstance(end, date):
+        raise ValueError("换手率分区缺少有效日期")
     fetched = fetch(symbol, start, end)
     if fetched is None or fetched.empty:
         result.rows_only_in_store = len(stored)
         return result
 
-    main = fetched[["date", "turnover_rate"]].copy()
+    main = cast(pd.DataFrame, fetched[["date", "turnover_rate"]]).copy()
     main["date"] = pd.to_datetime(main["date"]).dt.date
-    main["turnover_rate"] = pd.to_numeric(main["turnover_rate"], errors="coerce")
+    main["turnover_rate"] = numeric_series(main["turnover_rate"])
     merged = stored.merge(main, on="date", how="inner", suffixes=("_store", "_main"))
     result.rows_only_in_store = len(stored) - len(merged)
 
     both = merged.dropna(subset=["turnover_rate_store", "turnover_rate_main"])
     result.rows_uncomparable = len(merged) - len(both)
-    for row in both.itertuples(index=False):
-        left, right = float(row.turnover_rate_store), float(row.turnover_rate_main)
+    for day, store_rate, main_rate in both[
+        ["date", "turnover_rate_store", "turnover_rate_main"]
+    ].itertuples(index=False, name=None):
+        left, right = float(store_rate), float(main_rate)
         result.rows_compared += 1
         if left <= 0 or right <= 0:
             result.rows_minor_diff += 1  # 一边为 0：不是单位问题，单独不比对
@@ -283,7 +291,7 @@ def verify_stored_units(
             result.rows_unit_break += 1
             if len(result.breaks) < 5:
                 result.breaks.append(
-                    {"date": str(row.date), "store": left, "main": right, "ratio": round(ratio, 2)}
+                    {"date": str(day), "store": left, "main": right, "ratio": round(ratio, 2)}
                 )
         elif abs(left - right) > 1e-9:
             result.rows_minor_diff += 1
